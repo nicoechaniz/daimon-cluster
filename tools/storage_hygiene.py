@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Prune selected compiler caches and explicitly retired worktrees; dry run by default."""
+"""Prune compiler caches, retired worktrees and installed versions nobody names; dry run by default."""
 
 import argparse
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -157,6 +158,130 @@ def eligible_bytes(path, cutoff, budget):
     return total
 
 
+VERSION = re.compile(r'[0-9a-f]{64}')
+
+
+def named_versions(names, places, budget):
+    """Which of NAMES, versions named by their digest, some file under PLACES mentions.
+
+    Any mention counts, in whatever kind of file, links included. What cannot be
+    read stops the pass: it could be the one that names a version in use.
+    """
+    found = set()
+    def fail(error):
+        raise error
+    def look(path):
+        inspect_entry(budget)
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            found.update(VERSION.findall(os.readlink(path)))
+            return
+        if not stat.S_ISREG(info.st_mode):
+            return
+        with path.open('rb') as source:
+            tail = b''
+            while block := source.read(1024 * 1024):
+                if time.monotonic() >= budget['deadline']:
+                    raise CleanupBudget('time_limit')
+                text = tail + block
+                # A digest inside a longer run of hex still counts as a mention.
+                found.update(n for n in names if n.encode() in text)
+                tail = text[-63:]
+    for place in places:
+        if not place.is_dir():
+            look(place)
+            # A configured link names what it selects, and what is there too.
+            if place.is_symlink() and place.is_file():
+                look(place.resolve())
+            continue
+        for directory, dirs, files in os.walk(place, onerror=fail):
+            for name in files + [d for d in dirs if (Path(directory) / d).is_symlink()]:
+                try:
+                    look(Path(directory) / name)
+                except FileNotFoundError:
+                    pass
+    return found & names
+
+
+def version_bytes(path, budget):
+    """Size of an installed version; its links are its own and are never followed."""
+    total = 0
+    for directory, dirs, files in os.walk(path, onerror=lambda e: (_ for _ in ()).throw(e)):
+        for entry in [Path(directory), *(Path(directory) / name for name in files)]:
+            inspect_entry(budget)
+            info = entry.lstat()
+            if info.st_uid != os.getuid():
+                return None
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+                if total > budget['remaining_bytes']:
+                    raise CleanupBudget('byte_limit')
+    return total
+
+
+def remove_version(path):
+    # Qualified import trees are installed read-only, and a directory has to be
+    # writable to be emptied. First out of its name, so that a cut removal never
+    # leaves half a version where an installer would look for a whole one.
+    aside = path if path.name.startswith('.retired-') else path.with_name('.retired-' + path.name)
+    if aside != path:
+        path.rename(aside)
+    for directory, _, _ in os.walk(aside):
+        os.chmod(directory, 0o700)
+    shutil.rmtree(aside)
+
+
+def retire_versions(rule, now, apply, scan, budget, report):
+    """Remove the versions under one root that no process uses and no file names."""
+    root, places, keep, days = rule
+    inside = [d for d in root.iterdir() if d.is_dir() and not d.is_symlink()]
+    versions = sorted((d for d in inside if VERSION.fullmatch(d.name)),
+                      key=lambda d: d.stat().st_mtime, reverse=True)
+    old = [d for d in versions[keep:] if d.stat().st_mtime < now - days * 86400]
+    def in_processes(names):
+        return {n for p in scan() for n in VERSION.findall(str(p)) if n in names}
+    for left in inside:
+        # What an earlier pass had already taken out of its name.
+        if apply and left.name.startswith('.retired-') and VERSION.fullmatch(left.name[9:]):
+            remove_version(left)
+    names = {d.name for d in old}
+    busy = named_versions(names, places, budget) | in_processes(names) if old else set()
+    report['skipped'] += len(busy)
+    for path in reversed(old):
+        if path.name in busy:
+            continue
+        size = version_bytes(path, budget)
+        if size is None:
+            report['skipped'] += 1
+            continue
+        report['candidates'] += 1
+        if apply:
+            if in_processes({path.name}):
+                report['skipped'] += 1
+                continue
+            remove_version(path)
+            report['versions_removed'] += 1
+            report['bytes_removed'] += size
+            budget['remaining_bytes'] -= size
+
+
+def version_rules(config):
+    rules = []
+    for item in config.get('version_roots', []):
+        root, places = configured_path(item['root']), [configured_path(p) for p in item['named_in']]
+        keep, days = int(item.get('keep_newest', 2)), float(item.get('min_age_days', 2))
+        # Without every place that can name a version, one in use would look unused.
+        if (root.name != 'sdk' or root.parent.name != 'daimon-matrix' or not root.is_dir()
+                or not places or not all(os.path.lexists(p) for p in places)
+                or any(root.resolve().is_relative_to(p.resolve()) for p in places)
+                or keep < 1 or days < 1):
+            raise ValueError('Invalid version retirement')
+        rules.append((root, places, keep, days))
+    if rules and not config.get('allow_privileged_process_scan'):
+        raise RuntimeError('Version cleanup requires complete host process inspection')
+    return rules
+
+
 def configured_path(value):
     return Path(value).expanduser().absolute()
 
@@ -273,6 +398,7 @@ def clean(config, apply=False, now=None, active_paths=None, activity_scan=None):
     budget={'remaining_bytes':max_bytes,'max_entries':max_entries,'entries':0,
             'deadline':time.monotonic()+seconds}
     projects, roots = validate_roots(config)
+    rules = version_rules(config)
     cutoff = (time.time() if now is None else now) - days * 86400
     def scan():
         return (activity_scan() if activity_scan is not None else
@@ -284,7 +410,7 @@ def clean(config, apply=False, now=None, active_paths=None, activity_scan=None):
     active = scan()
     cache_cutoff = (time.time() if now is None else now) - cache_days * 86400
     report = {"apply": apply, "cache_dirs_removed": 0, "candidates": 0,
-              "worktrees_removed": 0, "skipped": 0, "errors": 0,
+              "worktrees_removed": 0, "versions_removed": 0, "skipped": 0, "errors": 0,
               "bytes_removed":0,"budget_exhausted":None,
               "free_bytes_before": shutil.disk_usage(projects).free}
     for item in list(config.get("retired_worktrees", [])):
@@ -348,6 +474,14 @@ def clean(config, apply=False, now=None, active_paths=None, activity_scan=None):
                 report['budget_exhausted']=str(error);break
             except OSError:
                 report["errors"] += 1
+    for rule in rules:
+        if report['budget_exhausted']: break
+        try:
+            retire_versions(rule, time.time() if now is None else now, apply, scan, budget, report)
+        except CleanupBudget as error:
+            report['budget_exhausted'] = str(error)
+        except OSError:
+            report['errors'] += 1
     report["free_bytes_after"] = shutil.disk_usage(projects).free
     report['entries_inspected']=budget['entries']
     return report
@@ -359,6 +493,79 @@ def save_config(path, config):
     temporary.replace(path)
 
 
+def reset_incremental(config, apply=False, max_bytes=4*1024**3, activity_scan=None):
+    """Explicit operator relief of idle incremental data, including recent caches.
+
+    Cargo's profile lock stays held through deletion. This does not clean deps,
+    executables, environments, worktrees or retained application state.
+    """
+    if not 1 <= max_bytes <= 256*1024**3:
+        raise ValueError('Incremental reset requires a finite byte limit <=256GiB')
+    if config.get('retired_worktrees'):
+        raise ValueError('Incremental reset cannot retire worktrees')
+    projects, roots = validate_roots(config)
+    scan = activity_scan or (lambda: process_paths(
+        allow_privileged=config.get('allow_privileged_process_scan', False)))
+    budget={'remaining_bytes':max_bytes,'max_entries':2000000,'entries':0,
+            'deadline':time.monotonic()+240}
+    report={'apply':apply,'mode':'explicit_idle_incremental_reset','cache_dirs_removed':0,
+            'bytes_removed':0,'skipped':0,'errors':0,'budget_exhausted':None,
+            'free_bytes_before':shutil.disk_usage(projects).free}
+    for root in roots:
+        if not root.exists():
+            continue
+        owner=configured_path(git(root.parent.parent.parent,'rev-parse','--show-toplevel').stdout.strip())
+        lock_path=root.parent/'.cargo-lock'
+        try:
+            # Never create or follow a substituted profile lock.
+            fd=os.open(lock_path,os.O_RDWR|os.O_NOFOLLOW)
+            with os.fdopen(fd,'r+b') as lock:
+                info=os.fstat(lock.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    raise ValueError('Own regular Cargo profile lock required')
+                try:
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    report['skipped']+=1
+                    continue
+                # The privileged observer also sees this cleaner's lock FD.
+                # Exclusivity already rules out another Cargo owner of that FD;
+                # all other process evidence remains a reason to preserve data.
+                if in_use(owner,scan()-{lock_path}):
+                    report['skipped']+=1
+                    continue
+                cutoff=time.time()
+                for candidate in root.iterdir():
+                    inspect_entry(budget)
+                    if not candidate.is_dir() or candidate.is_symlink():
+                        report['skipped']+=1
+                        continue
+                    original=candidate.lstat()
+                    size=eligible_bytes(candidate,cutoff,budget)
+                    if size is None:
+                        report['skipped']+=1
+                        continue
+                    if apply:
+                        current=candidate.lstat()
+                        if ((current.st_dev,current.st_ino,current.st_ctime_ns) !=
+                                (original.st_dev,original.st_ino,original.st_ctime_ns)):
+                            raise RuntimeError('Incremental candidate changed under profile lock')
+                        shutil.rmtree(candidate)
+                        budget['remaining_bytes']-=size
+                        report['cache_dirs_removed']+=1
+                        report['bytes_removed']+=size
+        except CleanupBudget as error:
+            report['budget_exhausted']=str(error)
+            break
+        except RuntimeError:
+            report['errors']+=1
+            break
+        except OSError:
+            report['errors']+=1
+    report['free_bytes_after']=shutil.disk_usage(projects).free
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -366,9 +573,14 @@ def main():
     parser.add_argument("--retire-worktree", type=Path)
     parser.add_argument("--repo", type=Path)
     parser.add_argument("--integration-ref", default="refs/remotes/origin/HEAD")
+    parser.add_argument('--reset-incremental',action='store_true',
+                        help='Explicit idle-cache relief under Cargo profile locks; not routine retention')
+    parser.add_argument('--max-reset-bytes',type=int,default=4*1024**3)
     args = parser.parse_args()
     if args.retire_worktree and (args.apply or not args.repo):
         parser.error("Retirement requires --repo and cannot be combined with --apply")
+    if args.reset_incremental and args.retire_worktree:
+        parser.error('Incremental reset cannot retire worktrees')
     os.umask(0o077)
     try:
         with args.config.with_suffix(".lock").open("a") as lock:
@@ -378,6 +590,8 @@ def main():
                 retire_worktree(config, args.repo, args.retire_worktree, args.integration_ref)
                 save_config(args.config, config)
                 report = {"status": "registered_finished_worktree"}
+            elif args.reset_incremental:
+                report=reset_incremental(config,apply=args.apply,max_bytes=args.max_reset_bytes)
             else:
                 report = clean(config, apply=args.apply)
                 if report["worktrees_removed"]:

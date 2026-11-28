@@ -446,7 +446,7 @@ The typed host adapter reconciles Incus environment preparation: exact
 image fingerprint and isolated instance. Legacy plans retain an 8 GiB root and
 22 GiB durable home. New exact protected resource plans can select fast root/home
 sizes, a separate cold pool and CPU/memory caps; see
-[the current two-pool layout](../operations/children-host-storage.md).
+the private operations register for the selected two-pool layout.
 It refuses a foreign instance, home volume or attachment. Context and memory
 use the same engine's typed receiving adapter. Incus mounts exact qualified
 code and a private per-body frozen input view read-only with ID shifting. The

@@ -15,7 +15,7 @@ scoped clusterd tokens.
   `/home/agent/.clusterd/mutate-token` (scopes: read+mutate,
   actor steward@daimonmatrix → unattended mutations denied without the
   X-Attended human marker).
-- clusterd reachable from the container at http://10.105.93.1:8785
+- clusterd reachable from the container via the operator-selected `CLUSTERD_URL`
   (bridge gateway socket; loopback socket for host ops).
 
 ## Verified invariants (live, 2026-08-01)

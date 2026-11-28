@@ -1,0 +1,34 @@
+name: Public audience
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  audience:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan public patterns in the proposed changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          python3 scripts/check_audience_range.py "$BASE" "$(git rev-parse HEAD)"
+      - name: Scan published changes with the owner-held terms
+        if: github.event_name == 'push'
+        env:
+          BASE: ${{ github.event.before }}
+          DAIMON_PRIVATE_TERMS: ${{ secrets.DAIMON_PRIVATE_TERMS }}
+        run: |
+          set -eu
+          python3 scripts/check_audience_range.py --trusted "$BASE" "$(git rev-parse HEAD)"

@@ -103,3 +103,20 @@ existing history, but do not treat old pair-enrollment instructions as the curre
 onboarding design. The normative source is `specs/tribe-conversation.md`; #151/#198
 own the group-channel completion. No alternate transport or autonomous attention is
 implied by this rule. A global Stop always requires fresh explicit human consent.
+
+## Public audience check
+
+Enable the versioned pre-push hook in a development clone with
+`git config --local core.hooksPath .githooks`. It checks each outgoing
+commit range with the shared Skills pattern and term matcher. The optional
+owner-held list comes from `DAIMON_PRIVATE_TERMS` or the user-local file
+`~/.config/daimon/private-terms.txt`. Keep the list in authorized custody.
+
+Public pull requests check public patterns without access to the owner-held
+list. The workflow on pushes to the default branch also reads the repository
+secret `DAIMON_PRIVATE_TERMS`, and reports when only public-pattern coverage
+is available. The workflow publishes counts without candidate text or paths.
+
+`scripts/audience_check.py` is the exact shared Skills implementation from
+commit `97f23f270330e33b9849a2014cc5f9d82dadb827`. Sync the file from the owning
+repository when adopting a new policy revision.

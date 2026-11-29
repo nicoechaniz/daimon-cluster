@@ -8,13 +8,29 @@ accounts, and Home grants.
 ## Operator contract
 
 Resolve one protected plan for the new being name, human and being references,
-placement, resource budget, harness and provider account reference. The private
-selection identifies either an existing host or a declared provisioning adapter
-with its own account, image, network and cancellation policy. Pass references to
-credentials and exact release/SDK/App descriptors, rather than credential bytes.
-Freeze the resolved plan per job and present its resource effects before sending
-a provisioning request. The existing finite operator entry is
+placement, resource budget, harness and provider account reference. The private selection names one of two placement modes behind
 `clusterctl.onboarding_worker --until NAME`.
+
+- **Pool VM (default).** Resolve eligible hosts from the authorized Cluster
+  inventory. Check current allocatable CPU, memory and storage headroom, the
+  matching image, local provisioning authority and network readiness. Reserve
+  capacity with the same operation ID before allocation and pin the chosen host
+  across retries. Rank eligible hosts by available capacity with a stable
+  tie-break. If capacity is unavailable, report the measured shortage before
+  creating anything. Renting a server and enrolling it into the pool is a
+  separate operator action. Enrollment verifies the host, Incus and KVM,
+  published image, quotas, network and operator authorization, then registers
+  it for ordinary placement.
+- **Bring an existing VPS.** Use the participant's authorized SSH reference and
+  pinned host key. Verify the existing machine, access scope, resources and
+  compatible OS, then install the same published native release on that host.
+  The operation owns only the installed companion services and its own files.
+  Provider acquisition and cancellation stay with the VPS holder. The current
+  remote Incus transport is for an Incus host; an ordinary SSH VPS still needs
+  a cold native installation adapter.
+
+Freeze the resolved plan and release pins per job. Keep provider account
+selection for the harness distinct from deployment placement.
 
 1. **Preflight.** Resolve the capacity, signed release closure, native runtime,
    Home services, access and conversation settings. Use one prepared release per
@@ -25,12 +41,16 @@ a provisioning request. The existing finite operator entry is
    install the pinned release and its private stores. Use the existing Incus
    host implementation for KVM and its native controls for readback. A VPS
    adapter needs equivalent allocation and readback semantics.
-3. **Identity and admission.** Wait for pairing consent, holder-owned key
-   material or proofs, and the existing admission signatures under the applicable
-   roster policy. The prompt identifies the holder, exact intent and expiry.
-   Record provider device authorization as a separate wait when required.
-   Cluster resumes the same job when it can verify those effects. Quota, a short
-   label, or an infrastructure grant establishes no identity or membership.
+3. **Identity and admission.** Keep pairing consent, holder-owned key material
+   or proofs, and any provider device authorization in their own waits. Submit
+   the original signed being/body intent and selected Tribe references through
+   one bounded Matrix stage, using the existing group coordinator. The stage
+   returns confirmed receipts, a precise signer/expiry wait, or retained
+   uncertainty. Verify the resulting signed membership for each selected
+   Tribe. Body addition and retirement use their existing distinct intents.
+   Matrix owns the signature policy. Cluster records request, wait and confirmed
+   observation separately, so a future policy decision changes the stage
+   implementation without changing placement or identity ownership.
 4. **Native and Home services.** Check the memory store, Gateway and native
    control identity, signed group reader, and the owner-authenticated
    Conversation. Verify Home access and its selected publisher broker and
@@ -74,7 +94,7 @@ This stage proves a cold VM, its pinned image and native agent, and its selected
 volume. The complete disposable acceptance run still needs an isolated signing
 cohort, synthetic pairing and account selection, and a disposable Home,
 publisher, backend and Conversation service. Connect their actual APIs to the
-ordinary finite worker. Capture monotonic elapsed time per stage, hands-on time,
-and waits for consent separately. Include one deliberate interruption with the
+ordinary finite worker. Capture monotonic elapsed time per stage, hands-on time, and waits for consent
+separately. Report admission elapsed time and signing wait as distinct fields. Include one deliberate interruption with the
 same operation IDs on resume, then verify that the fixture's authorized
 resources retire cleanly. An environment receipt alone is partial acceptance.

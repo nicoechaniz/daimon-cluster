@@ -1,5 +1,8 @@
 # Artifact homes — access and delivery contract
 
+See [HM1 Home package boundary](home-package-boundary.md) for the proposed
+extraction of the existing contracts into a self-hostable package.
+
 ## Stable selected-link entrances (source-qualified; receiving adoption separate)
 
 `/view/RESOURCE` now also accepts an existing `link` resource, resolving its

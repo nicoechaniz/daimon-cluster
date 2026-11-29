@@ -8,7 +8,8 @@ accounts, and Home grants.
 ## Operator contract
 
 Resolve one protected plan for the new being name, human and being references,
-placement, resource budget, harness and provider account reference. The private selection names one of two placement modes behind
+placement, resource budget, harness and provider account reference. The private
+selection names one of two placement modes behind
 `clusterctl.onboarding_worker --until NAME`.
 
 - **Pool VM (default).** Resolve eligible hosts from the authorized Cluster
@@ -48,8 +49,12 @@ selection for the harness distinct from deployment placement.
    returns confirmed receipts, a precise signer/expiry wait, or retained
    uncertainty. Verify the resulting signed membership for each selected
    Tribe. Body addition and retirement use their existing distinct intents.
-   Matrix owns the signature policy. Cluster records request, wait and confirmed
-   observation separately, so a future policy decision changes the stage
+   Under the current operator policy, the designated founder is the sole
+   approver for onboarding a new being. A verified approval bound to the
+   original intent is sufficient. The signed proof of that approval and
+   the receiving membership receipts remain part of the Matrix stage.
+   Matrix owns verification of that policy. Cluster records the request, wait
+   and confirmed observation separately, so a future decision changes the stage
    implementation without changing placement or identity ownership.
 4. **Native and Home services.** Check the memory store, Gateway and native
    control identity, signed group reader, and the owner-authenticated
@@ -91,8 +96,7 @@ volume. The operation preserves its private elapsed-time receipt. Retire the
 empty disposable project through Incus after verifying the cleanup.
 
 This stage proves a cold VM, its pinned image and native agent, and its selected
-volume. The complete disposable acceptance run still needs an isolated signing
-cohort, synthetic pairing and account selection, and a disposable Home,
+volume. The complete disposable acceptance run still needs an isolated founder signer, synthetic pairing and account selection, and a disposable Home,
 publisher, backend and Conversation service. Connect their actual APIs to the
 ordinary finite worker. Capture monotonic elapsed time per stage, hands-on time, and waits for consent
 separately. Report admission elapsed time and signing wait as distinct fields. Include one deliberate interruption with the

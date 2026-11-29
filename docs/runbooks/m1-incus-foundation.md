@@ -27,7 +27,7 @@ sudo incus network set incusbr0 ipv6.address none   # ADR-001 D6: no v6 per cont
 ```
 
 Result (verified): pool `default` driver `dir` at
-`/var/lib/incus/storage-pools/default`; `incusbr0` = 10.105.93.1/24 NAT;
+`/var/lib/incus/storage-pools/default`; `incusbr0` uses the selected private NAT subnet;
 containers unprivileged (uid_map 0→1000000), no /dev/kvm, no /run/incus.
 
 ## 3. Host swap safety net — zram (ADR-001 D7 deviation resolution)

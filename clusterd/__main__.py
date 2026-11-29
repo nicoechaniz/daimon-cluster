@@ -1,9 +1,7 @@
 """clusterd entry point: ``python -m clusterd`` / ``scripts/clusterd``.
 
 Options:
-    --bind HOST:PORT   listen address; REPEATABLE for multi-bind
-                       (issue #21, e.g. --bind 127.0.0.1:8785
-                       --bind 10.105.93.1:8785). All binds share one
+    --bind HOST:PORT   listen address; repeatable for multi-bind. All binds share one
                        state_dir, one token store, one rate limiter.
                        (default 127.0.0.1:8785)
     --config PATH      clusterctl-config/v1 YAML (default configs/clusterctl.yaml)
@@ -25,6 +23,7 @@ Token management (issue #18):
 from __future__ import annotations
 
 import argparse
+from ipaddress import IPv4Address
 import json
 import sys
 from pathlib import Path
@@ -50,16 +49,34 @@ def _parse_bind(value: str) -> tuple[str, int]:
             f"--bind port must be an integer, got {value!r}") from exc
 
 
+def _bridge_bind(value: str) -> tuple[str, int] | None:
+    try:
+        address = IPv4Address(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("bridge must be a private IPv4 address") from exc
+    if address == IPv4Address(server.DEFAULT_BIND):
+        return None
+    first, second, _, _ = address.packed
+    # RFC 1918 private-use IPv4 ranges.
+    if not (first == 10 or (first == 172 and 16 <= second <= 31)
+            or (first == 192 and second == 168)):
+        raise argparse.ArgumentTypeError("bridge must be a private IPv4 address")
+    return str(address), server.DEFAULT_PORT
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="clusterd",
         description="thin HTTP API over clusterctl (issue #17)",
     )
-    parser.add_argument("--bind", action="append", type=_parse_bind,
+    listen = parser.add_mutually_exclusive_group()
+    listen.add_argument("--bind", action="append", type=_parse_bind,
                         default=None, metavar="HOST:PORT",
                         help=f"listen address; repeatable for multi-bind "
                              f"(issue #21); default "
                              f"{server.DEFAULT_BIND}:{server.DEFAULT_PORT}")
+    listen.add_argument("--bridge-ipv4", type=_bridge_bind, metavar="ADDRESS",
+                        help="also listen on the selected private bridge IPv4 address")
     parser.add_argument("--config", default="configs/clusterctl.yaml",
                         help="clusterctl-config/v1 YAML (default: %(default)s)")
     parser.add_argument("--state-dir", default=None,
@@ -155,6 +172,8 @@ def main(argv=None) -> int:
         return 0
 
     binds = args.bind or [(server.DEFAULT_BIND, server.DEFAULT_PORT)]
+    if args.bridge_ipv4 is not None:
+        binds.append(args.bridge_ipv4)
     deps = handlers.Deps(
         config_path=args.config,
         state_dir=args.state_dir,

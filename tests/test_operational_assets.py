@@ -163,7 +163,7 @@ def test_deploy_and_unit_assets_pin_the_final_release_boundary() -> None:
     assert (
         "ExecStartPre=/usr/bin/python3 "
         "/opt/daimon-cluster/scripts/wait-private-bind.py "
-        "--address 10.105.93.1 --timeout 30"
+        "--address ${CLUSTERD_BRIDGE_IPV4} --timeout 30"
     ) in clusterd_unit
 
 

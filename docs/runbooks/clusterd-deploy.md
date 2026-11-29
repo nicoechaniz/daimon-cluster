@@ -57,6 +57,16 @@ How clusterd runs as a hardened host service on daimonmatrix.
     sudo cp configs/clusterd.service /etc/systemd/system/
     sudo systemctl daemon-reload && sudo systemctl enable --now clusterd
 
+The packaged service starts on loopback. Before replacing a unit on a host
+with an existing private bridge, retain the observed bridge address in the
+root-owned mode-0600 `/etc/daimon-cluster/clusterd-network.env` as
+`CLUSTERD_BRIDGE_IPV4=ADDRESS`. Both the pre-start readiness check and the
+packaged service use this selection. Keep existing deployment-specific
+`ExecStart` overrides and their explicit binds. Steward clients outside the
+host namespace select the matching URL through their existing private
+`CLUSTERD_URL` environment or explicit `base_url` argument. Verify both the
+host and any configured remote clients before closing the maintenance.
+
 The virtualenv must be created only after the code is at its final absolute
 pathname. Never copy or rename a prepared virtualenv: generated console scripts
 retain absolute shebangs and will keep pointing at the staging directory. Verify

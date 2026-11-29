@@ -28,7 +28,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-DEFAULT_BASE_URL = "http://10.105.93.1:8785"
+DEFAULT_BASE_URL = "http://127.0.0.1:8785"
 DEFAULT_TOKEN_PATH = "/home/agent/.clusterd/read-token"
 TIMEOUT_S = 60.0
 

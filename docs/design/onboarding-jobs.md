@@ -552,8 +552,11 @@ installation. For a stopped receive-only body, `--provision-visibility` prepares
 and validates the native journals under the daemon lock, then exits without a
 listener or readiness signal. Existing incompatible visibility catalogs are
 preflighted before native composition writes tables. Provisioning cannot serve
-or grant messaging authority. Disposable rebirth/recovery proofs explicitly
-prepare their own closed catalogs before default validation and restart.
+or grant messaging authority. After verifying the distributed admission, H8
+provisions closed visibility for a still-stopped target before its first
+registry start unless the operator selected a signed installation, a native
+Source profile, or a Tribe mount. Refusal retains the stopped registry and the
+original start intent. Established bodies keep their existing validation route.
 
 The next current-credential adapter composes native V2 credential and succession
 artifacts across separate actors. The receiving actor signs its own acceptance;

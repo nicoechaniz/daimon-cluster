@@ -403,6 +403,42 @@ def _configured_admission_client(
         raise RebirthHostError("rebirth_host_admission_config_rejected") from exception
 
 
+def _provision_distributed_visibility(
+    state: Path, embodiment_id: str, password_descriptor: int, timeout_s: float
+) -> int:
+    """Provision a stopped receiver and retain its unlock only in an anonymous fd."""
+    from .matrix_host import _password_reader
+
+    password = _password_reader(password_descriptor)()
+    replay = -1
+    try:
+        replay = os.memfd_create("matrix-visibility-unlock", os.MFD_CLOEXEC)
+        if os.write(replay, password) != len(password):
+            raise RebirthHostError("rebirth_host_visibility_provision_refused")
+        os.lseek(replay, 0, os.SEEK_SET)
+        subprocess.run(
+            [
+                sys.executable, "-B", "-m", "clusterctl.matrix_host",
+                "--state-dir", str(state), "--embodiment-id", embodiment_id,
+                "--password-fd", str(replay), "--provision-visibility",
+            ],
+            pass_fds=(replay,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+            check=True,
+        )
+        os.lseek(replay, 0, os.SEEK_SET)
+        return replay
+    except BaseException:
+        if replay >= 0:
+            os.close(replay)
+        raise
+    finally:
+        password[:] = bytes(len(password))
+
+
 def launch_rebirth_host(
     state_dir: str | Path,
     embodiment_id: str,
@@ -538,6 +574,23 @@ def launch_rebirth_host(
                 authority_predecessors=identity["verified_predecessor_manifests"])
             if record["state"] == "planned":
                 record = journal.advance(record["operation_id"], "runtime-dispatching")
+            registry = Registry(state)
+            registered = registry.status(embodiment_id)
+            if (
+                rollout_gate is not None
+                and registered["status"] == "stopped"
+                and registered["current_incarnation_id"] is None
+                and native_selection is None
+                and visibility_installation is None
+                and not with_tribe
+            ):
+                try:
+                    provision_descriptor, password_descriptor = password_descriptor, -1
+                    password_descriptor = _provision_distributed_visibility(
+                        state, embodiment_id, provision_descriptor, timeout_s
+                    )
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exception:
+                    raise RebirthHostError("rebirth_host_visibility_provision_refused") from exception
             # Acquire only after the local operation lock and durable intent,
             # but before registry or process effects.
             try:
@@ -571,7 +624,6 @@ def launch_rebirth_host(
                 "rebirth_host_admission_lost_before_effect",
                 minimum_remaining_s=admission_lease_ttl_s / 2,
             )
-            registry = Registry(state)
             registry_started_here = False
             operation_id = record["operation_id"]
 

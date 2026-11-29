@@ -1693,7 +1693,7 @@ def test_distributed_target_cannot_start_before_exact_all_peer_admission(
     short_tmp_path,
 ):
     now_ms = time.time_ns() // 1_000_000
-    fixture, _unused_state, _values = _install(short_tmp_path, ceremony_now_ms=now_ms)
+    fixture = _ceremony(short_tmp_path, now_ms=now_ms, provision_visibility=False)
     rollout = distributed_rebirth.create_rollout_bundle(fixture["package"])
     state = short_tmp_path / "target-cluster-state"
     state.mkdir(mode=0o700)
@@ -1749,6 +1749,17 @@ def test_distributed_target_cannot_start_before_exact_all_peer_admission(
         == admission
     )
 
+    with pytest.raises(rebirth_host.RebirthHostError, match="visibility_provision_refused"):
+        rebirth_host.launch_rebirth_host(
+            state,
+            installed["embodiment_id"],
+            _descriptor(b"incorrect-target-password"),
+        )
+    assert Registry(state).status(installed["embodiment_id"])["status"] == "stopped"
+    start_target = f"rebirth-start:{installed['embodiment_id']}:{installed['activation_id']}"
+    pending = OperationJournal(state).latest_for_target(start_target)
+    assert pending["state"] == "runtime-dispatching"
+
     process, result = rebirth_host.launch_rebirth_host(
         state,
         installed["embodiment_id"],
@@ -1756,6 +1767,9 @@ def test_distributed_target_cannot_start_before_exact_all_peer_admission(
     )
     try:
         assert result["state"] == "running-ready"
+        completed = OperationJournal(state).latest_for_target(start_target)
+        assert completed["state"] == "completed"
+        assert completed["operation_id"] == pending["operation_id"]
         assert result["active_embodiment_ids"] == sorted(
             [
                 *rollout["participant_embodiment_ids"],

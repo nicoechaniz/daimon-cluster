@@ -47,6 +47,9 @@ available; preserve active work, original actor storage and the next-companion h
 
 ## Single-command companion contract
 
+See [disposable companion qualification](companion-onboarding-qualification.md)
+for the isolated acceptance path and stage boundaries.
+
 For a new v2 job, `conversation_settings_by_name` can hold the existing
 `prepare_intent` pair/runtime settings directly in the protected host configuration.
 The finite `--until NAME` command derives the Home/application references and

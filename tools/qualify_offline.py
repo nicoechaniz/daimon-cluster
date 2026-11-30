@@ -349,8 +349,7 @@ if "DAIMON_QUALIFIER_POISON" in os.environ:
 def emit(name, value):
     Path(name).write_text(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n", encoding="ascii")
 
-owned = {
-    "daimon-matrix": ["daimon_matrix"],
+owned = os.environ["QUAL_MATRIX_IMPORTS"].split() if component == "daimon-matrix" else {
     "daimon-cluster": ["clusterctl", "clusterd", "steward_tools"],
     "tribe-bridge": ["tribe_protocol_v1", "tribe_crypto_v1", "tribe_client_v1"],
 }[component]
@@ -411,14 +410,20 @@ if [[ "$QUAL_COMPONENT" == daimon-matrix ]]; then
   git clone -q "$QUAL_ARTIFACT" source
   test "$(git -C source rev-parse HEAD)" = "$QUAL_COMMIT"
   test "$(git -C source rev-parse HEAD^{tree})" = "$QUAL_TREE"
+  matrix_imports=(daimon_matrix)
+  if git -C source cat-file -e "$QUAL_COMMIT:src/daimon_core" 2>/dev/null; then
+    matrix_imports+=(daimon_core daimon_core.canonical daimon_core.identity)
+  fi
+  export QUAL_MATRIX_IMPORTS="${matrix_imports[*]}"
+  matrix_import_probe='import importlib, sys; print(*(importlib.import_module(name).__file__ for name in sys.argv[1:]), sep="\n")'
   venv/bin/python -m pip install -qqq --no-index --find-links wheelhouse --no-cache-dir "git+file://$PWD/source@$QUAL_COMMIT"
   "$QUAL_PYTHON" -m venv --copies venv-wheel
   venv-wheel/bin/python -m pip install -qqq --no-index --find-links wheelhouse --no-cache-dir "$QUAL_MATRIX_WHEEL"
-  venv-wheel/bin/python -I -c 'import daimon_matrix; print(daimon_matrix.__file__)' > probe-wheel-install.out
+  venv-wheel/bin/python -I -c "$matrix_import_probe" "${matrix_imports[@]}" > probe-wheel-install.out
   venv-wheel/bin/python -m pip check >> probe-wheel-install.out
   "$QUAL_PYTHON" -m venv --copies venv-sdist
   venv-sdist/bin/python -m pip install -qqq --no-index --find-links wheelhouse --no-cache-dir "$QUAL_MATRIX_SDIST"
-  venv-sdist/bin/python -I -c 'import daimon_matrix; print(daimon_matrix.__file__)' > probe-sdist-install.out
+  venv-sdist/bin/python -I -c "$matrix_import_probe" "${matrix_imports[@]}" > probe-sdist-install.out
   venv-sdist/bin/python -m pip check >> probe-sdist-install.out
 elif [[ "$QUAL_COMPONENT" == daimon-cluster ]]; then
   tar -xf "$QUAL_ARTIFACT" -C source --no-same-owner --no-same-permissions

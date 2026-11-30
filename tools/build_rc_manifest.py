@@ -250,7 +250,8 @@ def _matrix_source(
     repository: Path, commit: str
 ) -> tuple[dict[str, bytes], dict[str, bytes], dict[str, Any], str]:
     listing = _git(
-        repository, "ls-tree", "-r", "-z", commit, "--", "src/daimon_matrix"
+        repository,
+        "ls-tree", "-r", "-z", commit, "--", "src/daimon_matrix", "src/daimon_core",
     )
     if not isinstance(listing, str):
         raise ManifestError("qualification_matrix_source_invalid")
@@ -267,7 +268,12 @@ def _matrix_source(
         content = _git_file(repository, commit, source_path)
         package[relative] = content
         sdist[source_path] = content
-    if not package or "daimon_matrix/__init__.py" not in package:
+    if "daimon_matrix/__init__.py" not in package:
+        raise ManifestError("qualification_matrix_source_invalid")
+    if (
+        any(name.startswith("daimon_core/") for name in package)
+        and "daimon_core/__init__.py" not in package
+    ):
         raise ManifestError("qualification_matrix_source_invalid")
     for source_path in (".gitignore", "LICENSE", "README.md", "pyproject.toml"):
         sdist[source_path] = _git_file(repository, commit, source_path)

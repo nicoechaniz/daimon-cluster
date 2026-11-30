@@ -101,6 +101,10 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         f"{dist}/WHEEL": b"Wheel-Version: 1.0\\nGenerator: fixture\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n",
         f"{dist}/entry_points.txt": b"[console_scripts]\\ndaimon = daimon_matrix.cli:main\\n",
     }
+    files.update({
+        path.relative_to("src").as_posix(): path.read_bytes()
+        for path in Path("src/daimon_core").glob("*.py")
+    })
     record = f"{dist}/RECORD"
     rows = []
     for path, raw in files.items():
@@ -117,10 +121,16 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 '''
 
 
-def _matrix_fixture(tmp_path: Path) -> tuple[dict, Path, Path, dict[str, dict[str, object]], dict[str, Path]]:
+def _matrix_fixture(tmp_path: Path, *, core: bool = False) -> tuple[dict, Path, Path, dict[str, dict[str, object]], dict[str, Path]]:
+    core_files = {
+        "src/daimon_core/__init__.py": b'"""Protocol primitives."""\n',
+        "src/daimon_core/canonical.py": b"VALUE = 1\n",
+        "src/daimon_core/identity.py": b"VALUE = 2\n",
+    } if core else {}
     matrix = _commit_repository(
         tmp_path / "matrix",
         {
+            **core_files,
             "README.md": b"fixture\n",
             "backend.py": BACKEND,
             "pyproject.toml": b'''[build-system]\nrequires=[]\nbuild-backend="backend"\nbackend-path=["."]\n\n[project]\nname="daimon-matrix"\nversion="0.0.0"\n''',
@@ -148,7 +158,7 @@ def _matrix_fixture(tmp_path: Path) -> tuple[dict, Path, Path, dict[str, dict[st
         os.chdir(previous_directory)
     sdist = artifacts_root / "daimon_matrix-0.0.0.tar.gz"
     with tarfile.open(sdist, "w:gz") as archive:
-        for relative in ("backend.py", "pyproject.toml", "README.md", "src/daimon_matrix/__init__.py", "src/daimon_matrix/cli.py"):
+        for relative in ("backend.py", "pyproject.toml", "README.md", "src/daimon_matrix/__init__.py", "src/daimon_matrix/cli.py", *core_files):
             raw = (matrix / relative).read_bytes()
             info = tarfile.TarInfo(f"daimon_matrix-0.0.0/{relative}")
             info.size = len(raw)
@@ -201,12 +211,33 @@ def _matrix_fixture(tmp_path: Path) -> tuple[dict, Path, Path, dict[str, dict[st
     return plan, matrix, cluster, rows, files
 
 
+@pytest.mark.parametrize("core", [False, True], ids=["legacy", "core"])
 def test_real_disposable_evidence_is_deterministic_replayed_and_freezer_accepted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, core: bool
 ) -> None:
-    plan, matrix, cluster, rows, files = _matrix_fixture(tmp_path)
+    plan, matrix, cluster, rows, files = _matrix_fixture(tmp_path, core=core)
     monkeypatch.setenv("DAIMON_QUALIFIER_POISON", "must-not-enter-sandbox")
     first = produce_evidence(plan)
+    imports = ["daimon_matrix"]
+    if core:
+        imports += ["daimon_core", "daimon_core.canonical", "daimon_core.identity"]
+    files_by_module = {
+        "daimon_matrix": "daimon_matrix/__init__.py",
+        "daimon_core": "daimon_core/__init__.py",
+        "daimon_core.canonical": "daimon_core/canonical.py",
+        "daimon_core.identity": "daimon_core/identity.py",
+    }
+    import_output = json.dumps({
+        "component": "daimon-matrix",
+        "imports": [
+            {"module": name, "file_sha256": hashlib.sha256(
+                (matrix / "src" / files_by_module[name]).read_bytes()
+            ).hexdigest()}
+            for name in imports
+        ],
+    }, sort_keys=True, separators=(",", ":")) + "\n"
+    probes = {probe["name"]: probe for probe in first["installations"][0]["probes"]}
+    assert probes["import"]["output_sha256"] == hashlib.sha256(import_output.encode()).hexdigest()
     second = produce_evidence(plan)
     assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
     replay_evidence(first, plan)

@@ -99,6 +99,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
         "src/daimon_matrix/__init__.py": b'__version__ = "0.1.0"\n',
         "src/daimon_matrix/cli.py": b"def main() -> None:\n    return None\n",
         "src/daimon_matrix/py.typed": b"\n",
+        "src/daimon_core/__init__.py": b'"""Protocol primitives."""\n',
+        "src/daimon_core/canonical.py": b"VALUE = 1\n",
+        "src/daimon_core/identity.py": b"VALUE = 2\n",
+        "src/daimon_core/py.typed": b"",
     }
     for relative, raw in matrix_files.items():
         target = matrix / relative
@@ -177,6 +181,10 @@ def _qualification(matrix: Path, cluster: Path, tribe: Path) -> dict:
             "src/daimon_matrix/__init__.py",
             "src/daimon_matrix/cli.py",
             "src/daimon_matrix/py.typed",
+            "src/daimon_core/__init__.py",
+            "src/daimon_core/canonical.py",
+            "src/daimon_core/identity.py",
+            "src/daimon_core/py.typed",
         )
     }
     distribution = "daimon_matrix-0.1.0.dist-info"
@@ -207,16 +215,11 @@ def _qualification(matrix: Path, cluster: Path, tribe: Path) -> dict:
     matrix_sdist = artifact_root / "daimon_matrix-0.1.0.tar.gz"
     sdist_files = {
         f"daimon_matrix-0.1.0/{path}": (matrix / path).read_bytes()
-        for path in (
-            ".gitignore",
-            "LICENSE",
-            "README.md",
-            "pyproject.toml",
-            "src/daimon_matrix/__init__.py",
-            "src/daimon_matrix/cli.py",
-            "src/daimon_matrix/py.typed",
-        )
+        for path in (".gitignore", "LICENSE", "README.md", "pyproject.toml")
     }
+    sdist_files.update({
+        f"daimon_matrix-0.1.0/src/{path}": raw for path, raw in package_files.items()
+    })
     sdist_files["daimon_matrix-0.1.0/PKG-INFO"] = _matrix_metadata(matrix)
     with tarfile.open(matrix_sdist, mode="w:gz") as sdist_archive:
         for name, raw in sdist_files.items():
@@ -1068,7 +1071,7 @@ def test_python_build_artifacts_are_structural_not_text_fixtures(
             for name in wheel_archive.namelist()
             if not name.endswith(".dist-info/RECORD")
         }
-    wheel_files["daimon_matrix/cli.py"] = b"def main(): return 'substituted'\n"
+    wheel_files["daimon_core/canonical.py"] = b"VALUE = 3\n"
     record_name = "daimon_matrix-0.1.0.dist-info/RECORD"
     record = "".join(
         f"{name},sha256="

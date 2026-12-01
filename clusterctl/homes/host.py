@@ -99,12 +99,15 @@ def register(config_path, reference, home, *, previous_digest, withdraw=False):
         if not actor or actor.kind != "being" or not actor.enabled:
             raise ValueError("current_home_identity_binding_required")
         if actor.revision != home["owner_revision"]:
-            # A byte-copy selection leaves the original credential binding
-            # intact. It can use the host's existing signed-owner acceptance;
-            # ordinary registrations still require the current signed revision.
+            # Migration retains the exact owner key and the host's existing
+            # signed-owner acceptance. Switch brokers only between bindings
+            # that both enforce exact sync digests.
+            migration_fields = {"artifact_copy", "require_sync_digest"}
+            if old and old.get("require_sync_digest") and home.get("require_sync_digest"):
+                migration_fields.add("backend")
             unchanged_binding = old is not None and (
-                {key: value for key, value in old.items() if key != "artifact_copy"}
-                == {key: value for key, value in home.items() if key != "artifact_copy"}
+                {key: value for key, value in old.items() if key not in migration_fields}
+                == {key: value for key, value in home.items() if key not in migration_fields}
             )
             if not unchanged_binding or not sessions.owner(
                 private_text(old["owner_token_file"]), home=reference, subject=actor,

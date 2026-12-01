@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlencode
 
 from .authority import NativeAuthority
 from .policy import Policy, validate_audience
-from .registry import Registry
+from .registry import Registry, projection_digest
 from .sessions import Sessions
 from .styles import StyleConsumer
 
@@ -85,7 +85,7 @@ def validate_config(config, *, credential_uid=None):
             not isinstance(reference, str)
             or not re.fullmatch("[A-Za-z0-9:_-]{1,128}", reference)
             or not isinstance(home, dict)
-            or set(home) - {"artifact_copy"}
+            or set(home) - {"artifact_copy", "require_sync_digest"}
             != {
                 "name",
                 "owner_being_ref",
@@ -127,6 +127,9 @@ def validate_config(config, *, credential_uid=None):
             ):
                 raise ValueError("invalid_home_ring")
             origin(peer["url"])
+        if "require_sync_digest" in home and (type(home["require_sync_digest"]) is not bool
+                                               or not home["backend"]):
+            raise ValueError("invalid_home_sync_digest_policy")
         Backend(home)
         if "artifact_copy" in home:
             ArtifactCopy(home)
@@ -476,11 +479,17 @@ class Application:
                 home, payload['resource'], payload['version'], reader, False))
             return {'schema': 'dm.review-access/v1', **payload, 'allowed': allowed}
         if operation == "sync":
-            if payload:
+            if not isinstance(payload, dict) or set(payload) - {"expected_digest"}:
                 raise ValueError("home_sync_takes_no_manifest_from_client")
+            expected = payload.get("expected_digest")
+            if "expected_digest" in payload or receiving.get("require_sync_digest"):
+                if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
+                    raise ValueError("home_sync_digest_required")
             with self.locks[home]:
                 revision = self.registry.revision(home)
                 state = self.backends[home].state()
+                if expected is not None and not hmac.compare_digest(projection_digest(state), expected):
+                    raise ValueError("home_sync_wrong_store")
                 actors = self.authority.actors()
                 return self.registry.register(
                     home=home,

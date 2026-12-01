@@ -672,6 +672,39 @@ def test_owner_publication_uses_one_request_local_actor_catalog(tmp_path):
     assert authority.reads == 3
 
 
+def test_digest_fenced_sync_only_confirms_the_selected_broker_state(tmp_path):
+    from clusterctl.homes.registry import projection_digest
+
+    authority = Authority()
+    state = {"schema": 1, "entries": [selected("a" * 32, "human")]}
+    expected = projection_digest(state)
+
+    class Broker:
+        def state(self):
+            return state
+
+    home = {"owner_being_ref": "owner-one", "owner_revision": "v1",
+            "owner_token_file": key(tmp_path, "owner", "credential"),
+            "require_sync_digest": True}
+    app = Application({"homes": {"one": home}}, authority, Sessions(tmp_path / "state"),
+                      backends={"one": Broker()})
+    with pytest.raises(ValueError, match="home_sync_digest_required"):
+        app.owner("one", "credential", "sync", {})
+    with pytest.raises(ValueError, match="home_sync_wrong_store"):
+        app.owner("one", "credential", "sync", {"expected_digest": "f" * 64})
+    assert app.registry.revision("one") == 0
+    app.owner("one", "credential", "sync", {"expected_digest": expected})
+    assert app.registry.revision("one") == 1
+
+    state["entries"] = [selected("a" * 32, "human", title="Replacement broker edition")]
+    with pytest.raises(ValueError, match="home_sync_wrong_store"):
+        app.owner("one", "credential", "sync", {"expected_digest": expected})
+    assert app.registry.revision("one") == 1
+    successor = projection_digest(state)
+    assert app.owner("one", "credential", "sync", {"expected_digest": successor})["digest"] == successor
+    assert app.registry.revision("one") == 2
+
+
 def test_http_proof_snapshot_reuses_actor_reads_but_not_later_revocation(tmp_path, monkeypatch):
     from clusterctl.homes.authority import NativeAuthority
     from tests.test_home_passkeys import system, approved

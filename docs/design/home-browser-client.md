@@ -156,3 +156,29 @@ this is not a second Home store or a guest publisher. Install the compatible
 gateway before selecting that client. Keep owner credentials in their receiving
 private custody and deliver only the selected being's own credential. Other
 bodies' established loopback clients remain unchanged.
+
+## Staging copied artifact bytes
+
+A Home gateway binding may select a private copy for an exact set of artifact
+editions. Its optional `artifact_copy` holds a fixed loopback `backend` URL and
+an `editions` object mapping each registered artifact reference to one full
+version digest. Use the configured Home gateway reader credential at that
+loopback broker. Keep that broker read-only, with no public ingress.
+
+The gateway first authorizes the current visitor, exact edition and requested
+file under the usual Home policy. The download and isolated renderer then use
+the selected backend for those bytes and require its matching version header.
+Other editions still use the authoritative broker. State validation, owner
+sync and deployments continue to use the authoritative broker.
+
+Before selecting a copy in the pair's binding, qualify all selected bytes and
+both HTTP routes against the real copy. Confirm denial for a reader without
+access and for a revoked isolated renderer context. Remove `artifact_copy`
+and restore the prior gateway selection to roll back. This operation leaves
+the publication writer and its state in place.
+
+Use the gateway host binding writer for both selection and rollback. If the
+owner's signed revision has advanced, a copy-only change can retain the
+previous credential binding when the host has already accepted the current
+signed owner for that same credential. Other binding changes use the usual
+registration checks.

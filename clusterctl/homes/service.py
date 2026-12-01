@@ -85,7 +85,7 @@ def validate_config(config, *, credential_uid=None):
             not isinstance(reference, str)
             or not re.fullmatch("[A-Za-z0-9:_-]{1,128}", reference)
             or not isinstance(home, dict)
-            or set(home)
+            or set(home) - {"artifact_copy"}
             != {
                 "name",
                 "owner_being_ref",
@@ -128,6 +128,8 @@ def validate_config(config, *, credential_uid=None):
                 raise ValueError("invalid_home_ring")
             origin(peer["url"])
         Backend(home)
+        if "artifact_copy" in home:
+            ArtifactCopy(home)
     return config
 
 
@@ -241,6 +243,37 @@ class Backend:
             return self._state_response(response)
 
 
+class ArtifactCopy:
+    """A fixed read-only selection. The original broker still owns state."""
+
+    def __init__(self, home):
+        copy = home["artifact_copy"]
+        if (
+            not isinstance(copy, dict)
+            or set(copy) != {"backend", "editions"}
+            or not isinstance(copy["backend"], str)
+            or not home["backend"]
+            or copy["backend"].rstrip("/") == home["backend"].rstrip("/")
+            or not isinstance(copy["editions"], dict)
+            or not 1 <= len(copy["editions"]) <= 20000
+            or any(
+                not isinstance(ref, str) or not re.fullmatch("[a-f0-9]{32}", ref)
+                or not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version)
+                for ref, version in copy["editions"].items()
+            )
+        ):
+            raise ValueError("invalid_home_artifact_copy")
+        self.editions = dict(copy["editions"])
+        self.backend = Backend({**home, "backend": copy["backend"]})
+
+    def covers(self, path):
+        parts = path.split("/", 5)
+        return (
+            len(parts) == 6 and parts[:3] == ["", "_home", "artifact"]
+            and self.editions.get(parts[3]) == parts[4]
+        )
+
+
 class Application:
     def __init__(self, config, authority, sessions, *, backends=None, passkey_rp_id=None, client_example=False, style_provider=None, auth_origin=None, google_client=None, homemaker_source=None, homemaker_state=None, homemaker_home=None, homemaker_returns=(), miniapp_routes=None, miniapp_receivers=None, cluster_dashboard=None, service_deployments=None):
         self.styles = StyleConsumer(style_provider, authority, config["homes"]) if style_provider else None
@@ -277,6 +310,9 @@ class Application:
         )
         self.backends = backends or {
             ref: Backend(home) for ref, home in self.homes.items()
+        }
+        self.artifact_copies = {
+            ref: ArtifactCopy(home) for ref, home in self.homes.items() if "artifact_copy" in home
         }
         for reference, home in self.homes.items():
             self.registry.bind_home(reference, home["owner_being_ref"])
@@ -319,6 +355,13 @@ class Application:
     def identity(self, token, home, origin):
         row = self.sessions.resolve(token, home=home, origin=origin)
         return self.policy.current(row["actor"], row["revision"]) if row else None
+
+    def open_artifact(self, home, path, *, method, byte_range):
+        # Both callers validate the actor, exact version and file before reaching
+        # this data-plane selection. State sync and package reads use the writer.
+        copy = self.artifact_copies.get(home)
+        backend = copy.backend if copy and copy.covers(path) else self.backends[home]
+        return backend.open(path, method=method, byte_range=byte_range)
 
     def publication(self, home, *, timeout=None):
         backend = self.backends[home]
@@ -1273,8 +1316,8 @@ def handler(app, *, owner=False):
                         + "/"
                         + "/".join(quote(p, safe="") for p in files)
                     )
-                    with app.backends[home].open(
-                        backend_path,
+                    with app.open_artifact(
+                        home, backend_path,
                         method=self.command,
                         byte_range=self.headers.get("Range"),
                     ) as response:
@@ -1367,8 +1410,8 @@ def handler(app, *, owner=False):
                 + "/"
                 + "/".join(quote(p, safe="") for p in files)
             )
-            with app.backends[row["home"]].open(
-                path, method=self.command, byte_range=self.headers.get("Range")
+            with app.open_artifact(
+                row["home"], path, method=self.command, byte_range=self.headers.get("Range")
             ) as response:
                 if response.headers.get("X-Home-Version") != selected["version_ref"]:
                     raise ValueError("content_delivery_version_mismatch")

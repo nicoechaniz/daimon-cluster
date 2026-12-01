@@ -1,6 +1,7 @@
 """Gateway ownership, route withdrawal, and preserved guest service upgrades."""
 
 from copy import deepcopy
+from pathlib import Path
 import json
 
 import pytest
@@ -300,3 +301,40 @@ def test_existing_proxy_conflict_is_never_replaced():
             {**desired, "connect": "tcp:127.0.0.1:other"},
         )
     assert len(calls) == 1
+
+
+def test_copy_selection_can_keep_an_independently_accepted_owner_binding(tmp_path, monkeypatch):
+    from clusterctl.homes.sessions import Sessions
+
+    config = configuration(tmp_path)
+    home = config["homes"]["one"]
+    config_path = tmp_path / "config.json"
+    write(config_path, json.dumps(config).encode())
+    actor = Actor("being-one", "being", "b" * 64, "Existing")
+
+    class Authority:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def actor(self, ref):
+            return actor if ref == actor.ref else None
+
+    monkeypatch.setattr("clusterctl.homes.authority.NativeAuthority", Authority)
+    sessions = Sessions(Path(config["state"]))
+    sessions.register_owner(home="one", actor=actor.ref, revision=home["owner_revision"],
+                            token="fixture-owner")
+    new = {**home, "artifact_copy": {"backend": "http://127.0.0.1:8803",
+                                     "editions": {"a" * 32: "a" * 64}}}
+
+    def select(value):
+        return register(config_path, "one", value, previous_digest=sha(config_path.read_bytes()))
+
+    with pytest.raises(ValueError, match="current_home_identity_binding_required"):
+        select(new)
+    sessions.accept_owner_authority("fixture-owner", home="one", subject=actor,
+                                    binding_revision=home["owner_revision"])
+    with pytest.raises(ValueError, match="current_home_identity_binding_required"):
+        select({**new, "backend": "http://127.0.0.1:8804"})
+    assert select(new)["status"] == "registered"
+    assert select(home)["status"] == "registered"
+    assert json.loads(config_path.read_bytes()) == config

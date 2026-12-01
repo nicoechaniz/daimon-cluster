@@ -1109,3 +1109,95 @@ def test_public_native_human_read_is_own_home_only_and_creates_no_sessions(tmp_p
         authority.people['owner-one'] = Actor('owner-one', 'being', 'v2', 'owner-one')
         assert request()[0] == 403
     assert session_count() == before
+
+
+def test_copied_bytes_preserve_live_authority_and_leave_new_editions_on_writer(tmp_path):
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+
+    authority = Authority()
+    first = selected("a" * 32, "human")
+    next_edition = selected("a" * 32, "human", title="New edition")
+    state = {"schema": 1, "entries": [first]}
+    byte_reads = []
+    origin = "https://one.example"
+    reader_key = key(tmp_path, "copy-reader", "fixture-reader")
+
+    def broker(label):
+        class Broker(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                assert self.headers["Authorization"] == "Bearer fixture-reader"
+                if self.path == "/_home/state":
+                    assert label == "writer"
+                    data = json.dumps(state).encode()
+                    version = None
+                else:
+                    version = self.path.split("/")[4]
+                    byte_reads.append((label, version))
+                    data = label.encode()
+                self.send_response(200)
+                if version:
+                    self.send_header("X-Home-Version", version)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        return Broker
+
+    with serving(broker("writer")) as writer, serving(broker("copy")) as copy:
+        home = {
+            "owner_being_ref": "owner-one", "public_url": origin,
+            "vpn_url": "https://vpn-one.example", "backend": writer,
+            "gateway_token_file": reader_key,
+            "artifact_copy": {"backend": copy, "editions": {first["artifact_ref"]: first["version_ref"]}},
+        }
+        sessions = Sessions(tmp_path / "authority")
+        app = Application({"homes": {"one": home},
+                           "content_public_url": "https://content.example",
+                           "content_vpn_url": "https://vpn-content.example"}, authority, sessions)
+
+        def register(expected):
+            app.registry.register(home="one", owner="owner-one", state=state,
+                                  expected_revision=expected, known_actor=authority.actor,
+                                  known_tribe=lambda _: False)
+
+        register(0)
+        owner = sessions.issue(home="one", origin=origin, subject=authority.actor("human-one"))
+        stranger = sessions.issue(home="one", origin=origin, subject=authority.actor("human-two"))
+        stable = "/works/" + first["artifact_ref"] + "/current/data.txt"
+        with serving(handler(app)) as gateway:
+            def read(path, token=None, host="one.example"):
+                with closing(HTTPConnection(urlsplit(gateway).netloc)) as connection:
+                    headers = {"Host": host}
+                    if token:
+                        headers["Cookie"] = "__Host-home=" + token
+                    connection.request("GET", path, headers=headers)
+                    response = connection.getresponse()
+                    return response.status, response.read()
+
+            assert read(stable, stranger)[0] == 404
+            assert not byte_reads
+            assert read(stable, owner) == (200, b"copy")
+            content = sessions.content_read(home="one", origin=origin,
+                content_origin="https://content.example", resource=first["artifact_ref"],
+                version=first["version_ref"], subject=authority.actor("human-one"),
+                parent_token=owner)
+            content_path = "/r/" + content + "/data.txt"
+            assert read(content_path, host="content.example") == (200, b"copy")
+
+            next_edition["versions"] = [first]
+            state["entries"] = [next_edition]
+            register(1)
+            assert read(stable, owner) == (200, b"writer")
+            assert read(content_path, host="content.example") == (200, b"copy")
+            sessions.revoke(home="one", token=owner)
+            assert read(stable, owner)[0] == 404
+            assert read(content_path, host="content.example")[0] == 404
+
+    assert byte_reads == [
+        ("copy", first["version_ref"]), ("copy", first["version_ref"]),
+        ("writer", next_edition["version_ref"]), ("copy", first["version_ref"]),
+    ]

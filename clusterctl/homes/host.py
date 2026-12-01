@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .provision import regular, replace, sha
-from .service import validate_config
+from .service import private_text, validate_config
 from .registry import Registry
 from .sessions import Sessions
 
@@ -70,7 +70,8 @@ def register(config_path, reference, home, *, previous_digest, withdraw=False):
     if info.st_mode & 0o077:
         raise ValueError("private_gateway_configuration_required")
     config = validate_config(json.loads(original))
-    registry = Registry(Sessions(Path(config["state"])))
+    sessions = Sessions(Path(config["state"]))
+    registry = Registry(sessions)
     for retained_ref, retained_home in config["homes"].items():
         registry.bind_home(retained_ref, retained_home["owner_being_ref"])
     old = config["homes"].get(reference)
@@ -95,12 +96,21 @@ def register(config_path, reference, home, *, previous_digest, withdraw=False):
             authority_source=Path(config["authority_source"]),
         )
         actor = authority.actor(home["owner_being_ref"])
-        if (
-            not actor
-            or actor.kind != "being"
-            or actor.revision != home["owner_revision"]
-        ):
+        if not actor or actor.kind != "being" or not actor.enabled:
             raise ValueError("current_home_identity_binding_required")
+        if actor.revision != home["owner_revision"]:
+            # A byte-copy selection leaves the original credential binding
+            # intact. It can use the host's existing signed-owner acceptance;
+            # ordinary registrations still require the current signed revision.
+            unchanged_binding = old is not None and (
+                {key: value for key, value in old.items() if key != "artifact_copy"}
+                == {key: value for key, value in home.items() if key != "artifact_copy"}
+            )
+            if not unchanged_binding or not sessions.owner(
+                private_text(old["owner_token_file"]), home=reference, subject=actor,
+                binding_revision=old["owner_revision"],
+            ):
+                raise ValueError("current_home_identity_binding_required")
         config["homes"] = proposed
     validate_config(config)
     if sha(original) != previous_digest:
@@ -238,7 +248,6 @@ def register_identity(config_path, row, authority, *, previous_source_digest):
 def accept_owner_authority(config_path, reference, *, previous_digest):
     """Explicit host operation; retain key bytes, actor, home and base revision."""
     from .authority import NativeAuthority
-    from .service import private_text
 
     original = regular(config_path)
     if Path(config_path).stat().st_mode & 0o077 or sha(original) != previous_digest:

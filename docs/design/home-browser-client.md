@@ -176,3 +176,9 @@ both HTTP routes against the real copy. Confirm denial for a reader without
 access and for a revoked isolated renderer context. Remove `artifact_copy`
 and restore the prior gateway selection to roll back. This operation leaves
 the publication writer and its state in place.
+
+Use the gateway host binding writer for both selection and rollback. If the
+owner's signed revision has advanced, a copy-only change can retain the
+previous credential binding when the host has already accepted the current
+signed owner for that same credential. Other binding changes use the usual
+registration checks.

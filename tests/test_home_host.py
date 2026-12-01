@@ -336,5 +336,12 @@ def test_copy_selection_can_keep_an_independently_accepted_owner_binding(tmp_pat
     with pytest.raises(ValueError, match="current_home_identity_binding_required"):
         select({**new, "backend": "http://127.0.0.1:8804"})
     assert select(new)["status"] == "registered"
+    strict = {**new, "require_sync_digest": True}
+    assert select(strict)["status"] == "registered"
+    replacement = {**strict, "backend": "http://127.0.0.1:8804"}
+    with pytest.raises(ValueError, match="current_home_identity_binding_required"):
+        select({**replacement, "require_sync_digest": False})
+    assert select(replacement)["status"] == "registered"
+    assert select(strict)["status"] == "registered"
     assert select(home)["status"] == "registered"
     assert json.loads(config_path.read_bytes()) == config

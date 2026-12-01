@@ -182,3 +182,15 @@ owner's signed revision has advanced, a copy-only change can retain the
 previous credential binding when the host has already accepted the current
 signed owner for that same credential. Other binding changes use the usual
 registration checks.
+
+### Compare-and-swap on the publication source
+
+A binding with `require_sync_digest: true` accepts owner `sync` only with
+`{"expected_digest":"..." }`, using the SHA-256 of the exact canonical
+publisher projection. The gateway reads its configured broker and compares
+the digest before creating a registry receipt. The client cannot submit a
+manifest. A legacy empty request or an expected digest from an unselected
+store cannot confirm a write under this binding. Enable this mode only after
+the selected publisher supports it. A binding switch that relies on retained
+owner authority can change brokers only when both sides already require the
+digest, with the owner key, origins and account unchanged.

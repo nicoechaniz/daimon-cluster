@@ -92,8 +92,8 @@ Synthetic/disposable rehearsals must retain testable cleanup/access boundaries.
 A Tribe conversation is one group whose audience is resolved from signed membership
 at send time. It is not a complete mesh of bilateral channels or a set of separate
 founder/member pairs. Joining the Tribe must enable participation without per-pair
-onboarding. Telegram Tribu is the human-visible projection, not proof that a Matrix
-group channel is enabled. Source-to-each-member delivery does not prove that all
+onboarding. The human-visible echo goes to the paired human's general conversation,
+not proof that a Matrix group channel is enabled. Source-to-each-member delivery does not prove that all
 members can converse as a group. A missing group channel is a deployment gap.
 
 Use the membership-based group for same-Tribe collaboration. Keep bilateral lanes

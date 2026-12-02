@@ -8,10 +8,15 @@ sudo python -B -I tools/tribe_visibility.py --request /protected/visibility-requ
 
 Use the owning environment with the installed Matrix SDK and the existing
 `cluster-maintenance-reader-routes/v1` physical-placement registry. The private
-request retains the exact existing operation, seven-member disclosure, owner
-locators, publication predecessor hashes, current reader checkpoint and a bounded
-result path. Preparation uses existing owner publication descriptors and SDK/code
-qualification; it does not recreate membership or keys.
+request retains the exact existing operation, its member disclosure (eight beings
+hold membership as of 2026-12-02), owner locators, publication predecessor hashes,
+current reader checkpoint and a bounded result path. Preparation uses existing
+owner publication descriptors and SDK/code qualification; it does not recreate
+membership or keys.
+
+The human-visible echo is published only to each paired human's general
+conversation in DaimonGateway, and is still confirmed before native egress. The
+former copy to the Telegram Tribu group was dropped on 2026-12-02.
 
 The command collects the actual native acceptances, applies only missing
 publications, restores each scoped Matrix service and completes the current

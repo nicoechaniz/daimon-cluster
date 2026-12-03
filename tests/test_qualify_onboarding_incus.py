@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -77,31 +78,72 @@ def test_project_must_be_restricted_isolated_with_an_empty_default_profile(chang
 
 class Guest:
     def __init__(self, ready):
-        self.ready, self.calls = ready, []
+        self.ready, self.calls = list(ready), []
 
     def instance(self, plan):
         return 'dm-' + plan['name']
 
     def _dispatch(self, plan, argv, **options):
         self.calls.append(argv)
-        return json.dumps(self.ready) if argv[-1].endswith("is not None))") else ''
+        if 'dpkg-query' in ' '.join(argv):
+            return json.dumps(self.ready.pop(0))
+        return ''
 
 
-def test_guest_prerequisite_is_seeded_only_when_missing_and_only_from_its_pin(tmp_path):
+def manifest(tmp_path, *, requested=('python3-venv', 'rsync')):
+    rows = []
+    for name in ('python3-venv', 'rsync', 'libfixture1'):
+        raw = ('pinned ' + name).encode()
+        (tmp_path / (name + '_1.0_amd64.deb')).write_bytes(raw)
+        rows.append(dict(package=name, version='1.0', file=name + '_1.0_amd64.deb',
+                         sha256=hashlib.sha256(raw).hexdigest()))
+    raw = json.dumps(dict(schema=incus.PACKAGES_SCHEMA, requested=list(requested), packages=rows)).encode()
+    (tmp_path / 'manifest.json').write_bytes(raw)
+    return dict(guest_packages=str(tmp_path / 'manifest.json'), guest_packages_sha256=hashlib.sha256(raw).hexdigest())
+
+
+def test_guest_packages_are_seeded_only_when_missing_and_only_from_their_pins(tmp_path):
     plan = {'name': 'qualify-e2e-x'}
-    package = tmp_path / 'rsync.deb'
-    package.write_bytes(b'pinned package')
-    pin = hashlib.sha256(b'pinned package').hexdigest()
-    ready = Guest(True)
-    assert incus.seed_prerequisites(ready, plan, {}) is False and len(ready.calls) == 1
+    selection = manifest(tmp_path)
+    ready = Guest([True])
+    assert incus.seed_prerequisites(ready, plan, selection) is False and len(ready.calls) == 1
+    assert ready.calls[0][-2:] == ['python3-venv', 'rsync']
     with pytest.raises(OnboardingError, match='qualification_guest_prerequisite_required'):
-        incus.seed_prerequisites(Guest(False), plan, {})
-    with pytest.raises(OnboardingError, match='qualification_guest_prerequisite_changed'):
-        incus.seed_prerequisites(Guest(False), plan, dict(guest_package=str(package), guest_package_sha256='0' * 64))
-    missing = Guest(False)
-    assert incus.seed_prerequisites(missing, plan, dict(guest_package=str(package), guest_package_sha256=pin))
-    assert missing.calls[1][:3] == ['file', 'push', str(package)]
-    assert missing.calls[2][-1] == pin
+        incus.seed_prerequisites(Guest([False]), plan, {})
+    missing = Guest([False, True])
+    assert incus.seed_prerequisites(missing, plan, selection)
+    pushed = [argv for argv in missing.calls if argv[:2] == ['file', 'push']]
+    assert [Path(argv[2]).name for argv in pushed] == ['python3-venv_1.0_amd64.deb', 'rsync_1.0_amd64.deb',
+                                                         'libfixture1_1.0_amd64.deb']
+    install = next(argv for argv in missing.calls if 'dpkg' in ' '.join(argv) and 'dpkg-query' not in ' '.join(argv))
+    assert json.loads(install[-1]) == {row['file']: row['sha256'] for row in json.loads(
+        (tmp_path / 'manifest.json').read_bytes())['packages']}
+    # Still missing after the install is a refusal, not a silent success.
+    with pytest.raises(OnboardingError, match='qualification_guest_prerequisite_required'):
+        incus.seed_prerequisites(Guest([False, False]), plan, selection)
+
+
+@pytest.mark.parametrize('change', ['manifest-pin', 'package-bytes', 'extra-field'])
+def test_changed_package_manifest_or_bytes_are_refused_before_any_push(tmp_path, change):
+    selection = manifest(tmp_path)
+    if change == 'manifest-pin':
+        selection['guest_packages_sha256'] = '0' * 64
+    elif change == 'package-bytes':
+        (tmp_path / 'rsync_1.0_amd64.deb').write_bytes(b'changed')
+    else:
+        value = json.loads((tmp_path / 'manifest.json').read_bytes())
+        value['packages'][0]['script'] = 'postinst'
+        raw = json.dumps(value).encode()
+        (tmp_path / 'manifest.json').write_bytes(raw)
+        selection['guest_packages_sha256'] = hashlib.sha256(raw).hexdigest()
+    guest = Guest([False])
+    with pytest.raises(OnboardingError):
+        incus.seed_prerequisites(guest, {'name': 'qualify-e2e-x'}, selection)
+    assert not [argv for argv in guest.calls if argv[:2] == ['file', 'push']]
+
+
+def test_plan_resources_fit_the_project_disk_limit():
+    assert incus.RESOURCES['root_gib'] + incus.RESOURCES['home_gib'] + incus.RESOURCES['cold_gib'] <= 45 - 1
 
 
 def test_build_keeps_pinned_hmk_scripts_readable_under_operator_umask(tmp_path, monkeypatch):

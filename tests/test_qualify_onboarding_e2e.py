@@ -99,3 +99,25 @@ def test_command_line_run_retires_and_removes_temporary_state(tmp_path, monkeypa
     assert report['state'] == 'complete' and report['retirement']['state'] == 'retired'
     assert report['total_elapsed_seconds'] <= time.monotonic() - started
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('argv', [
+    ['--test-identity'],
+    ['--home-release', '/nonexistent.tar', '--home-release-sha256', 'a' * 64],
+    ['--incus-project', 'qualify-e2e', '--pool', 'qualify-e2e', '--image', 'a' * 64, '--code', '/code',
+     '--release-digest', 'b' * 64, '--home-release', '/home.tar', '--home-release-sha256', 'c' * 64],
+    ['--incus-project', 'qualify-e2e', '--pool', 'qualify-e2e', '--image', 'a' * 64, '--code', '/code',
+     '--release-digest', 'b' * 64, '--guest-packages', '/manifest.json'],
+])
+def test_actual_identity_home_and_packages_need_their_complete_isolated_selection(argv):
+    with pytest.raises(SystemExit) as stopped:
+        e2e.main(argv)
+    assert stopped.value.code == 2
+
+
+def test_synthetic_run_reports_the_stages_it_does_not_establish(tmp_path):
+    report = e2e.run(tmp_path / 'state', timeout=120, interrupt=None)
+    assert set(report['stage_modes'].values()) == {'synthetic'}
+    assert report['identity_custody'] == 'synthetic' and report['home'] == 'synthetic'
+    assert {'native-identity-ceremony', 'home-deployment', 'matrix-native-admission-and-group-roster',
+            'human-device-acceptance'} <= set(report['not_established'])

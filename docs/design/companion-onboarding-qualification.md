@@ -139,37 +139,93 @@ an isolated Incus project, and their timings must come from that run.
 
 With `--incus-project`, the same run executes the environment, context and
 memory stages through the ordinary `HostBackend` adapters in an operator-created
-`qualify-*` project. Identity, access, Home/Conversation and Matrix keep their
-synthetic owners, because their actual adapters need custody, provider accounts,
-the shared Home and the real roster.
+`qualify-*` project. `--test-identity` adds the actual identity stage and
+`--home-release` a disposable Home for the conversation stage (see below).
+Access, the Conversation route and provider, and Matrix keep their synthetic
+owners.
 
 ```sh
+incus storage create "$pool" btrfs size=45GiB
 incus project create "$project" -c restricted=true -c restricted.devices.disk=allow \
     -c features.images=false -c features.profiles=true -c features.storage.volumes=true \
-    -c limits.instances=2 -c limits.cpu=4 -c limits.memory=6GiB -c limits.disk=30GiB
-python3 -m tools.qualify_onboarding_e2e --incus-project "$project" --pool "$pool" \
+    -c limits.instances=2 -c limits.cpu=4 -c limits.memory=6GiB -c limits.disk=45GiB
+python3 -m tools.qualify_guest_packages --guest-status "$image_dpkg_status" \
+    --output "$packages" python3-venv rsync git nodejs
+sudo python3 -m tools.qualify_onboarding_e2e --incus-project "$project" --pool "$pool" \
     --image "$vm_image_fingerprint" --code "$sealed_code" --release-digest "$release_digest" \
-    --guest-package "$rsync_deb" --guest-package-sha256 "$rsync_sha256" \
-    --interrupt context --interrupt-at after
+    --guest-packages "$packages/manifest.json" --guest-packages-sha256 "$manifest_sha256" \
+    --test-identity --home-release "$home_tar" --home-release-sha256 "$home_sha256" \
+    --interrupt identity --interrupt-at after --consent-delay 5
 ```
 
 The project must be restricted, image-inheriting and have an empty default
 profile; the tool refuses anything else. Code mounts use `shift`, which Incus
 refuses under `restricted.devices.disk.paths`, so that key stays unset. The plan
-selects bounded resources (8 GiB root, 12 GiB Home, 4 GiB cold, 2 CPU, 4 GiB),
-which fit the 30 GiB project disk limit including the VM state volume. The
-operator builds and seals the receiving code with `tools.build_onboarding_code`
-and owns it as the user running the worker; the tool creates one fresh
-empty-history seed and captures it.
+selects the deployed resource profile (8 GiB root, 22 GiB Home, 4 GiB cold,
+2 CPU, 4 GiB), which fits the 45 GiB project disk limit including the VM state
+volume. Check at least 10 GiB of available host memory and 50 GiB of free disk
+before creating the pool.
+
+The operator builds the receiving code with `tools.build_onboarding_code`,
+including the pinned Matrix wheelhouse from `tools.build_onboarding_sdk`
+(`--sdk`), so that the context stage installs the SDK venv offline in the guest.
+The guest verifies the release as root-owned, so the worker runs as root and the
+sealed tree is owned by root (the release digest does not depend on the owner).
+The tool creates one fresh empty-history seed and captures it.
 
 Every instance and volume the run creates carries the disposable marker. The VM
 and its two volumes always retire, also after a failed run, and absence is read
-back. Delete the project, a dedicated pool and its cached image volume afterwards.
+back. Delete the project, the dedicated pool and its cached image volume
+afterwards.
 
-A network-isolated guest cannot run the bundle's `apt-get` step, and the pinned
-Debian 13 VM image has no `rsync`. `--guest-package` installs only that pinned
-package, only when it is missing. This is a qualification stand-in for the
+### Offline guest packages
+
+The guest has no network device, so the bundle's `apt-get` step cannot run, and
+the pinned Debian 13 VM image lacks `python3-venv` (needed for the SDK venv),
+`rsync` (native state placement), `git` and `nodejs`.
+`tools.qualify_guest_packages` reads the image's own `/var/lib/dpkg/status`
+(from one disposable probe guest), lets apt resolve the missing closure against
+it from the host's signed Debian sources, downloads exactly those versions and
+writes a manifest pinning each `.deb` by SHA-256 (29 packages for these four).
+`--guest-packages` verifies the manifest pin and every file on the host, pushes
+them, verifies them again in the guest and installs them with `dpkg -i` only when
+a requested package is missing. This is a qualification stand-in for the
 dependency step, not a stage adapter.
+
+### Actual identity with isolated test custody
+
+`--test-identity` runs the ordinary identity stage (`HostBackend._identity`)
+with a second `HostBackend` whose intake, review projection and custody paths all
+resolve inside the run's private state (a path that resolves outside it is
+refused). Each run creates its own test Source binding (marked `test`), an
+instruction signed by the run's test founder key and a custody policy pinning
+both. The worker publishes the exact review; the paired human approves it
+through `onboarding_consent.submit`; after the founder's signed approval the
+operator issues the grant through `CustodyPolicy.issue`. The stage then runs the
+native `FirstCustody` genesis (root and recovery holders, intent, shares,
+aggregate, backup and restore witness) and the guest target enrollment
+(prepare, Root activation, credential response and apply) unchanged. No host
+configuration, real custody directory or real grant is read. Retirement signs
+the identity retirement intent, revokes the test grant and policy and removes the
+run's test custody.
+
+### Disposable Home
+
+`--home-release` selects a pinned archive of `AlterMundi/daimon-home`
+(`git archive <commit> daimon_home`, pinned by SHA-256). The conversation stage
+unpacks it in the guest, runs Home's own onboarding adapter (`prepare`, then
+`verify`) as the body's service user with pair references taken from the
+identity stage's native, signature-verified coordinates, serves the DAC on the
+guest's loopback through a transient systemd unit and publishes one note through
+Home's own MCP publisher with the daimon's credential. The human then reads it
+back with the exact author (`being_ref`) and edition; anonymous and unbound
+credentials are refused. The two bearer credentials are generated per run, kept
+in the run's private state and reach the guest only on stdin and an inherited
+descriptor. Retirement stops the unit, removes the guest's Home state and
+release, and reads back their absence. The Conversation route and its simulator
+provider remain synthetic.
+
+### Earlier findings
 
 The first run exposed that a cold VM job without a selected Conversation bundle
 created its fresh memory pool on the virtiofs Home, where SQLite WAL fails with a
@@ -178,10 +234,27 @@ the native root disk for every VM job, with or without a bundle, before the
 receiver writes them. It also showed that pinned HMK scripts in a release built
 under umask 0077 were unreadable to the guest; the builder now fixes their mode.
 
-A complete run (Debian 13 KVM, one SIGKILL after the context effect) took 39 s
-end to end: 10.3 s environment, 0.9 s context active (5.1 s span including the
-killed worker), 1.7 s memory, 25.1 s of synthetic consent waits (5 s per answer)
-and 5.0 s signing wait inside a 5.1 s admission. The resumed worker kept every
-operation ID, observed the completed context without dispatching it again and
-recorded zero duplicate effects. Retirement took 0.9 s and left no instance or
-volume.
+### Runs
+
+Environment, context and memory only (Debian 13 KVM, one SIGKILL after the
+context effect): 39 s end to end; 10.3 s environment, 0.9 s context active,
+1.7 s memory; retirement 0.9 s.
+
+With actual identity and Home, the 8/22/4 GiB profile and offline packages
+(two runs, one SIGKILL each; consent answers delayed 5 s): 106 s end to end
+each. Environment 10.0 s; context 20.0 s (package seeding about 5 s plus the
+offline SDK venv); memory 4.1 s; identity 40.1 s active (native test genesis
+and guest enrollment) inside a 50 s span that includes 15.1 s of human and
+founder waits; Home 1.8 s (prepare, unit start, verify, publish and readback);
+35.2 s of consent waits in total against 0.07 s hands-on time. Killed once after
+the identity effect, the resumed worker observed the enrolled identity; killed
+once after the Home effect, it observed the verified Home and publication. Both
+kept every operation ID with zero duplicate effects. Retirement took about 1 s
+and left no instance, volume, guest Home, test custody or credential.
+
+Still not established by this run: real custody holders and a deployed Source,
+SSH access and a provider account, the Conversation app and provider login,
+Matrix native admission and a signed test-tribe membership through the group
+coordinator (this needs a test founder body with its own native runtime and
+tribe, a test admission authority and the VM relay), and a person's device
+acceptance.

@@ -14,10 +14,13 @@ a synthetic founder/human actor and measured separately from hands-on time.
 Finally every fixture-owned resource is retired through its owner contract and
 absence is verified, while pre-existing foreign resources stay byte-identical.
 
-A synthetic run proves orchestration, resume and retirement semantics. It does
-not prove a cold VM, a real Home/Conversation deployment, a provider login or a
-person's device acceptance; those need the actual stage adapters on a disposable
-host.
+A synthetic run proves orchestration, resume and retirement semantics. With
+`--incus-project` the environment, context and memory stages run for real in a
+disposable Incus VM; `--test-identity` adds the actual identity stage against
+isolated per-run test custody, and `--home-release` a disposable daimon-home
+inside that VM for the conversation stage. Access, the Conversation route and
+provider, Matrix admission/membership and a person's device acceptance stay
+synthetic and are listed in the receipt's `not_established`.
 """
 from __future__ import annotations
 
@@ -66,6 +69,19 @@ CONSENTS = {
     'matrix': (('founder_membership_approval', 'group_admission_pending'),),
 }
 SIGNED = {'founder_identity_approval', 'founder_membership_approval'}
+# With the actual identity stage the paired human's inheritance decision goes
+# through the ordinary intake before the founder approves the custody grant.
+ACTUAL_IDENTITY_CONSENTS = (('human_identity_decision', 'identity_authorization_required'),
+                            ('founder_identity_approval', 'identity_authorization_required'))
+
+
+def actual_stages(fixture) -> tuple[str, ...]:
+    """Stages this run executes through their actual adapters."""
+    if fixture.incus is None:
+        return ()
+    from tools.qualify_onboarding_incus import REAL_STAGES
+    return (REAL_STAGES + (('identity',) if fixture.identity else ())
+            + (('conversation',) if fixture.home is not None and fixture.identity else ()))
 
 
 class QualificationError(RuntimeError):
@@ -93,6 +109,9 @@ class Fixture:
         self.plan = selection['plan']
         # Optional actual Incus project for the environment/context/memory stages.
         self.incus = selection.get('incus')
+        # Optional actual identity (isolated test custody) and disposable Home.
+        self.identity = bool(self.incus and self.incus.get('identity'))
+        self.home = None if self.incus is None else self.incus.get('home')
         self.marker = digest(self.plan)
         self.founder_public = selection['founder_public']
         if not NAME.fullmatch(self.plan['name']) or selection.get('marker') != self.marker:
@@ -127,6 +146,10 @@ class Fixture:
                                                          release_digest=incus['release_digest']))
             selection['incus'] = {key: value for key, value in incus.items() if key != 'release_digest'}
         being_seed._write(root / 'selection.json', dict(selection, plan=plan, marker=digest(plan)))
+        if incus is not None and incus.get('identity'):
+            from tools import qualify_onboarding_identity
+            qualify_onboarding_identity.create(
+                root, name=name, sign=lambda value: _b64(founder.sign(_canonical(value))))
         being_seed._write(root / 'grants' / (name + '.json'),
                           dict(schema='cluster-onboarding-host-grant/v1', plan=plan, revoked=False))
         # Pre-existing resources owned by someone else in every service. The
@@ -177,6 +200,11 @@ class Fixture:
         return dict(kind=kind, name=self.plan['name'], owner=self.plan['owner'],
                     plan_digest=self.marker, operation_id=operation_id)
 
+    def consents(self, stage: str) -> tuple:
+        if stage == 'identity' and self.identity:
+            return ACTUAL_IDENTITY_CONSENTS
+        return CONSENTS.get(stage, ())
+
     def request_consent(self, kind: str, operation_id: str) -> None:
         path = self.root / 'consents' / (kind + '.request.json')
         if path.exists():
@@ -219,11 +247,12 @@ class Fixture:
     # -- synthetic actor: founder and paired human ---------------------------
     def pending_consents(self) -> list[str]:
         result = []
-        for path in sorted((self.root / 'consents').glob('*.request.json')):
+        for path in (self.root / 'consents').glob('*.request.json'):
             kind = path.name.removesuffix('.request.json')
             if not (self.root / 'consents' / (kind + '.approval.json')).exists():
-                result.append(kind)
-        return result
+                result.append((being_seed._read(path)['requested_monotonic'], kind))
+        # Answer in request order: the paired human decides before the founder signs.
+        return [kind for _, kind in sorted(result)]
 
     def sign(self, value: dict) -> str:
         raw = base64.b64decode(being_seed._read(self.root / 'founder' / 'signer.json')['ed25519'])
@@ -234,6 +263,15 @@ class Fixture:
         started = time.monotonic()
         requested = being_seed._read(self.root / 'consents' / (kind + '.request.json'))
         approval = dict(intent=requested['intent'])
+        if self.identity and kind in {'human_identity_decision', 'founder_identity_approval'}:
+            # Actual identity: the human decides through intake, the founder's
+            # signed approval lets the operator issue the run's test custody grant.
+            from tools import qualify_onboarding_identity
+            identity = qualify_onboarding_identity.backend(self.root, DisposableBackend(self).host)
+            if kind == 'human_identity_decision':
+                qualify_onboarding_identity.human_decision(identity, self.plan)
+            else:
+                qualify_onboarding_identity.issue_custody(identity, self.plan)
         if kind in SIGNED:
             approval['signature'] = self.sign(requested['intent'])
         elif kind == 'provider_account_authorization':
@@ -253,15 +291,40 @@ class DisposableBackend:
     def __init__(self, fixture: Fixture, *, interrupt: str | None = None, interrupt_at: str = 'after'):
         self.fixture = fixture
         self.interrupt, self.interrupt_at = interrupt, interrupt_at
-        self.host = None
+        self.host = self.identity = None
         if fixture.incus is not None:
             from tools import qualify_onboarding_incus
             self.host = qualify_onboarding_incus.host_backend(fixture.root, fixture.incus, fixture.plan)
+            if fixture.identity:
+                from tools import qualify_onboarding_identity
+                self.identity = qualify_onboarding_identity.backend(fixture.root, self.host)
 
     def real(self, stage: str) -> bool:
         """Whether this stage runs its actual host adapter instead of a fixture owner."""
-        from tools.qualify_onboarding_incus import REAL_STAGES
-        return self.host is not None and stage in REAL_STAGES
+        return stage in actual_stages(self.fixture)
+
+    def _coordinates(self) -> dict | None:
+        """The identity stage's native, signature-verified coordinates."""
+        from tools import qualify_onboarding_identity
+        try:
+            return qualify_onboarding_identity.coordinates(self.identity, self.fixture.plan)
+        except (OnboardingError, FileNotFoundError):
+            return None
+
+    def _home(self, operation_id: str):
+        from tools.qualify_onboarding_home import DisposableHome
+        return DisposableHome(self.fixture.root, self.host, self.fixture.plan, self.fixture.home, operation_id)
+
+    def _consent_state(self, stage: str, operation_id: str) -> Observation | None:
+        for kind, reason in self.fixture.consents(stage):
+            state = self.fixture.consent(kind, operation_id)
+            if state == 'refused':
+                return Observation('conflict', reason='verification_failed')
+            if state == 'absent':
+                return Observation('absent', safe_to_execute=True)
+            if state == 'requested':
+                return Observation('waiting', reason=reason)
+        return None
 
     def _time(self, stage: str, phase: str, operation_id: str, started: float) -> None:
         self.fixture._journal('timings', dict(stage=stage, phase=phase, operation_id=operation_id,
@@ -284,6 +347,11 @@ class DisposableBackend:
 
     def _observe(self, stage: str, operation_id: str) -> Observation:
         fixture = self.fixture
+        if stage == 'identity' and self.real(stage):
+            pending = self._consent_state(stage, operation_id)
+            return pending if pending is not None else self.identity.observe(fixture.plan, stage, operation_id)
+        if stage == 'conversation' and self.real(stage):
+            return self._observe_conversation(operation_id)
         if self.real(stage):
             return self.host.observe(fixture.plan, stage, operation_id)
         if stage == 'acceptance':
@@ -298,7 +366,7 @@ class DisposableBackend:
             if any(record['operation_id'] != operation_id for record in records):
                 return Observation('conflict', reason='observed_state_conflict')
             return Observation('complete', self._facts(stage))
-        for kind, reason in CONSENTS.get(stage, ()):
+        for kind, reason in fixture.consents(stage):
             state = fixture.consent(kind, operation_id)
             if state == 'refused':
                 return Observation('conflict', reason='verification_failed')
@@ -307,6 +375,21 @@ class DisposableBackend:
         # The owner authoritatively reports which effects with this ID exist;
         # a partially applied multi-owner stage is resumed by the same ID.
         return Observation('absent', safe_to_execute=True)
+
+    def _observe_conversation(self, operation_id: str) -> Observation:
+        """Actual Home in the guest; the Conversation route keeps its simulator."""
+        coordinates = self._coordinates()
+        if coordinates is None:
+            return Observation('waiting', reason='identity_authorization_required')
+        route = self.fixture.record('conversation')
+        if route is not None and route['operation_id'] != operation_id:
+            return Observation('conflict', reason='observed_state_conflict')
+        home = self._home(operation_id).observe(coordinates)
+        if home is None or route is None:
+            return Observation('absent', safe_to_execute=True)
+        if not (home['publication_author_verified'] and home['anonymous_denied'] and home['foreign_credential_denied']):
+            return Observation('conflict', reason='verification_failed')
+        return Observation('complete', {'verified': True, 'conversation_ready': True})
 
     @staticmethod
     def _facts(stage: str) -> dict:
@@ -335,6 +418,34 @@ class DisposableBackend:
         fixture = self.fixture
         if stage == 'acceptance':
             return
+        if stage == 'identity' and self.real(stage):
+            from tools import qualify_onboarding_identity
+            # The worker publishes the exact review before asking for decisions.
+            qualify_onboarding_identity.publish_review(self.identity, fixture.plan)
+            for kind, _ in fixture.consents(stage):
+                if fixture.consent(kind, operation_id) == 'absent':
+                    fixture.request_consent(kind, operation_id)
+            if any(fixture.consent(kind, operation_id) != 'approved' for kind, _ in fixture.consents(stage)):
+                return
+            if self.interrupt == stage and self.interrupt_at == 'before':
+                self._interrupt()
+            self.identity.execute(fixture.plan, stage, operation_id)
+            fixture._journal('effects', dict(service='native-identity', operation_id=operation_id))
+            if self.interrupt == stage and self.interrupt_at == 'after':
+                self._interrupt()
+            return
+        if stage == 'conversation' and self.real(stage):
+            coordinates = self._coordinates()
+            if coordinates is None:
+                raise OnboardingError('identity_authorization_required')
+            if self.interrupt == stage and self.interrupt_at == 'before':
+                self._interrupt()
+            self._home(operation_id).apply(coordinates)
+            fixture._journal('effects', dict(service='guest-home', operation_id=operation_id))
+            fixture.apply('conversation', operation_id)
+            if self.interrupt == stage and self.interrupt_at == 'after':
+                self._interrupt()
+            return
         if self.real(stage):
             from tools import qualify_onboarding_incus
             if self.interrupt == stage and self.interrupt_at == 'before':
@@ -349,10 +460,10 @@ class DisposableBackend:
             if self.interrupt == stage and self.interrupt_at == 'after':
                 self._interrupt()
             return
-        for kind, _ in CONSENTS.get(stage, ()):
+        for kind, _ in fixture.consents(stage):
             if fixture.consent(kind, operation_id) == 'absent':
                 fixture.request_consent(kind, operation_id)
-        if any(fixture.consent(kind, operation_id) != 'approved' for kind, _ in CONSENTS.get(stage, ())):
+        if any(fixture.consent(kind, operation_id) != 'approved' for kind, _ in fixture.consents(stage)):
             return
         if self.interrupt == stage and self.interrupt_at == 'before':
             self._interrupt()
@@ -384,7 +495,17 @@ class DisposableBackend:
     def converse(self, message: str, *, owner: str | None) -> str | None:
         """Owner-authenticated Conversation request answered by the simulator provider."""
         fixture = self.fixture
-        home, route, account = fixture.record('home'), fixture.record('conversation'), fixture.record('account')
+        route, account = fixture.record('conversation'), fixture.record('account')
+        if fixture.home is not None:
+            # The route answers only once the actual Home in the guest is verified.
+            coordinates = self._coordinates()
+            home = None if coordinates is None else self._home(route['operation_id'] if route else '').observe(coordinates)
+            if not (home and route and account):
+                return None
+            if owner != fixture.plan['owner']:
+                return None
+            return 'simulator:' + hashlib.sha256(message.encode()).hexdigest()[:16]
+        home = fixture.record('home')
         if not (home and route and account and fixture.record('backend') and fixture.record('publisher')):
             return None
         if owner != home['owner']:
@@ -401,21 +522,30 @@ class DisposableBackend:
 
     def _acceptance(self) -> dict | None:
         fixture = self.fixture
-        identity, membership = fixture.record('identity'), fixture.record('membership')
+        membership = fixture.record('membership')
         body = fixture.record('body') if self.host is None else ({'running': True} if self._actual_body() else None)
+        if fixture.identity:
+            # Native verification of the genesis, activation and credential.
+            identity_verified = self._coordinates() is not None
+            identity = identity_verified
+        else:
+            identity = fixture.record('identity')
+            identity_verified = identity is not None and fixture.verify(
+                fixture.intent('founder_identity_approval', identity['operation_id']), identity['intent_signature'])
         if not (identity and membership and body):
             return None
-        intent = fixture.intent('founder_identity_approval', identity['operation_id'])
         probe = 'qualification-probe'
         expected = 'simulator:' + hashlib.sha256(probe.encode()).hexdigest()[:16]
+        shared_login = (fixture.record('home') is not None if fixture.home is None
+                        else self.converse(probe, owner=fixture.plan['owner']) is not None)
         return {
             'verified': True,
-            'identity_verified': fixture.verify(intent, identity['intent_signature']),
+            'identity_verified': identity_verified,
             'provider_configured': fixture.record('account') is not None,
             'conversation_verified': (self.converse(probe, owner=fixture.plan['owner']) == expected
                                       and self.converse(probe, owner=None) is None
                                       and self.converse(probe, owner='foreign') is None),
-            'shared_login_verified': fixture.record('home') is not None and fixture.record('pairing') is not None,
+            'shared_login_verified': shared_login and fixture.record('pairing') is not None,
             'native_running_verified': body.get('running') is True,
             'tribe_membership_verified': fixture.verify(membership['intent'], membership['receipt']),
         }
@@ -449,15 +579,32 @@ class DisposableBackend:
                 fixture._journal('retirements', dict(service=service, intent=intent, signature=signature))
             fixture._record_path(service).unlink()
         actual: dict = {}
+        if fixture.home is not None and self.host is not None:
+            # The guest Home stops and its state is removed before the VM retires.
+            try:
+                actual.update(self._home('').retire())
+            except OnboardingError:
+                actual.update(home_unit_active=None)
+        if fixture.identity and self.identity is not None:
+            from tools import qualify_onboarding_identity
+            intent = dict(kind='identity_retirement', name=fixture.plan['name'], plan_digest=fixture.marker,
+                          operation_id=JobStore.operation_id(fixture.marker, 'identity'))
+            actor = time.monotonic()
+            signature = fixture.sign(intent)
+            hands_on += time.monotonic() - actor
+            fixture._journal('retirements', dict(service='identity', intent=intent, signature=signature))
+            actual.update(qualify_onboarding_identity.retire(fixture.root, self.identity, fixture.plan))
         if self.host is not None:
             # The marked VM and its volumes retire while the host grant still
             # authorizes this exact plan; absence is read back from Incus.
             from tools import qualify_onboarding_incus
-            actual = qualify_onboarding_incus.retire(self.host, fixture.plan)
+            actual.update(qualify_onboarding_incus.retire(self.host, fixture.plan))
         grant = fixture.root / 'grants' / (fixture.plan['name'] + '.json')
         being_seed._write(grant, {**being_seed._read(grant), 'revoked': True})
         remaining = [service for service in SERVICES if fixture._record_path(service).exists()]
-        retired = not remaining and actual.get('instances_and_volumes_remaining', 0) == 0
+        retired = (not remaining and actual.get('instances_and_volumes_remaining', 0) == 0
+                   and not actual.get('test_custody_remaining') and actual.get('home_unit_active') in (None, False)
+                   and not actual.get('home_credentials_remaining'))
         return dict(state='retired' if retired else 'incomplete', remaining_owned=len(remaining), **actual,
                     elapsed_seconds=time.monotonic() - started, hands_on_seconds=hands_on)
 
@@ -588,7 +735,7 @@ def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: di
         rows = [row for row in timings if row['stage'] == stage]
         first = min((row['started'] for row in rows), default=None)
         last = max((row['started'] + row['seconds'] for row in rows), default=None)
-        waits = sum(consents[kind]['wait_seconds'] for kind, _ in CONSENTS.get(stage, ()) if kind in consents)
+        waits = sum(consents[kind]['wait_seconds'] for kind, _ in fixture.consents(stage) if kind in consents)
         stages[stage] = dict(
             operation_id=record['steps'][stage]['operation_id'],
             operation_id_expected=store.operation_id(record['plan_digest'], stage) == record['steps'][stage]['operation_id'],
@@ -609,8 +756,7 @@ def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: di
                 and all(stage['operation_id_expected'] for stage in stages.values())
                 and all(count == 1 for count in applied.values())
                 and (interruption is None or interruption.get('resumed_operation_ids_equal') is True))
-    from tools.qualify_onboarding_incus import REAL_STAGES
-    actual = REAL_STAGES if fixture.incus is not None else ()
+    actual = actual_stages(fixture)
     incus = None if fixture.incus is None else dict(
         project=fixture.incus['project'], image=fixture.incus['image'], instance_type='virtual-machine',
         resources=fixture.plan['resources'], release_digest=fixture.plan['release_digest'])
@@ -628,10 +774,14 @@ def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: di
         hands_on_seconds=sum(value['hands_on_seconds'] for value in consents.values()),
         consent_wait_seconds=sum(value['wait_seconds'] for value in consents.values()),
         onboarding_elapsed_seconds=onboarding_seconds,
-        not_established=([] if actual else ['cold-vm-or-incus-placement']) + [
-            'real-identity-custody-ceremony', 'real-access-ssh-and-provider-account',
-            'real-home-and-conversation-deployment', 'provider-login', 'human-device-acceptance',
-            'real-matrix-group-roster'])
+        identity_custody='isolated-test-custody' if 'identity' in actual else 'synthetic',
+        home=('disposable-guest-daimon-home' if 'conversation' in actual else 'synthetic'),
+        not_established=([] if actual else ['cold-vm-or-incus-placement'])
+            + ([] if 'identity' in actual else ['native-identity-ceremony'])
+            + ([] if 'conversation' in actual else ['home-deployment'])
+            + ['real-custody-holders-and-source', 'real-access-ssh-and-provider-account',
+               'conversation-app-and-provider', 'provider-login', 'human-device-acceptance',
+               'matrix-native-admission-and-group-roster'])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -651,9 +801,14 @@ def main(argv: list[str] | None = None) -> int:
     actual.add_argument('--image', help='pinned local VM image fingerprint')
     actual.add_argument('--code', type=Path, help='sealed receiving code built by tools.build_onboarding_code')
     actual.add_argument('--release-digest', help='its release digest')
-    actual.add_argument('--guest-package', type=Path,
-                        help='pinned rsync .deb for a network-isolated guest that lacks it')
-    actual.add_argument('--guest-package-sha256')
+    actual.add_argument('--guest-packages', type=Path,
+                        help='package manifest from tools.qualify_guest_packages for the network-isolated guest')
+    actual.add_argument('--guest-packages-sha256', help="the manifest's SHA-256")
+    actual.add_argument('--incus-sudo', action='store_true', help='run incus through sudo -n')
+    actual.add_argument('--test-identity', action='store_true',
+                        help='run the actual identity stage against isolated per-run test custody')
+    actual.add_argument('--home-release', type=Path, help='pinned daimon-home release archive (tar)')
+    actual.add_argument('--home-release-sha256')
     args = parser.parse_args(argv)
     if not 10 <= args.timeout <= 7200 or not 0 <= args.consent_delay <= 600:
         parser.error('bounded timeout and consent delay are required')
@@ -669,13 +824,26 @@ def main(argv: list[str] | None = None) -> int:
                 or not actual_incus.POOL.fullmatch(args.pool) or not args.image
                 or not actual_incus.FINGERPRINT.fullmatch(args.image) or args.code is None
                 or not args.code.is_absolute() or not args.release_digest
-                or (args.guest_package is None) != (args.guest_package_sha256 is None)):
-            parser.error('a dedicated project, pool, pinned image and sealed code are required')
+                or (args.guest_packages is None) != (args.guest_packages_sha256 is None)
+                or (args.home_release is None) != (args.home_release_sha256 is None)
+                or args.home_release is not None and not args.test_identity):
+            parser.error('a dedicated project, pool, pinned image and sealed code are required;'
+                         ' a disposable Home needs the actual test identity')
         incus = dict(project=args.incus_project, pool=args.pool, image=args.image, code=str(args.code),
                      release_digest=args.release_digest)
-        if args.guest_package is not None:
-            incus.update(guest_package=str(args.guest_package.resolve()),
-                         guest_package_sha256=args.guest_package_sha256)
+        if args.guest_packages is not None:
+            actual_incus.package_manifest(args.guest_packages, args.guest_packages_sha256)
+            incus.update(guest_packages=str(args.guest_packages.resolve()),
+                         guest_packages_sha256=args.guest_packages_sha256)
+        if args.incus_sudo:
+            incus['command'] = ['sudo', '-n', 'incus']
+        if args.test_identity:
+            incus['identity'] = True
+        if args.home_release is not None:
+            from tools.qualify_onboarding_home import release
+            incus['home'] = release(args.home_release, args.home_release_sha256)
+    elif args.test_identity or args.home_release is not None or args.guest_packages is not None:
+        parser.error('the actual identity, Home and guest packages need --incus-project')
     state = args.state
     temporary = state is None
     if temporary:

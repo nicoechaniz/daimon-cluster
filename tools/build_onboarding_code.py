@@ -124,6 +124,9 @@ def build(checkout: Path, commons: Path, selected_profile: dict, output: Path, *
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
                 with stream, os.fdopen(descriptor, "wb") as outgoing:
                     shutil.copyfileobj(stream, outgoing)
+                    # As in copy_code: an operator umask 0077 must not make
+                    # the pinned public HMK scripts unreadable to the guest.
+                    os.fchmod(outgoing.fileno(), 0o644)
             else:
                 raise OnboardingError("invalid_pinned_hmk_archive")
     for name in MODULES:

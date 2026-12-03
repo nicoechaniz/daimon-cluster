@@ -134,3 +134,54 @@ It does not establish a cold VM or Incus placement, a real Home/Conversation
 deployment, a provider login, a real Matrix roster or a person's device
 acceptance. Those still need the actual stage adapters on a disposable host with
 an isolated Incus project, and their timings must come from that run.
+
+## Actual Incus stages
+
+With `--incus-project`, the same run executes the environment, context and
+memory stages through the ordinary `HostBackend` adapters in an operator-created
+`qualify-*` project. Identity, access, Home/Conversation and Matrix keep their
+synthetic owners, because their actual adapters need custody, provider accounts,
+the shared Home and the real roster.
+
+```sh
+incus project create "$project" -c restricted=true -c restricted.devices.disk=allow \
+    -c features.images=false -c features.profiles=true -c features.storage.volumes=true \
+    -c limits.instances=2 -c limits.cpu=4 -c limits.memory=6GiB -c limits.disk=30GiB
+python3 -m tools.qualify_onboarding_e2e --incus-project "$project" --pool "$pool" \
+    --image "$vm_image_fingerprint" --code "$sealed_code" --release-digest "$release_digest" \
+    --guest-package "$rsync_deb" --guest-package-sha256 "$rsync_sha256" \
+    --interrupt context --interrupt-at after
+```
+
+The project must be restricted, image-inheriting and have an empty default
+profile; the tool refuses anything else. Code mounts use `shift`, which Incus
+refuses under `restricted.devices.disk.paths`, so that key stays unset. The plan
+selects bounded resources (8 GiB root, 12 GiB Home, 4 GiB cold, 2 CPU, 4 GiB),
+which fit the 30 GiB project disk limit including the VM state volume. The
+operator builds and seals the receiving code with `tools.build_onboarding_code`
+and owns it as the user running the worker; the tool creates one fresh
+empty-history seed and captures it.
+
+Every instance and volume the run creates carries the disposable marker. The VM
+and its two volumes always retire, also after a failed run, and absence is read
+back. Delete the project, a dedicated pool and its cached image volume afterwards.
+
+A network-isolated guest cannot run the bundle's `apt-get` step, and the pinned
+Debian 13 VM image has no `rsync`. `--guest-package` installs only that pinned
+package, only when it is missing. This is a qualification stand-in for the
+dependency step, not a stage adapter.
+
+The first run exposed that a cold VM job without a selected Conversation bundle
+created its fresh memory pool on the virtiofs Home, where SQLite WAL fails with a
+disk I/O error. The context stage now places `.agents`, `.local` and `.codex` on
+the native root disk for every VM job, with or without a bundle, before the
+receiver writes them. It also showed that pinned HMK scripts in a release built
+under umask 0077 were unreadable to the guest; the builder now fixes their mode.
+
+A complete run (Debian 13 KVM, one SIGKILL after the context effect) took 39 s
+end to end: 10.3 s environment, 0.9 s context active (5.1 s span including the
+killed worker), 1.7 s memory, 25.1 s of synthetic consent waits (5 s per answer)
+and 5.0 s signing wait inside a 5.1 s admission. The resumed worker kept every
+operation ID, observed the completed context without dispatching it again and
+recorded zero duplicate effects. Retirement took 0.9 s and left no instance or
+volume.

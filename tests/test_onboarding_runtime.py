@@ -594,9 +594,10 @@ def test_parent_exit_diagnostic_is_closed_and_never_masks_cleanup(monkeypatch, c
     onboarding_runtime.report_runtime_exit('runtime-exited', 1, requested_stop=False)
 
 
-@pytest.mark.parametrize('failure', ['transport', 'signature', 'binding', 'conflict', 'shutdown'])
+@pytest.mark.parametrize('failure', ['transport', 'truncated', 'signature', 'binding',
+                                     'conflict', 'revoked', 'shutdown'])
 def test_renewal_recovery_is_bounded_and_never_extends_failed_lease(failure):
-    from clusterctl.admission import AdmissionConflict, AdmissionUnavailable
+    from clusterctl.admission import AdmissionConflict, AdmissionError, AdmissionUnavailable
     from clusterctl.admission_supervisor import AdmissionSupervisor
 
     class Client:
@@ -608,10 +609,13 @@ def test_renewal_recovery_is_bounded_and_never_extends_failed_lease(failure):
             self.attempts += 1
             if failure == 'conflict':
                 raise AdmissionConflict('admission session does not own the lease')
+            if failure == 'revoked':
+                raise AdmissionError('admission holder key is revoked')
             if failure == 'shutdown':
                 supervisor.request_shutdown()
             message = {
                 'transport': 'admission round-trip deadline expired',
+                'truncated': 'admission response is malformed',
                 'shutdown': 'admission round-trip deadline expired',
                 'signature': 'admission response signature is invalid',
                 'binding': 'admission response binding mismatch',
@@ -638,10 +642,134 @@ def test_renewal_recovery_is_bounded_and_never_extends_failed_lease(failure):
         supervisor.watchdog.join(timeout=3)
         assert process.returncode == -9 and not supervisor.thread.is_alive()
         assert supervisor._lease_deadline == deadline
-        assert client.attempts == (3 if failure == 'transport' else 1)
+        # Transient failures are retried until the confirmed budget is spent;
+        # authenticated refusals and requested shutdown stop on the first one.
+        if failure in {'transport', 'truncated'}:
+            assert client.attempts >= 2
+        else:
+            assert client.attempts == 1
         assert client.released
         assert supervisor.termination_reason == 'admission-renew-failed'
         assert time.monotonic() < deadline
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+
+
+def test_renewal_backoff_is_jittered_bounded_and_escalates_round_trip_budget():
+    from clusterctl.admission_supervisor import (
+        renewal_attempt_timeout, renewal_retry_delay)
+
+    # Equal jitter: every delay lies in [ceiling/2, ceiling] and doubles up to
+    # the cap, so bodies sharing one authority do not retry in lockstep.
+    assert renewal_retry_delay(1, cap_s=1.5, draw=0.0) == pytest.approx(0.125)
+    assert renewal_retry_delay(1, cap_s=1.5, draw=0.999) == pytest.approx(0.25, abs=1e-3)
+    assert renewal_retry_delay(3, cap_s=1.5, draw=0.0) == pytest.approx(0.5)
+    assert renewal_retry_delay(9, cap_s=1.5, draw=1.0) == pytest.approx(1.5)
+    assert renewal_retry_delay(9, cap_s=1.5, draw=0.0) == pytest.approx(0.75)
+    # The first attempt keeps the client's ordinary bound; retries double it,
+    # but both round trips must still fit before the hard-kill fence.
+    assert renewal_attempt_timeout(0, base_s=1.5, budget_s=7.0) is None
+    assert renewal_attempt_timeout(1, base_s=1.5, budget_s=7.0) == pytest.approx(3.0)
+    assert renewal_attempt_timeout(2, base_s=1.5, budget_s=7.0) == pytest.approx(3.375)
+    assert renewal_attempt_timeout(2, base_s=1.5, budget_s=2.0) == pytest.approx(1.5)
+
+
+def _slow_authority_client(latency_s, *, slow_requests=None, base_s=0.1):
+    """Fake signed client whose authority answers each round trip after latency_s.
+
+    A round trip shorter than the latency expires exactly like the real client;
+    nothing commits on such an attempt. Only ``slow_requests`` round trips are
+    slow when given, modelling a transiently busy authority.
+    """
+    from clusterctl.admission import AdmissionUnavailable
+
+    class Client:
+        timeout_s = base_s
+        session_id = 'synthetic-session'
+
+        def __init__(self):
+            self.bounds = []
+            self.renewed = 0
+            self.released = False
+            self.slow_left = slow_requests
+
+        def _roundtrip(self, bound):
+            slow = self.slow_left is None or self.slow_left > 0
+            if self.slow_left is not None and self.slow_left > 0:
+                self.slow_left -= 1
+            if slow and latency_s > bound:
+                time.sleep(bound)
+                raise AdmissionUnavailable('admission round-trip deadline expired')
+            time.sleep(latency_s if slow else 0.001)
+
+        def renew(self, *, ttl_s, roundtrip_timeout_s=None):
+            bound = self.timeout_s if roundtrip_timeout_s is None else roundtrip_timeout_s
+            self.bounds.append(bound)
+            self._roundtrip(bound)  # signed position
+            self._roundtrip(bound)  # CAS renew
+            self.renewed += 1
+            return {'renewed': self.renewed}
+
+        def release(self):
+            self.released = True
+
+    return Client()
+
+
+def _supervised(client, ttl_s, *, elapsed_s):
+    from clusterctl.admission_supervisor import AdmissionSupervisor
+    process = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(30)'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    supervisor = AdmissionSupervisor(
+        process, client, {}, ttl_s, lease_started_monotonic=time.monotonic() - elapsed_s)
+    return process, supervisor
+
+
+def test_slow_authority_is_tolerated_without_tearing_down_the_body():
+    # The authority answers each round trip in 0.25s while the ordinary bound
+    # is 0.1s (cf. a busy shared authority versus a 1.5s bound on a 15s lease).
+    client = _slow_authority_client(0.25, slow_requests=6)
+    process, supervisor = _supervised(client, 4, elapsed_s=1.0)
+    first_deadline = supervisor._lease_deadline
+    try:
+        supervisor.start()
+        with supervisor._condition:
+            assert supervisor._condition.wait_for(
+                lambda: client.renewed >= 1, timeout=3)
+        assert process.poll() is None
+        assert supervisor.termination_reason is None
+        assert supervisor.renewal_failure is None
+        assert supervisor._lease_deadline > first_deadline
+        # First attempt used the ordinary bound; the retry escalated it.
+        assert client.bounds[0] == pytest.approx(0.1)
+        assert max(client.bounds) >= 0.25
+    finally:
+        supervisor.request_shutdown()
+        process.kill()
+        process.wait(timeout=3)
+        supervisor.thread.join(timeout=5)
+    assert client.released
+
+
+def test_persistently_slow_authority_still_fails_closed_before_lease_expiry():
+    client = _slow_authority_client(30.0)
+    process, supervisor = _supervised(client, 3, elapsed_s=0.75)
+    deadline = supervisor._lease_deadline
+    try:
+        supervisor.start()
+        process.wait(timeout=4)
+        supervisor.thread.join(timeout=4)
+        assert process.returncode == -9
+        assert supervisor.termination_reason in {
+            'admission-renew-failed', 'lease-hard-deadline'}
+        assert supervisor._lease_deadline == deadline
+        assert time.monotonic() < deadline
+        assert client.renewed == 0 and len(client.bounds) >= 2
+        assert supervisor.renewal_failure['code'] == 'roundtrip-deadline'
     finally:
         if process.poll() is None:
             process.kill()

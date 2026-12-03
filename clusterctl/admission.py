@@ -956,8 +956,18 @@ class AdmissionClient:
             "session_public_key": self.session_public_key,
         }
 
-    def _call(self, action: str, **values: Any) -> Any:
-        deadline_ns = time.monotonic_ns() + int(self.timeout_s * 1_000_000_000)
+    def _call(self, action: str, *, roundtrip_timeout_s: float | None = None,
+              **values: Any) -> Any:
+        timeout_s = self.timeout_s
+        if roundtrip_timeout_s is not None:
+            # A caller-owned, budget-derived bound for one round trip. It can
+            # never outlive the client's absolute deadline below.
+            if (isinstance(roundtrip_timeout_s, bool)
+                    or not isinstance(roundtrip_timeout_s, (int, float))
+                    or not 0 < roundtrip_timeout_s <= 30):
+                raise AdmissionError("admission round-trip timeout is invalid")
+            timeout_s = float(roundtrip_timeout_s)
+        deadline_ns = time.monotonic_ns() + int(timeout_s * 1_000_000_000)
         if self.deadline_ns is not None:
             deadline_ns = min(deadline_ns, self.deadline_ns)
         phase = 'prepare'
@@ -1097,9 +1107,10 @@ class AdmissionClient:
             raise AdmissionUnavailable("admission inventory order is invalid")
         return result
 
-    def _position(self) -> dict[str, Any]:
+    def _position(self, *, roundtrip_timeout_s: float | None = None) -> dict[str, Any]:
         result = self._call(
-            "position", being_ref=self.being_ref, embodiment_id=self.embodiment_id
+            "position", roundtrip_timeout_s=roundtrip_timeout_s,
+            being_ref=self.being_ref, embodiment_id=self.embodiment_id
         )
         if (
             not isinstance(result, dict)
@@ -1116,8 +1127,9 @@ class AdmissionClient:
 
         return dict(self._position())
 
-    def _mutation(self, action: str, *, ttl_s: int | None = None) -> dict[str, Any]:
-        position = self._position()
+    def _mutation(self, action: str, *, ttl_s: int | None = None,
+                  roundtrip_timeout_s: float | None = None) -> dict[str, Any]:
+        position = self._position(roundtrip_timeout_s=roundtrip_timeout_s)
         resource_ref = str(position["resource_ref"])
         if action != "release" and (
             isinstance(ttl_s, bool)
@@ -1146,14 +1158,22 @@ class AdmissionClient:
         }
         if ttl_s is not None:
             values["ttl_s"] = ttl_s
-        result = self._call(action, **values)
+        result = self._call(action, roundtrip_timeout_s=roundtrip_timeout_s, **values)
         return self.verify_receipt(result, expected_action=action)
 
     def acquire(self, *, ttl_s: int = DEFAULT_LEASE_TTL_S) -> dict[str, Any]:
         return self._mutation("acquire", ttl_s=ttl_s)
 
-    def renew(self, *, ttl_s: int = DEFAULT_LEASE_TTL_S) -> dict[str, Any]:
-        return self._mutation("renew", ttl_s=ttl_s)
+    def renew(self, *, ttl_s: int = DEFAULT_LEASE_TTL_S,
+              roundtrip_timeout_s: float | None = None) -> dict[str, Any]:
+        """Renew through a fresh signed position and CAS.
+
+        ``roundtrip_timeout_s`` lets a lease supervisor bound each of the two
+        round trips from its remaining confirmed-lease budget; by default the
+        client's ordinary per-round-trip timeout applies.
+        """
+        return self._mutation("renew", ttl_s=ttl_s,
+                              roundtrip_timeout_s=roundtrip_timeout_s)
 
     def release(self) -> dict[str, Any]:
         return self._mutation("release")

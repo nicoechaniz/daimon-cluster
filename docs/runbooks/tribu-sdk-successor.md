@@ -178,14 +178,20 @@ or a previous signed delivery alone does not prove continuing process health.
 These bounded local lifecycle diagnostics contain no arguments, exception values
 or private runtime contents and use the service's existing journal retention.
 
-Within a still-confirmed lease, transport unavailability or a round-trip deadline
-can receive at most two additional renewal attempts, spaced by 250ms. Each attempt
-obtains a fresh signed position and CAS; an uncertain mutation is never replayed.
-Attempts require budget for both bounded round trips before the original local
-hard-kill margin. Failed responses never advance that monotonic deadline or
-extend a lease. The independent watchdog remains active. Conflict, invalid
-response/binding/signature, requested shutdown, exhausted attempts or insufficient
-remaining budget still terminate immediately. A successful confirmed renewal
+Within a still-confirmed lease, transport unavailability, a round-trip deadline
+or a truncated (undecodable) response is retried for as long as the original
+lease leaves budget for both bounded round trips before the local hard-kill
+margin. Retries use exponential backoff with equal jitter (250ms doubling, capped
+at one tenth of the lease TTL), so bodies sharing one busy authority do not retry
+in lockstep. The first attempt keeps the ordinary per-round-trip bound; each retry
+doubles it, never beyond what both round trips can still use before the hard-kill
+margin, so a slow but live authority can answer while a lost connection is still
+observed quickly. Each attempt obtains a fresh signed position and CAS; an
+uncertain mutation is never replayed. Failed responses never advance that
+monotonic deadline or extend a lease. The independent watchdog remains active.
+Conflict, revocation or another authenticated refusal, invalid
+binding/signature, requested shutdown or insufficient remaining budget still
+terminate immediately. A successful confirmed renewal
 clears the transient failure frame; only the final closed failure is journaled.
 No new retry service, timer, credential, model attention or unbounded log is added.
 

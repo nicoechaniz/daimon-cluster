@@ -897,13 +897,13 @@ def test_supervisor_recovers_one_transport_failure_with_fresh_signed_position(
     attempts = []
     committed = []
 
-    def interrupt_once(*, ttl_s):
+    def interrupt_once(*, ttl_s, **kwargs):
         attempts.append(True)
         if len(attempts) == 1:
             if response_lost_after_commit:
-                committed.append(real_renew(ttl_s=ttl_s))
+                committed.append(real_renew(ttl_s=ttl_s, **kwargs))
             raise AdmissionUnavailable('admission round-trip deadline expired')
-        receipt = real_renew(ttl_s=ttl_s)
+        receipt = real_renew(ttl_s=ttl_s, **kwargs)
         committed.append(receipt)
         recovered.set()
         return receipt
@@ -932,6 +932,73 @@ def test_supervisor_recovers_one_transport_failure_with_fresh_signed_position(
         assert current and current['session_id'] == client.session_id
         assert current['fencing_token'] == committed[-1]['fencing_token']
     finally:
+        _stop_rebirth_host(process)
+
+
+def test_supervisor_tolerates_a_transiently_slow_real_authority(short_tmp_path):
+    """A busy signed authority answers slower than the ordinary round-trip bound.
+
+    The real client times out, the supervisor backs off and retries with a
+    budget-derived longer bound, and the body keeps running on a fresh signed
+    position/CAS. Before this change the same latency exhausted a fixed attempt
+    count and killed the runtime while its lease was still confirmed.
+    """
+    fixture, state, values = _install(
+        short_tmp_path, ceremony_now_ms=time.time_ns() // 1_000_000
+    )
+    installed = rebirth.install_rebirth_package(**values)
+    _ensure_production_fences(
+        state, installed['embodiment_id'], lease_ttl_s=_REAL_RUNTIME_LEASE_TTL_S
+    )
+    server, _thread = _DISPOSABLE_ADMISSION_SERVERS[-1]
+    real_dispatch = server.authority.dispatch
+    slow = threading.Event()
+    slow_left = [5]
+    lock = threading.Lock()
+
+    def busy_dispatch(request):
+        with lock:
+            delay = slow.is_set() and slow_left[0] > 0
+            if delay:
+                slow_left[0] -= 1
+        if delay:
+            # Longer than the ordinary 1s bound for a 10s lease, shorter than
+            # the remaining confirmed budget.
+            time.sleep(1.4)
+        return real_dispatch(request)
+
+    server.authority.dispatch = busy_dispatch
+    identity = rebirth_host._installed_identity(state, installed['embodiment_id'])
+    client = rebirth_host._configured_admission_client(state, identity)
+    real_renew = client.renew
+    renewed = []
+
+    def observed_renew(*, ttl_s, **kwargs):
+        receipt = real_renew(ttl_s=ttl_s, **kwargs)
+        renewed.append(receipt)
+        return receipt
+
+    client.renew = observed_renew
+    process, ready = rebirth_host.launch_rebirth_host(
+        state, installed['embodiment_id'], _descriptor(fixture['password']),
+        admission_client=client, admission_lease_ttl_s=_REAL_RUNTIME_LEASE_TTL_S,
+    )
+    supervisor = rebirth_host._SUPERVISORS[process.pid]
+    slow.set()
+    try:
+        deadline = time.monotonic() + _REAL_RUNTIME_LEASE_TTL_S
+        while not renewed and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert renewed, supervisor.renewal_failure
+        with lock:
+            slow_left[0] = 0
+        assert process.poll() is None
+        assert supervisor.termination_reason is None
+        current = client.current()
+        assert current and current['session_id'] == client.session_id
+        assert current['fencing_token'] > ready['admission']['fencing_token']
+    finally:
+        server.authority.dispatch = real_dispatch
         _stop_rebirth_host(process)
 
 

@@ -6,6 +6,7 @@ explicitly enrolled holder client and the concrete child process.
 """
 from __future__ import annotations
 
+import random
 import subprocess
 import threading
 import time
@@ -33,6 +34,43 @@ _RENEWAL_CAUSES = frozenset({
 _RENEWAL_PHASES = frozenset({'prepare', 'connect', 'send', 'receive', 'decode', 'verify-response'})
 _RENEWAL_ACTIONS = frozenset({'position', 'renew', 'release', 'current', 'acquire',
     'enroll', 'inventory', 'surface-inventory'})
+
+
+# Only failures that leave no signed refusal are transient: the authority could
+# not be reached, did not answer within the round-trip bound, or the response
+# ended before a complete frame. Every retry fetches a fresh signed position and
+# CAS, so nothing unauthenticated is accepted and no uncertain mutation replays.
+_TRANSIENT_RENEWAL_FAILURES = frozenset({
+    'admission authority is unavailable',
+    'admission round-trip deadline expired',
+    'admission response is malformed',
+})
+_RETRY_BASE_S = 0.25
+_RETRY_MARGIN_S = 0.25
+
+
+def renewal_retry_delay(failures: int, *, cap_s: float, draw: float) -> float:
+    """Exponential backoff with equal jitter, never above ``cap_s``.
+
+    ``draw`` is a uniform sample in [0, 1). Jitter keeps bodies that share one
+    busy authority from retrying in lockstep.
+    """
+    ceiling = min(max(cap_s, _RETRY_BASE_S), _RETRY_BASE_S * 2 ** max(0, failures - 1))
+    return ceiling / 2 + ceiling / 2 * min(max(draw, 0.0), 1.0)
+
+
+def renewal_attempt_timeout(failures: int, *, base_s: float, budget_s: float) -> float | None:
+    """Per-round-trip bound for the next renew attempt.
+
+    The first attempt keeps the client's ordinary bound. Each retry doubles it,
+    but both round trips (position + CAS) must still fit the remaining budget
+    before the local hard-kill fence, so a slow authority gets more time while a
+    lost connection is still observed quickly and the lease is never extended.
+    """
+    if failures <= 0:
+        return None
+    escalated = base_s * 2 ** failures
+    return max(base_s, min(escalated, (budget_s - _RETRY_MARGIN_S) / 2, 30.0))
 
 
 def renewal_failure_diagnostic(value: Any) -> dict[str, Any] | None:
@@ -108,6 +146,7 @@ class AdmissionSupervisor:
         self._shutdown_signal_sent = threading.Event()
         self._termination_reason: str | None = None
         self._renewal_failure: dict[str, Any] | None = None
+        self._random = random.Random()
         self.thread = threading.Thread(
             target=self._run,
             name=f"rebirth-admission-{process.pid}",
@@ -238,29 +277,48 @@ class AdmissionSupervisor:
                     continue
                 try:
                     renew_started = time.monotonic()
+                    attempt_timeout = None
+                    if renewal_failures:
+                        with self._condition:
+                            budget = self._hard_kill_at() - renew_started
+                        attempt_timeout = renewal_attempt_timeout(
+                            renewal_failures, base_s=self.client.timeout_s,
+                            budget_s=budget)
                     with self._client_lock:
-                        receipt = self.client.renew(ttl_s=self.ttl_s)
+                        if attempt_timeout is None:
+                            receipt = self.client.renew(ttl_s=self.ttl_s)
+                        else:
+                            receipt = self.client.renew(
+                                ttl_s=self.ttl_s, roundtrip_timeout_s=attempt_timeout)
                 except AdmissionError as error:
                     renewal_failures += 1
                     with self._condition:
                         self._renewal_failure = _renewal_failure(
                             error, time.monotonic() - renew_started)
+                        # Transient authority latency is retried for as long
+                        # as the original confirmed lease leaves budget for a
+                        # complete position + CAS before the hard-kill fence.
+                        # Retry obtains a fresh signed position/CAS, never
+                        # replays the uncertain mutation. Failed responses do
+                        # not move the original monotonic kill deadline.
                         retry = (
                             isinstance(error, AdmissionUnavailable)
-                            and str(error) in {
-                                'admission authority is unavailable',
-                                'admission round-trip deadline expired',
-                            }
-                            and renewal_failures < 3
+                            and str(error) in _TRANSIENT_RENEWAL_FAILURES
                             and not self._shutdown_requested.is_set()
-                            and self._hard_kill_at() - time.monotonic()
-                            > 2 * self.client.timeout_s + 0.25
                         )
+                        delay = 0.0
                         if retry:
-                            # Retry obtains a fresh signed position/CAS, never
-                            # replays the uncertain mutation. Failed responses
-                            # do not move the original monotonic kill deadline.
-                            self._condition.wait(timeout=0.25)
+                            minimum = 2 * self.client.timeout_s + _RETRY_MARGIN_S
+                            remaining = self._hard_kill_at() - time.monotonic()
+                            delay = min(
+                                renewal_retry_delay(
+                                    renewal_failures, cap_s=self.ttl_s / 10,
+                                    draw=self._random.random()),
+                                max(0.0, remaining - minimum),
+                            )
+                            retry = remaining - delay > minimum
+                        if retry and delay > 0:
+                            self._condition.wait(timeout=delay)
                     if retry:
                         continue
                     self.force_stop("admission-renew-failed")

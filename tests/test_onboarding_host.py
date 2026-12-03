@@ -1577,3 +1577,38 @@ def test_kvm_owner_clock_rebases_flags_without_extending_wall_expiry():
     result=subprocess.run([sys.executable,'-I','-c',VM_OWNER_CLOCK,json.dumps(request)],
         capture_output=True,text=True,timeout=3)
     assert result.returncode!=0 and 'deadline_binding_required' in result.stderr
+
+
+@pytest.mark.parametrize('instance_type', ['virtual-machine', 'container'])
+def test_vm_context_without_bundle_places_private_state_on_native_disk_first(tmp_path, monkeypatch, instance_type):
+    """SQLite WAL fails on a VM's virtiofs Home, with or without a Conversation bundle."""
+    from clusterctl import onboarding_host
+    from clusterctl.onboarding import Observation
+    config, value, _, backend = configured(tmp_path)
+    backend.config = replace(config, instance_type=instance_type, views=tmp_path / 'views')
+    code = Path('/opt/daimon-onboarding') / value['release_digest']
+    mounts = {name: dict(type='disk', source=str(tmp_path / name), path='/mnt/' + name, readonly='true')
+              for name in ('onboarding-code', 'onboarding-input')}
+    monkeypatch.setattr(backend, '_environment', lambda plan: Observation('complete', {'verified': True}))
+    monkeypatch.setattr(backend, '_guest_paths', lambda plan: (tmp_path / 'source', code, mounts))
+    monkeypatch.setattr(backend, '_inventory', lambda: ([dict(name=backend.instance(value), expanded_devices={})], []))
+    monkeypatch.setattr(backend, '_wait_guest_mounts', lambda plan, selected: None)
+    monkeypatch.setattr(onboarding_host.onboarding_mounts, 'prepare_view', lambda *args: None)
+    calls = []
+    def dispatch(plan, argv, **options):
+        calls.append(argv)
+        return '{"recovered": 0}' if any('reconcile_context_copy' in part for part in argv) else ''
+    monkeypatch.setattr(backend, '_dispatch', dispatch)
+    monkeypatch.setattr(backend, '_guest_command', lambda plan, action, stage, guest: calls.append(['guest', action, stage]))
+    backend._guest_execute(value, 'context')
+    installs = [index for index, argv in enumerate(calls)
+                if any('onboarding_vm_state import install' in part for part in argv)]
+    if instance_type == 'container':
+        assert installs == []
+        return
+    index, = installs
+    assert calls[index][-3:] == [str(code), digest(value), value['name']]
+    assert calls[index][:3] == ['exec', backend.instance(value), '--']
+    # Before the receiver creates its fresh memory pool, after the code mounts.
+    assert index < calls.index(['guest', 'execute', 'context'])
+    assert index > max(i for i, argv in enumerate(calls) if argv[:3] == ['config', 'device', 'add'])

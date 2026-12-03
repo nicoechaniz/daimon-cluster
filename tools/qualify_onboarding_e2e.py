@@ -91,6 +91,8 @@ class Fixture:
         self.root = private_directory(Path(root))
         selection = being_seed._read(self.root / 'selection.json')
         self.plan = selection['plan']
+        # Optional actual Incus project for the environment/context/memory stages.
+        self.incus = selection.get('incus')
         self.marker = digest(self.plan)
         self.founder_public = selection['founder_public']
         if not NAME.fullmatch(self.plan['name']) or selection.get('marker') != self.marker:
@@ -98,7 +100,7 @@ class Fixture:
 
     # -- setup ---------------------------------------------------------------
     @classmethod
-    def create(cls, root: Path, *, name: str | None = None) -> 'Fixture':
+    def create(cls, root: Path, *, name: str | None = None, incus: dict | None = None) -> 'Fixture':
         root = private_directory(Path(root), create=True)
         if (root / 'selection.json').exists():
             raise QualificationError('qualification_state_not_empty')
@@ -118,8 +120,13 @@ class Fixture:
                     seed_digest=digest({'qualification': name, 'seed': 'synthetic'}),
                     release_digest=digest({'qualification': name, 'release': 'synthetic'}),
                     account_profile='qualify-account', browser=False)
-        being_seed._write(root / 'selection.json', dict(
-            schema='cluster-onboarding-e2e-selection/v1', plan=plan, marker=digest(plan), founder_public=public))
+        selection = dict(schema='cluster-onboarding-e2e-selection/v1', founder_public=public)
+        if incus is not None:
+            from tools import qualify_onboarding_incus
+            plan.update(qualify_onboarding_incus.prepare(root, name, code=Path(incus['code']),
+                                                         release_digest=incus['release_digest']))
+            selection['incus'] = {key: value for key, value in incus.items() if key != 'release_digest'}
+        being_seed._write(root / 'selection.json', dict(selection, plan=plan, marker=digest(plan)))
         being_seed._write(root / 'grants' / (name + '.json'),
                           dict(schema='cluster-onboarding-host-grant/v1', plan=plan, revoked=False))
         # Pre-existing resources owned by someone else in every service. The
@@ -246,6 +253,15 @@ class DisposableBackend:
     def __init__(self, fixture: Fixture, *, interrupt: str | None = None, interrupt_at: str = 'after'):
         self.fixture = fixture
         self.interrupt, self.interrupt_at = interrupt, interrupt_at
+        self.host = None
+        if fixture.incus is not None:
+            from tools import qualify_onboarding_incus
+            self.host = qualify_onboarding_incus.host_backend(fixture.root, fixture.incus, fixture.plan)
+
+    def real(self, stage: str) -> bool:
+        """Whether this stage runs its actual host adapter instead of a fixture owner."""
+        from tools.qualify_onboarding_incus import REAL_STAGES
+        return self.host is not None and stage in REAL_STAGES
 
     def _time(self, stage: str, phase: str, operation_id: str, started: float) -> None:
         self.fixture._journal('timings', dict(stage=stage, phase=phase, operation_id=operation_id,
@@ -268,10 +284,14 @@ class DisposableBackend:
 
     def _observe(self, stage: str, operation_id: str) -> Observation:
         fixture = self.fixture
+        if self.real(stage):
+            return self.host.observe(fixture.plan, stage, operation_id)
         if stage == 'acceptance':
             facts = self._acceptance()
             if facts is None:
-                return Observation('absent', safe_to_execute=True) if fixture.record('body') else                     Observation('conflict', reason='verification_failed')
+                built = fixture.record('body') if self.host is None else self._actual_body()
+                return (Observation('absent', safe_to_execute=True) if built
+                        else Observation('conflict', reason='verification_failed'))
             return Observation('complete', facts)
         records = [fixture.record(service) for service in STAGE_SERVICES[stage]]
         if records and all(record is not None for record in records):
@@ -315,6 +335,20 @@ class DisposableBackend:
         fixture = self.fixture
         if stage == 'acceptance':
             return
+        if self.real(stage):
+            from tools import qualify_onboarding_incus
+            if self.interrupt == stage and self.interrupt_at == 'before':
+                self._interrupt()
+            if stage == 'context':
+                qualify_onboarding_incus.seed_prerequisites(self.host, fixture.plan, fixture.incus)
+            self.host.execute(fixture.plan, stage, operation_id)
+            # One journal row per completed actual dispatch: a repeated effect
+            # after resume shows up as a duplicate in the receipt.
+            fixture._journal('effects', dict(service='incus-' + qualify_onboarding_incus.STAGE_SERVICE[stage],
+                                             operation_id=operation_id))
+            if self.interrupt == stage and self.interrupt_at == 'after':
+                self._interrupt()
+            return
         for kind, _ in CONSENTS.get(stage, ()):
             if fixture.consent(kind, operation_id) == 'absent':
                 fixture.request_consent(kind, operation_id)
@@ -357,9 +391,18 @@ class DisposableBackend:
             return None
         return 'simulator:' + hashlib.sha256(message.encode()).hexdigest()[:16]
 
+    def _actual_body(self) -> bool:
+        """The real VM and its native memory, observed through the same adapters."""
+        plan = self.fixture.plan
+        environment = self.host.observe(plan, 'environment', '')
+        memory = self.host.observe(plan, 'memory', '')
+        return (environment.state == 'complete' and environment.facts.get('virtual_machine_verified') is True
+                and memory.state == 'complete')
+
     def _acceptance(self) -> dict | None:
         fixture = self.fixture
-        identity, membership, body = fixture.record('identity'), fixture.record('membership'), fixture.record('body')
+        identity, membership = fixture.record('identity'), fixture.record('membership')
+        body = fixture.record('body') if self.host is None else ({'running': True} if self._actual_body() else None)
         if not (identity and membership and body):
             return None
         intent = fixture.intent('founder_identity_approval', identity['operation_id'])
@@ -405,10 +448,17 @@ class DisposableBackend:
                     raise QualificationError('qualification_retirement_unsigned')
                 fixture._journal('retirements', dict(service=service, intent=intent, signature=signature))
             fixture._record_path(service).unlink()
+        actual: dict = {}
+        if self.host is not None:
+            # The marked VM and its volumes retire while the host grant still
+            # authorizes this exact plan; absence is read back from Incus.
+            from tools import qualify_onboarding_incus
+            actual = qualify_onboarding_incus.retire(self.host, fixture.plan)
         grant = fixture.root / 'grants' / (fixture.plan['name'] + '.json')
         being_seed._write(grant, {**being_seed._read(grant), 'revoked': True})
         remaining = [service for service in SERVICES if fixture._record_path(service).exists()]
-        return dict(state='retired' if not remaining else 'incomplete', remaining_owned=len(remaining),
+        retired = not remaining and actual.get('instances_and_volumes_remaining', 0) == 0
+        return dict(state='retired' if retired else 'incomplete', remaining_owned=len(remaining), **actual,
                     elapsed_seconds=time.monotonic() - started, hands_on_seconds=hands_on)
 
 
@@ -437,11 +487,16 @@ def _snapshot_foreign(state: Path) -> dict:
 
 def run(state: Path, *, timeout: float = 600, interrupt: str | None = 'conversation',
         interrupt_at: str = 'after', consent_delay: float = 0.0, max_invocations: int = 12,
-        name: str | None = None, root: Path | None = None) -> dict:
+        name: str | None = None, root: Path | None = None, incus: dict | None = None) -> dict:
     """Drive the complete disposable onboarding, then retire it. Returns the timing receipt."""
     root = root or Path(__file__).resolve().parents[1]
     started = time.monotonic()
-    fixture = Fixture.create(state, name=name)
+    if incus is not None:
+        from tools import qualify_onboarding_incus
+        qualify_onboarding_incus.verify_project(qualify_onboarding_incus.ProjectRun(
+            incus['project'], '0' * 64, tuple(incus.get('command', ('incus',)))))
+    fixture = Fixture.create(state, name=name, incus=incus)
+    preparation_seconds = time.monotonic() - started
     plan_name = fixture.plan['name']
     foreign = _snapshot_foreign(fixture.root)
     invocations: list[dict] = []
@@ -450,56 +505,66 @@ def run(state: Path, *, timeout: float = 600, interrupt: str | None = 'conversat
     final: dict = {}
     ids_before = None
     pending_interrupt = interrupt
-    for _ in range(max_invocations):
-        argv = [sys.executable, '-m', 'tools.qualify_onboarding_e2e', '--child', '--state', str(fixture.root),
-                '--timeout', str(timeout)]
-        if pending_interrupt:
-            argv += ['--interrupt', pending_interrupt, '--interrupt-at', interrupt_at]
-        launched = time.monotonic()
-        process = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   start_new_session=True, env={**os.environ, 'PYTHONPATH': str(root)})
-        marker = fixture.root / 'journal' / 'interrupt.json'
-        killed = False
-        while process.poll() is None:
-            if pending_interrupt and marker.exists():
-                ids_before = _operation_ids(fixture.root, plan_name)
-                os.killpg(process.pid, signal.SIGKILL)
-                killed = True
+    try:
+        for _ in range(max_invocations):
+            argv = [sys.executable, '-m', 'tools.qualify_onboarding_e2e', '--child', '--state', str(fixture.root),
+                    '--timeout', str(timeout)]
+            if pending_interrupt:
+                argv += ['--interrupt', pending_interrupt, '--interrupt-at', interrupt_at]
+            launched = time.monotonic()
+            process = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True, env={**os.environ, 'PYTHONPATH': str(root)})
+            marker = fixture.root / 'journal' / 'interrupt.json'
+            killed = False
+            while process.poll() is None:
+                if pending_interrupt and marker.exists():
+                    ids_before = _operation_ids(fixture.root, plan_name)
+                    os.killpg(process.pid, signal.SIGKILL)
+                    killed = True
+                    break
+                if time.monotonic() - launched > timeout:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    raise QualificationError('qualification_worker_deadline_expired')
+                time.sleep(0.01)
+            output, _ = process.communicate()
+            elapsed = time.monotonic() - launched
+            if killed:
+                marker.unlink()
+                job = being_seed._read(fixture.root / 'jobs' / plan_name / 'job.json')
+                interruption = dict(stage=pending_interrupt, at=interrupt_at, signal='SIGKILL',
+                                    step_state_at_loss=job['steps'][pending_interrupt]['state'])
+                invocations.append(dict(exit='killed', elapsed_seconds=elapsed))
+                pending_interrupt = None
+                continue
+            final = json.loads(output)
+            result = final['result']
+            invocations.append(dict(exit=process.returncode, state=result['state'], stage=result.get('stage'),
+                                    reason=result.get('reason'), elapsed_seconds=elapsed))
+            if interruption is not None and 'resumed_operation_ids_equal' not in interruption:
+                interruption['resumed_operation_ids_equal'] = _operation_ids(fixture.root, plan_name) == ids_before
+                interruption['resume_elapsed_seconds'] = elapsed
+            if process.returncode == 0 and result['state'] == 'complete':
                 break
-            if time.monotonic() - launched > timeout:
-                os.killpg(process.pid, signal.SIGKILL)
-                raise QualificationError('qualification_worker_deadline_expired')
-            time.sleep(0.01)
-        output, _ = process.communicate()
-        elapsed = time.monotonic() - launched
-        if killed:
-            marker.unlink()
-            job = being_seed._read(fixture.root / 'jobs' / plan_name / 'job.json')
-            interruption = dict(stage=pending_interrupt, at=interrupt_at, signal='SIGKILL',
-                                step_state_at_loss=job['steps'][pending_interrupt]['state'])
-            invocations.append(dict(exit='killed', elapsed_seconds=elapsed))
-            pending_interrupt = None
-            continue
-        final = json.loads(output)
-        result = final['result']
-        invocations.append(dict(exit=process.returncode, state=result['state'], stage=result.get('stage'),
-                                reason=result.get('reason'), elapsed_seconds=elapsed))
-        if interruption is not None and 'resumed_operation_ids_equal' not in interruption:
-            interruption['resumed_operation_ids_equal'] = _operation_ids(fixture.root, plan_name) == ids_before
-            interruption['resume_elapsed_seconds'] = elapsed
-        if process.returncode == 0 and result['state'] == 'complete':
-            break
-        if process.returncode != 2 or result['state'] != 'waiting':
-            break
-        pending = fixture.pending_consents()
-        if not pending:
-            break
-        for kind in pending:
-            time.sleep(consent_delay)
-            consents[kind] = fixture.answer(kind)
+            if process.returncode != 2 or result['state'] != 'waiting':
+                break
+            pending = fixture.pending_consents()
+            if not pending:
+                break
+            for kind in pending:
+                time.sleep(consent_delay)
+                consents[kind] = fixture.answer(kind)
+    except BaseException:
+        if fixture.incus is not None:
+            # Never leave the actual disposable VM behind a failed run.
+            DisposableBackend(fixture).retire()
+        raise
     onboarding_seconds = time.monotonic() - started
     report = _report(fixture, final, invocations, consents, interruption, onboarding_seconds)
-    retirement = DisposableBackend(fixture).retire() if report['state'] == 'complete' else dict(state='not-attempted')
+    report['preparation_seconds'] = preparation_seconds
+    # Actual Incus resources always retire; synthetic-only runs keep a failed
+    # state for inspection as before.
+    retirement = (DisposableBackend(fixture).retire() if report['state'] == 'complete' or fixture.incus is not None
+                  else dict(state='not-attempted'))
     retirement['foreign_preserved'] = _snapshot_foreign(fixture.root) == foreign
     report['retirement'] = retirement
     report['hands_on_seconds'] += retirement.get('hands_on_seconds', 0.0)
@@ -544,8 +609,16 @@ def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: di
                 and all(stage['operation_id_expected'] for stage in stages.values())
                 and all(count == 1 for count in applied.values())
                 and (interruption is None or interruption.get('resumed_operation_ids_equal') is True))
+    from tools.qualify_onboarding_incus import REAL_STAGES
+    actual = REAL_STAGES if fixture.incus is not None else ()
+    incus = None if fixture.incus is None else dict(
+        project=fixture.incus['project'], image=fixture.incus['image'], instance_type='virtual-machine',
+        resources=fixture.plan['resources'], release_digest=fixture.plan['release_digest'])
     return dict(
-        schema=REPORT_SCHEMA, scope='synthetic-disposable-owners', worker='Worker.until',
+        schema=REPORT_SCHEMA, worker='Worker.until',
+        scope='incus-project-and-synthetic-owners' if actual else 'synthetic-disposable-owners',
+        stage_modes={stage: 'actual' if stage in actual else 'synthetic' for stage in CONVERSATION_STAGES},
+        incus=incus,
         state='complete' if complete else 'incomplete', name=name, plan_digest=record['plan_digest'],
         entry=result.get('entry'), terminal_reason=result.get('reason'),
         stages=stages, consents=consents, worker_invocations=invocations, interruption=interruption,
@@ -555,8 +628,10 @@ def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: di
         hands_on_seconds=sum(value['hands_on_seconds'] for value in consents.values()),
         consent_wait_seconds=sum(value['wait_seconds'] for value in consents.values()),
         onboarding_elapsed_seconds=onboarding_seconds,
-        not_established=['cold-vm-or-incus-placement', 'real-home-and-conversation-deployment',
-                         'provider-login', 'human-device-acceptance', 'real-matrix-group-roster'])
+        not_established=([] if actual else ['cold-vm-or-incus-placement']) + [
+            'real-identity-custody-ceremony', 'real-access-ssh-and-provider-account',
+            'real-home-and-conversation-deployment', 'provider-login', 'human-device-acceptance',
+            'real-matrix-group-roster'])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -570,6 +645,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--consent-delay', type=float, default=0.0, help='simulated human response delay')
     parser.add_argument('--keep-state', action='store_true', help='keep the retired fixture state for inspection')
     parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)
+    actual = parser.add_argument_group('actual Incus stages (environment, context, memory)')
+    actual.add_argument('--incus-project', help='operator-created, restricted, empty qualify-* project')
+    actual.add_argument('--pool', help='storage pool for the disposable VM and its volumes')
+    actual.add_argument('--image', help='pinned local VM image fingerprint')
+    actual.add_argument('--code', type=Path, help='sealed receiving code built by tools.build_onboarding_code')
+    actual.add_argument('--release-digest', help='its release digest')
+    actual.add_argument('--guest-package', type=Path,
+                        help='pinned rsync .deb for a network-isolated guest that lacks it')
+    actual.add_argument('--guest-package-sha256')
     args = parser.parse_args(argv)
     if not 10 <= args.timeout <= 7200 or not 0 <= args.consent_delay <= 600:
         parser.error('bounded timeout and consent delay are required')
@@ -578,6 +662,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.state is None:
             parser.error('--state is required')
         return child(args.state, timeout=args.timeout, interrupt=args.interrupt, interrupt_at=args.interrupt_at)
+    incus = None
+    if args.incus_project is not None:
+        from tools import qualify_onboarding_incus as actual_incus
+        if (not actual_incus.PROJECT.fullmatch(args.incus_project) or not args.pool
+                or not actual_incus.POOL.fullmatch(args.pool) or not args.image
+                or not actual_incus.FINGERPRINT.fullmatch(args.image) or args.code is None
+                or not args.code.is_absolute() or not args.release_digest
+                or (args.guest_package is None) != (args.guest_package_sha256 is None)):
+            parser.error('a dedicated project, pool, pinned image and sealed code are required')
+        incus = dict(project=args.incus_project, pool=args.pool, image=args.image, code=str(args.code),
+                     release_digest=args.release_digest)
+        if args.guest_package is not None:
+            incus.update(guest_package=str(args.guest_package.resolve()),
+                         guest_package_sha256=args.guest_package_sha256)
     state = args.state
     temporary = state is None
     if temporary:
@@ -585,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         state = private_directory(base / ('qualify-e2e-' + uuid.uuid4().hex[:12]), create=True)
     try:
         report = run(state, timeout=args.timeout, interrupt=None if args.no_interrupt else args.interrupt or 'conversation',
-                     interrupt_at=args.interrupt_at, consent_delay=args.consent_delay)
+                     interrupt_at=args.interrupt_at, consent_delay=args.consent_delay, incus=incus)
     except (QualificationError, OnboardingError, being_seed.SeedError) as error:
         print(json.dumps({'schema': REPORT_SCHEMA, 'state': 'incomplete', 'reason': str(error)}))
         return 2

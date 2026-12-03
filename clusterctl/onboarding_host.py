@@ -1646,6 +1646,16 @@ class HostBackend:
             self._dispatch(plan, ['exec', self.instance(plan), '--', 'python3', '-B', '-I',
                 '-c', launcher, str(code), fingerprint, digest(plan), plan['name'],
                 'vm' if self.config.instance_type == 'virtual-machine' else 'container'])
+        elif stage == 'context' and self.config.instance_type == 'virtual-machine':
+            # SQLite WAL fails on the VM's virtiofs Home. The fresh memory pool
+            # is created by this context stage whether or not a Conversation
+            # bundle is selected, so place private runtime state on the native
+            # root disk here too, before the receiver writes it.
+            code = self._runtime_paths(plan, guest_code)[0]
+            launcher = ('import sys; sys.path.insert(0, sys.argv[1]); '
+                'from clusterctl.onboarding_vm_state import install; install(sys.argv[2], sys.argv[3])')
+            self._dispatch(plan, ['exec', self.instance(plan), '--', 'python3', '-B', '-I',
+                '-c', launcher, str(code), digest(plan), plan['name']])
         self._guest_command(plan, "execute", stage, guest_code)
 
     def _wait_guest_mounts(self, plan: dict, mounts: dict) -> None:

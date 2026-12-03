@@ -102,3 +102,35 @@ ordinary finite worker. Capture monotonic elapsed time per stage, hands-on time,
 separately. Report admission elapsed time and signing wait as distinct fields. Include one deliberate interruption with the
 same operation IDs on resume, then verify that the fixture's authorized
 resources retire cleanly. An environment receipt alone is partial acceptance.
+
+## Synthetic end-to-end run
+
+`python3 -m tools.qualify_onboarding_e2e` drives one disposable v2 job through
+every conversation stage with the ordinary finite worker (`Worker.until`, the
+job store, per-stage operation IDs and the retained foreground deadline). Each
+stage owner is a file-backed fixture in a new private state directory: an
+isolated Ed25519 founder signer, synthetic pairing and provider account, Home,
+publisher broker, backend service, Conversation route with a simulator
+provider, and Matrix group membership. It reads no real roster, account, Home,
+body or host, and the job name always starts with `qualify-e2e-`.
+
+Each worker invocation is a child process. A consent wait is a terminal
+`waiting` outcome; a synthetic founder or paired human answers the exact
+pending intent and the same command continues the same job. One child is killed
+with SIGKILL inside the selected stage (`--interrupt STAGE`, `--interrupt-at
+before|after` the effect); the resumed run must keep every operation ID and apply
+each effect once. Afterwards each fixture-owned resource retires through its
+owner contract (signed retirement intents for identity and membership), the
+grant is revoked, absence is verified and pre-existing foreign records stay
+byte-identical.
+
+The receipt reports, per stage, observe/dispatch counts, active and span time
+and consent wait; per consent, wait and hands-on time; admission elapsed time
+and signing wait as distinct fields; the interruption and resume; and
+retirement. `--consent-delay SECONDS` simulates a human response time.
+
+This run qualifies orchestration, waits, resume and retirement semantics only.
+It does not establish a cold VM or Incus placement, a real Home/Conversation
+deployment, a provider login, a real Matrix roster or a person's device
+acceptance. Those still need the actual stage adapters on a disposable host with
+an isolated Incus project, and their timings must come from that run.

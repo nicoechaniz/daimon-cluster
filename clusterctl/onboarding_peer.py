@@ -430,6 +430,70 @@ def select_rebuilt_tribe_application(hosted, group_root: Path, *, operation_id: 
             application_sha256=document['application_sha256'], receiving_readiness='unobserved')
 
 
+def select_new_tribe_application(hosted, group_root: Path, *, operation_id: str) -> dict:
+    """Select a new being's directly prepared v4 tribe application.
+
+    A being admitted after membership v2 has no v3 group application to
+    rebuild: Matrix `operator_messaging.prepare` provisions its v4 tribe
+    application (mailbox and steward-signed membership) in
+    `group_root/application`. Run under the runtime writer with the unit
+    stopped. There must be no previous selector; the new v3 selector pins the
+    application only, so the admitted native daemon serves its mailbox at the
+    next start. A retained exact operation recovers a lost reply.
+    """
+    import uuid
+    from daimon_matrix.messaging_config import create_binding, read_publication, verify_binding
+    try:
+        if str(uuid.UUID(operation_id)) != operation_id:
+            raise ValueError
+    except (TypeError, ValueError, AttributeError):
+        raise OnboardingError('onboarding_group_selection_operation_required') from None
+    private_directory(group_root)
+    with being_seed._locked(group_root):
+        path = group_root / 'selection.json'
+        before = being_seed._read(path, limit=being_seed.MAX_SELECTION) if path.exists() else None
+        operations = group_root / 'selection-operations'
+        operation = operations / (operation_id + '.json')
+        operation_limit = being_seed.MAX_SELECTION + being_seed.MAX_RECORD
+        retained = being_seed._read(operation, limit=operation_limit) if operation.exists() else None
+        application, _ = read_publication(hosted, group_root / 'application')
+        if application.get('schema') != TRIBE_APPLICATION_SCHEMA or 'archive' in application:
+            # A rebuilt application has a predecessor: select_rebuilt_tribe_application.
+            raise OnboardingError('onboarding_new_tribe_application_required')
+        document = dict(schema=TRIBE_SELECTION_SCHEMA, tribe_ref=application['tribe']['tribe_ref'],
+            directory=str(group_root / 'application'),
+            visibility=str(group_root / 'visibility' / 'installation.json'),
+            socket='tribe.sock', application_sha256=digest(application))
+        command = dict(operation_id=operation_id, application_sha256=document['application_sha256'])
+        if retained is None:
+            candidate = dict(document=document, binding=create_binding(hosted, document))
+        else:
+            if (retained.get('schema') != 'cluster-onboarding-tribe-new-selection/v1'
+                    or retained.get('command') != command
+                    or retained['candidate']['document'] != document):
+                raise OnboardingError('onboarding_group_selection_operation_conflict')
+            candidate = retained['candidate']
+        _validate_group_packet(group_root, candidate,
+            lambda value, binding: verify_binding(hosted, value, binding))
+        if before not in (None, candidate):
+            raise OnboardingError('onboarding_group_selection_changed')
+        private_directory(operations, create=True)
+        if retained is None:
+            being_seed._write(operation, dict(schema='cluster-onboarding-tribe-new-selection/v1',
+                command=command, candidate=candidate), limit=operation_limit)
+        for directory in (operations, group_root):
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        if before != candidate:
+            being_seed._write(path, candidate, limit=being_seed.MAX_SELECTION)
+        return dict(schema='cluster-onboarding-group-selection-result/v1',
+            status='selected', operation_id=operation_id, selection_sha256=digest(candidate),
+            application_sha256=document['application_sha256'], receiving_readiness='unobserved')
+
+
 def _approved_group(group_root: Path, verify):
     packet = _approved_group_packet(group_root, verify)
     return None if packet is None else packet[0]

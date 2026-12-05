@@ -20,7 +20,8 @@ from tools import qualify_onboarding_e2e as e2e
 from tools import qualify_onboarding_exchange as exchange
 
 
-@pytest.mark.parametrize('name', ['IDENTIFY', 'COSIGN', 'SERVE', 'SINK_PROGRAM', 'CLIENT', 'FIND_SDK'])
+@pytest.mark.parametrize('name', ['IDENTIFY', 'COSIGN', 'PREPARE', 'SELECT_RUNTIME', 'STATUS', 'SEND', 'READ',
+                                  'PUBLISHED', 'RUNNER', 'RUN_PROGRAM', 'SINK_PROGRAM', 'FIND_SDK'])
 def test_guest_programs_are_complete_python(name):
     ast.parse(getattr(exchange, name))
 
@@ -153,3 +154,71 @@ def test_exchange_release_pins_its_matrix_commit(tmp_path):
     (tmp_path / 'sdk').mkdir()
     (tmp_path / 'sdk' / 'sdk.json').write_text(json.dumps(dict(matrix_commit='e' * 40, wheels=[])))
     assert exchange.matrix_commit(tmp_path) == 'e' * 40
+
+
+def test_native_unit_moves_to_the_exchange_release_through_the_ordinary_selector(tmp_path):
+    """Only the runtime code and digest pins change; the predecessor is retained."""
+    import hashlib as _hashlib
+    from clusterctl import onboarding_service
+    code = Path(__file__).resolve().parents[1]
+    tmp_path.chmod(0o755)
+    unit = tmp_path / onboarding_service.UNIT
+    old_runtime, new_runtime = '/opt/runtime/' + 'a' * 64, '/opt/runtime/' + 'b' * 64
+    argv = onboarding_service.command(Path('/opt/context'), receive_only=True,
+                                      runtime_code=Path(old_runtime), runtime_digest='a' * 64)
+    raw = onboarding_service.unit_content(argv)
+    unit.write_bytes(raw)
+    unit.chmod(0o644)
+    result = subprocess.run([sys.executable, '-B', '-I', '-c', exchange.SELECT_RUNTIME, str(code), str(unit),
+                             new_runtime, 'b' * 64], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    value = json.loads(result.stdout.strip().splitlines()[-1])
+    assert value['previous_runtime'] == old_runtime and value['selected_runtime'] == new_runtime
+    assert value['previous_sha256'] == _hashlib.sha256(raw).hexdigest()
+    expected = onboarding_service.unit_content(onboarding_service.command(
+        Path('/opt/context'), receive_only=True, runtime_code=Path(new_runtime), runtime_digest='b' * 64))
+    assert unit.read_bytes() == expected
+    retained = tmp_path / (unit.name + '.' + value['previous_sha256'] + '.previous')
+    assert retained.read_bytes() == raw
+
+
+def test_new_being_application_carries_its_trust_in_the_co_signer_and_no_seed_records():
+    body = type('B', (), dict(address='entrant@dm-qualify-e2e-0', bridge='198.18.7.3',
+                              plan=dict(name='entrant', owner='qualify-owner')))()
+    founder = dict(document={'manifest': {}}, history=[])
+    mailbox = exchange.mailbox_block(body, routes=[dict(address='founder@dm-qualify-e2e-1',
+                                                        endpoint='http://198.18.7.2:47240/dm-mailbox/v1/intake')])
+    assert mailbox['listen'] == dict(host='198.18.7.3', port=exchange.PORT)
+    assert mailbox['echo']['socket'] == exchange.SINK
+    assert mailbox['routes'][0]['address'] == 'founder@dm-qualify-e2e-1'
+    membership = exchange.membership_block(b'\x01' * 32, {'record': {}}, records=[], co_signers=[founder])
+    assert membership['co_signers'] == [founder] and 'records' not in membership
+    seeded = exchange.membership_block(b'\x01' * 32, {'record': {}}, records=[{'record': {}}], co_signers=[])
+    assert 'co_signers' not in seeded and seeded['records'] == [{'record': {}}]
+    assert 'routes' not in exchange.mailbox_block(body, routes=[])
+
+
+def test_no_separate_mailbox_unit_remains():
+    assert not hasattr(exchange, 'SERVE') and not hasattr(exchange, 'UNIT')
+    assert 'native-daemon-v4-tribe-application' not in exchange.NOT_ESTABLISHED
+
+
+@pytest.mark.parametrize('program,error,detail', [
+    ('import sys\nraise SystemExit("qualification_exchange_" + sys.argv[1])', 'SystemExit', 'qualification_exchange_x'),
+    ('raise KeyError("missing")', 'KeyError', "'missing'"),
+])
+def test_a_guest_refusal_comes_back_bounded_and_raises(program, error, detail):
+    result = subprocess.run([sys.executable, '-B', '-I', '-c', exchange.RUNNER, program, 'x'],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0 and 'Traceback' not in result.stdout + result.stderr
+    with pytest.raises(exchange.ExchangeRefused) as refused:
+        exchange._result(result.stdout)
+    assert refused.value.detail['exchange_error'] == error and refused.value.detail['detail'] == detail
+    assert str(refused.value) == 'qualification_exchange_guest_refused'
+
+
+def test_a_guest_result_passes_through_the_runner():
+    result = subprocess.run([sys.executable, '-B', '-I', '-c', exchange.RUNNER,
+                             'import json,sys\nprint(json.dumps(dict(ok=sys.argv[1])))', 'yes'],
+                            capture_output=True, text=True, timeout=30)
+    assert exchange._result(result.stdout) == {'ok': 'yes'}

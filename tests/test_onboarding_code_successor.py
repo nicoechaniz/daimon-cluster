@@ -568,6 +568,22 @@ def test_retained_legacy_sdk_selection_survives_a_host_pin_change(tmp_path, monk
     assert HostConfig.load(config).runtime_code == output
 
 
+def test_original_and_retained_sdk_pins_still_verify_after_a_pin_bump(tmp_path):
+    from clusterctl import onboarding_code_successor, onboarding_sdk
+    # Every admitted body's approved base carries the original receiving SDK;
+    # a Matrix pin bump must not invalidate it (docs/runbooks/tribu-sdk-successor.md).
+    assert onboarding_sdk.PREVIOUS_MATRIX_COMMIT == '196ec7219f954cf4e514a1f61ae72eb3451d851e'
+    base, original, source, _, sdk, _ = sdk_generations(tmp_path)
+    assert onboarding_code_successor._base_sdk(base, uid=os.geteuid())['matrix_commit'] == \
+        onboarding_sdk.PREVIOUS_MATRIX_COMMIT
+    retained = json.loads((base / 'sdk/sdk.json').read_bytes())
+    retained['matrix_commit'] = onboarding_sdk.RETAINED_MATRIX_COMMIT
+    (base / 'sdk/sdk.json').write_text(json.dumps(retained))
+    assert onboarding_sdk.verify(base, uid=os.geteuid(),
+        matrix_commit=onboarding_sdk.RETAINED_MATRIX_COMMIT)['matrix_commit'] == \
+        onboarding_sdk.RETAINED_MATRIX_COMMIT
+
+
 def test_explicit_sdk_successor_installs_new_generation_without_touching_previous(tmp_path):
     from clusterctl import onboarding_sdk
     from clusterctl.onboarding import digest

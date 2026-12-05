@@ -28,7 +28,11 @@ from .onboarding import OnboardingError, digest, private_directory
 
 SCHEMA = "cluster-onboarding-sdk/v1"
 MATRIX_COMMIT = "bc418a809a2030b3a6d2160c78640e3a7c3c6e8e"
-PREVIOUS_MATRIX_COMMIT = "017e5516992cb500387e933067e38ace255558f6"
+# The immutable original receiving plan's SDK: every admitted body's approved
+# base still carries it, and successors verify that base against it.
+PREVIOUS_MATRIX_COMMIT = "196ec7219f954cf4e514a1f61ae72eb3451d851e"
+# The pin before membership v2; hosts still on it keep working until updated.
+RETAINED_MATRIX_COMMIT = "017e5516992cb500387e933067e38ace255558f6"
 _PROBE_DEADLINE: ContextVar[int | None] = ContextVar('sdk_probe_deadline', default=None)
 
 
@@ -97,7 +101,8 @@ def verify(code: Path, *, uid: int, matrix_commit: str = MATRIX_COMMIT,
     root = code / "sdk"
     value = json.loads(onboarding_release.regular(root / "sdk.json", uid=uid))
     if (not isinstance(value, dict) or set(value) != {"schema", "matrix_commit", "wheels"}
-            or not qualified and matrix_commit not in {MATRIX_COMMIT, PREVIOUS_MATRIX_COMMIT}
+            or not qualified and matrix_commit not in {MATRIX_COMMIT, PREVIOUS_MATRIX_COMMIT,
+                                                     RETAINED_MATRIX_COMMIT}
             or value["schema"] != SCHEMA or value["matrix_commit"] != matrix_commit
             or not isinstance(value["wheels"], list) or not 1 <= len(value["wheels"]) <= 100):
         raise OnboardingError("invalid_onboarding_sdk")

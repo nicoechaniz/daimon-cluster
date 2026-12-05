@@ -27,8 +27,8 @@ from . import being_seed, onboarding_release
 from .onboarding import OnboardingError, digest, private_directory
 
 SCHEMA = "cluster-onboarding-sdk/v1"
-MATRIX_COMMIT = "017e5516992cb500387e933067e38ace255558f6"
-PREVIOUS_MATRIX_COMMIT = "196ec7219f954cf4e514a1f61ae72eb3451d851e"
+MATRIX_COMMIT = "bc418a809a2030b3a6d2160c78640e3a7c3c6e8e"
+PREVIOUS_MATRIX_COMMIT = "017e5516992cb500387e933067e38ace255558f6"
 _PROBE_DEADLINE: ContextVar[int | None] = ContextVar('sdk_probe_deadline', default=None)
 
 

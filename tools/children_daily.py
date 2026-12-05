@@ -395,7 +395,6 @@ def known_exploitation(selection, candidates, report, root, guest_ids=()):
         if (not report['targets'] or set(candidates)!=set(report['targets'])
                 or any(v.get('debian_advisories')!='matched' for v in report['targets'].values())):
             raise ValueError('current_debian_matches_required')
-        import re
         values={k:sorted(set(v)) for k,v in candidates.items()}
         public=report.get('public_advisories')
         if public is not None:
@@ -423,7 +422,11 @@ def known_exploitation(selection, candidates, report, root, guest_ids=()):
                 'reason':type(error).__name__,'coverage':'partial',
                 'last_success_checked':prior.get('checked') if prior else None,
                 'last_success_source_sha256':prior.get('source_sha256') if prior else None}
-    status={k:result[k] for k in ('schema','state','checked','reason','needs_triage',
+        # Closed helper codes (for example a vendor page missing its issue tables)
+        # say which input failed; free-form exception text never enters receipts.
+        if isinstance(error,ValueError) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}',str(error)):
+            result['reason_code']=str(error)
+    status={k:result[k] for k in ('schema','state','checked','reason','reason_code','needs_triage',
         'last_success_checked','last_success_source_sha256') if k in result}
     atomic(cache/'status.json',json.dumps(status,sort_keys=True).encode())
     return result

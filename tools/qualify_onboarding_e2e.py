@@ -21,7 +21,11 @@ isolated per-run test custody, `--home-release` a disposable daimon-home
 inside that VM for the conversation stage, `--test-matrix` the actual
 admission and test-tribe membership (`tools.qualify_onboarding_matrix`) and
 `--test-exchange` one tribe message each way through Matrix membership v2
-home mailboxes (`tools.qualify_onboarding_exchange`). Access, the Conversation
+home mailboxes (`tools.qualify_onboarding_exchange`). The exchange's mandatory
+echo reaches a disposable sink unless `--echo-target gateway-general-conversation`
+with an operator `--echo-binding` selects a real Gateway general conversation;
+`gateway-general-conversation-echo` moves to `established` only when that
+conversation's signed receipt for the echo is observed. Access, the Conversation
 route and provider and a person's device acceptance are not established and
 are listed in `not_established`.
 """
@@ -847,10 +851,14 @@ def _exchange(fixture: Fixture, report: dict, matrix_setup: dict | None) -> dict
                         type(error).__name__)
     if exchange['state'] == 'complete':
         # Mailboxes, steward-signed admissions and one exchange each way exist
-        # now; what remains open is named precisely.
+        # now; what remains open is named precisely. Only an observed, verified
+        # receipt of the selected Gateway target moves its echo to established.
+        observed = [item for item in exchange.get('established', [])
+                    if item in qualify_onboarding_exchange.NOT_ESTABLISHED]
         report['not_established'] = [item for item in report['not_established']
-                                     if item != 'tribe-message-exchange-and-mailbox'] + list(
-            qualify_onboarding_exchange.NOT_ESTABLISHED)
+                                     if item != 'tribe-message-exchange-and-mailbox'] + [
+            item for item in qualify_onboarding_exchange.NOT_ESTABLISHED if item not in observed]
+        report['established'] = sorted(set(report.get('established', [])) | set(observed))
     else:
         report['state'] = 'incomplete'
     return exchange
@@ -956,7 +964,17 @@ def main(argv: list[str] | None = None) -> int:
     actual.add_argument('--exchange-candidate', type=Path,
                         help='qualified receiving successor whose SDK is the Matrix membership v2 release')
     actual.add_argument('--exchange-candidate-digest')
+    actual.add_argument('--echo-target', choices=('disposable-sink', 'gateway-general-conversation'),
+                        default='disposable-sink',
+                        help="the exchange's mandatory echo target (default: the disposable sink)")
+    actual.add_argument('--echo-binding', type=Path,
+                        help='operator binding of the Gateway general conversation'
+                             ' (cluster-qualify-echo-target/v1 JSON) for --echo-target gateway-general-conversation')
     args = parser.parse_args(argv)
+    if (args.echo_target == 'gateway-general-conversation') != (args.echo_binding is not None):
+        parser.error('a Gateway echo target needs exactly one operator --echo-binding')
+    if args.echo_binding is not None and not args.test_exchange:
+        parser.error('a Gateway echo target needs --test-exchange')
     if not 10 <= args.timeout <= 7200 or not 0 <= args.consent_delay <= 600:
         parser.error('bounded timeout and consent delay are required')
     os.umask(0o077)
@@ -1004,6 +1022,12 @@ def main(argv: list[str] | None = None) -> int:
                 incus['matrix']['exchange'] = dict(
                     code=str(args.exchange_candidate), digest=args.exchange_candidate_digest,
                     matrix_commit=qualify_onboarding_exchange.matrix_commit(args.exchange_candidate))
+                if args.echo_binding is not None:
+                    try:
+                        target = qualify_onboarding_exchange.echo_target(args.echo_binding)
+                    except OnboardingError as error:
+                        parser.error(str(error))
+                    incus['matrix']['exchange']['echo_target'] = target
         elif args.test_exchange or args.exchange_candidate is not None:
             parser.error('the exchange needs the actual matrix stage')
         if args.exchange_candidate is not None and not args.test_exchange:

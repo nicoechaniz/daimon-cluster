@@ -27,10 +27,22 @@ recipient's read (`tomado`). Everything is created per run:
 * the admitted native daemon (`daimon-onboarding-matrix.service`) serves the
   mailbox: intake and publication on the run bridge, outbox retries, and the
   application's local messaging client for the send and the read;
-* a disposable stand-in for the mandatory echo: a test sink speaking the
-  paired human's general-conversation journal protocol (commit, then confirm)
-  on an owner-only socket; its journal is copied into the run's state. No real
-  human, Gateway, Telegram or conversation is involved.
+* by default, a disposable stand-in for the mandatory echo: a test sink
+  speaking the paired human's general-conversation journal protocol (commit,
+  then confirm) on an owner-only socket; its journal is copied into the run's
+  state. No real human, Gateway, Telegram or conversation is involved;
+* optionally (`--echo-target gateway-general-conversation` with an operator
+  binding, see `echo_target`), the selected bodies' echo goes instead to a real
+  Gateway general conversation through a guest-visible, owner-only socket the
+  operator provides. The run reads that conversation's publication descriptor
+  (`matrix publication status`) before preparing the application, takes the
+  echo's surface and audience from it, and after the sends reads back the
+  conversation's own signed publication receipt for each echo (`list` from the
+  pre-send cursor, then `inspect`). `gateway-general-conversation-echo` is
+  reported established only when such a receipt verifies against the
+  descriptor's receipt key and Matrix observed the target's acknowledgment of
+  the echo; never from configuration alone. Retirement never touches the
+  operator's target.
 
 The founder's application carries both admissions; the new being's starts with
 the pinned policy only and adopts the rest from the founder's publication, and
@@ -69,10 +81,20 @@ SURFACE = 'qualify:paired-human:general-conversation'
 POLICY_SCHEMA = 'dm.tribe.admission-policy/v1'
 ADMISSION_SCHEMA = 'dm.tribe.admission/v1'
 # What the exchange still does not establish (reported in `not_established`).
+GATEWAY_ECHO = 'gateway-general-conversation-echo'
 NOT_ESTABLISHED = (
-    # The echo reaches a disposable sink, not a Gateway general conversation.
-    'gateway-general-conversation-echo',
+    # By default the echo reaches a disposable sink, not a Gateway general
+    # conversation; a run moves it to `established` only from an observed,
+    # verified receipt of an operator-selected Gateway target.
+    GATEWAY_ECHO,
 )
+# Echo targets: the default disposable sink, or an operator-bound Gateway
+# general conversation (`echo_target`).
+SINK_TARGET = 'disposable-sink'
+GATEWAY_TARGET = 'gateway-general-conversation'
+ECHO_TARGETS = (SINK_TARGET, GATEWAY_TARGET)
+ECHO_TARGET_SCHEMA = 'cluster-qualify-echo-target/v1'
+ROLES = ('founder', 'entrant')
 TEXTS = {'founder': 'Bienvenida a la tribu de prueba (fundador a nuevo ser).',
          'entrant': 'Gracias, recibido (nuevo ser al fundador).'}
 
@@ -380,6 +402,200 @@ while True:
         connection.sendall(json.dumps(dict(ok=result is not None,result=result)).encode()+b'\\n')
 '''
 
+# Read-only client of an operator-bound Gateway general conversation, run in
+# the guest as the body's own user against the same owner-only socket its echo
+# uses (same ownership and peer checks as Matrix's journal transport).
+# `baseline`: the publication descriptor and the current list cursor (no
+# earlier publication content leaves the guest). `observe`: publications after
+# that cursor whose single part ends with an expected text, each with the
+# conversation's own signed receipt (`inspect`).
+GATEWAY_PROGRAM = '''import json,os,socket,stat,struct,sys,time,uuid
+path,mode=sys.argv[1:3]
+request=json.load(sys.stdin) if mode=='observe' else {}
+def call(command):
+    meta=os.lstat(path)
+    if not stat.S_ISSOCK(meta.st_mode) or meta.st_uid!=os.geteuid() or meta.st_mode&0o077:
+        raise SystemExit('qualification_exchange_echo_target_unsafe')
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as stream:
+        stream.settimeout(10)
+        stream.connect(path)
+        peer=struct.unpack('3i',stream.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))[1]
+        if peer!=os.geteuid():
+            raise SystemExit('qualification_exchange_echo_target_unsafe')
+        stream.sendall(json.dumps(dict(command=command,nonce=str(uuid.uuid4()))).encode()+b'\\n')
+        raw=b''
+        while not raw.endswith(b'\\n'):
+            chunk=stream.recv(65536)
+            if not chunk:
+                break
+            raw+=chunk
+            if len(raw)>262144:
+                raise SystemExit('qualification_exchange_echo_target_refused')
+    value=json.loads(raw)
+    if value.get('ok') is not True or not isinstance(value.get('result'),dict):
+        raise SystemExit('qualification_exchange_echo_target_refused')
+    return value['result']
+def pages(after):
+    items=[]
+    for _ in range(640):
+        value=call('matrix publication list '+str(after))
+        items.extend(value.get('items',[]))
+        after=int(value['next_after'])
+        if not value.get('more'):
+            return items,after
+    raise SystemExit('qualification_exchange_echo_target_unbounded')
+if mode=='baseline':
+    descriptor=call('matrix publication status')
+    _,cursor=pages(0)
+    print(json.dumps(dict(descriptor=descriptor,cursor=cursor,at_ms=time.time_ns()//1_000_000)))
+elif mode=='observe':
+    items,_=pages(int(request['cursor']))
+    found=[]
+    for item in items:
+        if item.get('part_count')==1 and str(item.get('preview','')).endswith(request['suffix']):
+            found.append(dict(item=item,receipt=call('matrix publication inspect '+str(item['publication_id']))))
+    print(json.dumps(dict(items=found)))
+else:
+    raise SystemExit('qualification_exchange_echo_target_mode')
+'''
+
+
+def echo_target(path: Path) -> dict:
+    """Read and validate an operator's Gateway echo binding (no network, no effect).
+
+    `{"schema": "cluster-qualify-echo-target/v1", "kind": "gateway-general-conversation",
+    "socket": <absolute guest socket>, "surface_ref": <the conversation's surface>,
+    "receipt_key": <optional pinned receipt key>, "roles": <optional subset of founder/entrant>}`.
+    The socket is the guest-visible, owner-only journal socket of the paired
+    human's general conversation; it is never written into the receipt.
+    """
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as error:
+        raise OnboardingError('qualification_exchange_echo_target_invalid') from error
+    if (not isinstance(value, dict)
+            or not {'schema', 'kind', 'socket', 'surface_ref'} <= set(value)
+            or not set(value) <= {'schema', 'kind', 'socket', 'surface_ref', 'receipt_key', 'roles'}
+            or value['schema'] != ECHO_TARGET_SCHEMA or value['kind'] != GATEWAY_TARGET):
+        raise OnboardingError('qualification_exchange_echo_target_invalid')
+    socket_path, surface = value['socket'], value['surface_ref']
+    roles = value.get('roles', list(ROLES))
+    key = value.get('receipt_key')
+    if (not isinstance(socket_path, str) or not socket_path.startswith('/') or '\x00' in socket_path
+            or len(socket_path.encode()) > 107 or '/../' in socket_path + '/'
+            or socket_path == STATE or socket_path.startswith(STATE + '/')
+            or not isinstance(surface, str) or not 1 <= len(surface) <= 256
+            or not isinstance(roles, list) or not roles or len(set(roles)) != len(roles)
+            or not set(roles) <= set(ROLES)
+            or key is not None and not _receipt_key(key)):
+        raise OnboardingError('qualification_exchange_echo_target_invalid')
+    target = dict(kind=GATEWAY_TARGET, socket=socket_path, surface_ref=surface,
+                  roles=[role for role in ROLES if role in roles])
+    if key is not None:
+        target['receipt_key'] = key
+    return target
+
+
+def _receipt_key(value) -> bytes | None:
+    if not isinstance(value, str) or len(value) != 43:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(value + '=')
+    except ValueError:
+        return None
+    return raw if len(raw) == 32 and _b64(raw) == value else None
+
+
+def routed(target: dict | None, role: str) -> bool:
+    """Whether this body's echo goes to the operator's Gateway target."""
+    return target is not None and target['kind'] == GATEWAY_TARGET and role in target['roles']
+
+
+def target_summary(target: dict | None) -> dict:
+    """What the receipt records about the selected target (never its socket)."""
+    if target is None:
+        return dict(kind=SINK_TARGET, roles=list(ROLES), surface_ref=SURFACE)
+    value = dict(kind=target['kind'], roles=list(target['roles']), surface_ref=target['surface_ref'],
+                 sink_roles=[role for role in ROLES if role not in target['roles']])
+    if 'receipt_key' in target:
+        value['receipt_key_pinned'] = _fingerprint(target['receipt_key'])
+    return value
+
+
+def _fingerprint(key: str) -> str:
+    return hashlib.sha256(base64.urlsafe_b64decode(key + '=')).hexdigest()[:16]
+
+
+def check_descriptor(target: dict, descriptor: dict) -> dict:
+    """The live conversation must be the one the operator bound."""
+    if (not isinstance(descriptor, dict) or descriptor.get('kind') != 'conversation-journal/v1'
+            or descriptor.get('surface_ref') != target['surface_ref']
+            or not isinstance(descriptor.get('audience'), list) or not descriptor['audience']
+            or _receipt_key(descriptor.get('receipt_key')) is None
+            or 'receipt_key' in target and descriptor['receipt_key'] != target['receipt_key']):
+        raise OnboardingError('qualification_exchange_echo_target_mismatch')
+    return descriptor
+
+
+def _canonical_receipt(value: dict) -> bytes:
+    # Gateway signs sorted, compact UTF-8 JSON (the same canonical form Matrix verifies).
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'),
+                      allow_nan=False).encode()
+
+
+def verify_gateway_receipt(descriptor: dict, cursor: int, entry: dict, suffix: str) -> bool:
+    """One observed publication's signed receipt, checked against the descriptor."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    item, receipt = entry.get('item'), entry.get('receipt')
+    if not isinstance(item, dict) or not isinstance(receipt, dict):
+        return False
+    preview = item.get('preview')
+    body = {k: v for k, v in receipt.items() if k != 'signature'}
+    if (not isinstance(preview, str) or not preview.endswith(suffix) or item.get('part_count') != 1
+            or body.get('schema') != 'dm.visibility.publication-receipt/v1'
+            or body.get('publication_id') != item.get('publication_id')
+            or body.get('surface_ref') != descriptor['surface_ref']
+            or body.get('audience') != descriptor['audience']
+            or body.get('durable') is not True
+            or body.get('text_sha256') != hashlib.sha256(preview.encode()).hexdigest()
+            or not isinstance(body.get('sequence'), int) or body['sequence'] <= cursor
+            or body['sequence'] != item.get('sequence')):
+        return False
+    signature = receipt.get('signature')
+    try:
+        raw = base64.urlsafe_b64decode(str(signature) + '=' * (-len(str(signature)) % 4))
+        Ed25519PublicKey.from_public_bytes(_receipt_key(descriptor['receipt_key'])).verify(
+            raw, _canonical_receipt(body))
+    except (InvalidSignature, ValueError, TypeError):
+        return False
+    return True
+
+
+def gateway_echo(baseline: dict, observed: dict, text: str, echo_state) -> dict:
+    """The receipt's echo section for a Gateway-routed body.
+
+    `receipt_observed` is true only when the conversation returned a signed
+    receipt for this exact echo text after the pre-send cursor, it verifies
+    against the descriptor's receipt key, and Matrix itself recorded the echo
+    as published (the target acknowledged its confirmation). Neither proves
+    that a human read it.
+    """
+    descriptor = baseline['descriptor']
+    suffix = '\n\n' + text
+    receipts = []
+    for entry in observed.get('items', []):
+        receipt = entry.get('receipt') if isinstance(entry.get('receipt'), dict) else {}
+        receipts.append(dict(publication_id=receipt.get('publication_id'), sequence=receipt.get('sequence'),
+                             committed_at_ms=receipt.get('committed_at_ms'),
+                             verified=verify_gateway_receipt(descriptor, int(baseline['cursor']), entry, suffix)))
+    verified = sum(row['verified'] for row in receipts)
+    return dict(target=GATEWAY_TARGET, surface_ref=descriptor['surface_ref'],
+                receipt_key=_fingerprint(descriptor['receipt_key']), audience_size=len(descriptor['audience']),
+                echo_state=echo_state, committed=len(receipts), verified=verified, receipts=receipts,
+                receipt_observed=verified >= 1 and echo_state == 'published')
+
+
 def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
 
@@ -542,6 +758,11 @@ class Body:
                                         timeout_seconds=60)
         return _result(output)
 
+    def gateway(self, target: dict, mode: str, **request) -> dict:
+        """Read the operator's Gateway target from inside the guest (read-only)."""
+        return self.run(GATEWAY_PROGRAM, target['socket'], mode,
+                        input_data=json.dumps(request) if request else None, timeout=120)
+
     def echo_journal(self) -> list[dict]:
         program = ('import os,sys; p=sys.argv[1]; '
                    'sys.stdout.write(open(p).read() if os.path.exists(p) else "")')
@@ -612,24 +833,33 @@ def run(root: Path, fixture, tribe_ref: str) -> dict:
     # Preparation holds the runtime writer; the admitted native unit gives it up
     # and then serves the prepared application from the exchange release.
     paused = {body.role: body.pause_native() for body in bodies}
+    # Default: the disposable sink. An operator binding selects a real Gateway
+    # general conversation for the bodies it names.
+    target = candidate.get('echo_target')
     try:
-        return _exchange(root, tribe_ref, bodies, timed, timings, started, paused)
+        return _exchange(root, tribe_ref, bodies, timed, timings, started, paused, target=target)
     except OnboardingError as error:
         # Keep where it stopped and the guest's bounded refusal in the receipt.
         return dict(state='incomplete', reason=str(error), failed_after=list(timings),
-                    refusal=getattr(error, 'detail', None), timings=timings,
-                    elapsed_seconds=time.monotonic() - started)
+                    refusal=getattr(error, 'detail', None), timings=timings, echo_target=target_summary(target),
+                    established=[], elapsed_seconds=time.monotonic() - started)
     finally:
         for body in bodies:
             body.resume_native()
 
 
-def mailbox_block(body: Body, *, routes: list) -> dict:
-    """The v4 application's mailbox: home address, bridge listener, stores, echo."""
+def mailbox_block(body: Body, *, routes: list, echo: dict | None = None) -> dict:
+    """The v4 application's mailbox: home address, bridge listener, stores, echo.
+
+    `echo` replaces the disposable sink with an operator-bound Gateway target
+    (socket, and the surface and audience its own descriptor names).
+    """
+    if echo is None:
+        echo = dict(socket=SINK, surface_ref=SURFACE + ':' + body.plan['name'],
+                    audience=dict(kind='paired-human', owner=body.plan['owner']))
     value = dict(address=body.address, listen=dict(host=body.bridge, port=PORT),
                  store='mailbox.sqlite', outbox_store='mailbox-outbox.sqlite', bindings='mailbox-bindings.json',
-                 echo=dict(socket=SINK, surface_ref=SURFACE + ':' + body.plan['name'],
-                           audience=dict(kind='paired-human', owner=body.plan['owner'])))
+                 echo=echo)
     if routes:
         value['routes'] = routes
     return value
@@ -646,7 +876,7 @@ def membership_block(public: bytes, policy: dict, *, records: list, co_signers: 
 
 
 def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, started: float,
-              paused: dict) -> dict:
+              paused: dict, *, target: dict | None = None) -> dict:
     founder, entrant = bodies
     who = {body.role: timed('identify', lambda body=body: body.run(IDENTIFY, body.runtime, body.unlock))
            for body in bodies}
@@ -674,17 +904,28 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
                                                                 input_data=json.dumps(request)))
     exchange = private_directory(Path(root) / 'exchange', create=True)
     being_seed._write(exchange / 'records.json', records)
+    # An operator-bound Gateway target: its live descriptor must name the bound
+    # conversation; its list cursor before any send bounds what counts as ours.
+    gateway = {}
+    for body in bodies:
+        if routed(target, body.role):
+            baseline = timed('echo_target_' + body.role, lambda body=body: body.gateway(target, 'baseline'))
+            check_descriptor(target, baseline.get('descriptor'))
+            gateway[body.role] = baseline
+    echo_of = {role: dict(socket=target['socket'], surface_ref=value['descriptor']['surface_ref'],
+                          audience=value['descriptor']['audience']) for role, value in gateway.items()}
     if who['founder']['publication'] is None:
         raise OnboardingError('qualification_exchange_authority_unpublished')
     # The founder's application carries both admissions. The new being's starts
     # with the pinned policy only, the founder's endpoint as a route hint and,
     # as its prior trust in the co-signer, the founder's published authority.
     applications = {
-        'founder': dict(mailbox=mailbox_block(founder, routes=[]),
+        'founder': dict(mailbox=mailbox_block(founder, routes=[], echo=echo_of.get('founder')),
                         membership=membership_block(public, records['policy'], records=records['admissions'],
                                                     co_signers=[])),
         'entrant': dict(mailbox=mailbox_block(entrant, routes=[dict(address=founder.address,
-                                                                    endpoint=founder.endpoint)]),
+                                                                    endpoint=founder.endpoint)],
+                                          echo=echo_of.get('entrant')),
                         membership=membership_block(public, records['policy'], records=[],
                                                     co_signers=[who['founder']['publication']])),
     }
@@ -703,7 +944,8 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
     runtimes = {body.role: timed('select_runtime', body.select_runtime) for body in bodies
                 if body.served_by == NATIVE_UNIT}
     for body in bodies:
-        timed('sink_start', body.start_sink)
+        if body.role not in gateway:
+            timed('sink_start', body.start_sink)
     # The new being's daemon first, so the founder's first refresh finds it; the
     # new being re-reads the founder on its own refresh or when mail arrives.
     for body in (entrant, founder):
@@ -739,19 +981,32 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
     after = {body.role: body.status(tribe_ref) for body in bodies}
     echoes = {}
     for body in bodies:
+        if body.role in gateway:
+            [leg] = [leg for leg in legs if leg['sender'] == body.role]
+            observed = timed('echo_receipt_' + body.role, lambda body=body: body.gateway(
+                target, 'observe', cursor=gateway[body.role]['cursor'], suffix='\n\n' + TEXTS[body.role]))
+            echoes[body.role] = gateway_echo(gateway[body.role], observed, TEXTS[body.role],
+                                             (leg['echo'] or {}).get('state'))
+            being_seed._write(exchange / ('echo-' + body.role + '.json'), dict(gateway=echoes[body.role]))
+            continue
         journal = body.echo_journal()
         being_seed._write(exchange / ('echo-' + body.role + '.json'), dict(journal=journal))
         echoes[body.role] = dict(
-            surface_ref=SURFACE + ':' + body.plan['name'],
+            target=SINK_TARGET, surface_ref=SURFACE + ':' + body.plan['name'],
             committed=sum(row['kind'] == 'commit' for row in journal),
             confirmed=sum(row['kind'] == 'confirm' and row['matched'] for row in journal),
             texts=[row['request']['text'] for row in journal if row['kind'] == 'commit'])
     complete = (all(leg['state'] == 'entregado' and leg['receipt_verified'] and leg['read_by_recipient']
                     and (leg['echo'] or {}).get('state') == 'published' for leg in legs)
-                and all(row['committed'] >= 1 and row['confirmed'] == row['committed'] for row in echoes.values())
+                and all(row['committed'] >= 1 and row['confirmed'] == row['committed']
+                        for role, row in echoes.items() if role not in gateway)
                 and all(set(after[role]['members']) == members for role in after))
+    # Established only from what was observed: every Gateway-routed body's
+    # echo has a verified receipt from that conversation, acknowledged in Matrix.
+    established = [GATEWAY_ECHO] if gateway and all(echoes[role]['receipt_observed'] for role in gateway) else []
     return dict(
         state='complete' if complete else 'incomplete', tribe_ref=tribe_ref,
+        echo_target=target_summary(target), established=established,
         matrix_release=bodies[0].commit,
         homes={body.role: body.address for body in bodies},
         # Receive keys: each mailbox key is its body's signing key (public fingerprint).

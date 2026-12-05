@@ -355,7 +355,32 @@ receiver from its peers' publications, and no group application.
   commit, then confirm with the request digest) on an owner-only socket. The
   sink acknowledges only a confirmation that matches what was committed, and
   its journal is copied into the run's state (`exchange/echo-*.json`). No real
-  human, Gateway, Telegram or conversation is involved.
+  human, Gateway, Telegram or conversation is involved. This is the default.
+- **Gateway echo target (explicit, optional).** `--echo-target
+  gateway-general-conversation --echo-binding BINDING.json` routes the echo of
+  the bodies the binding names to a real paired human's general conversation
+  in Gateway instead. The binding (`cluster-qualify-echo-target/v1`) names
+  `kind: gateway-general-conversation`, the guest-visible owner-only journal
+  `socket` the operator provides for that conversation, its `surface_ref`,
+  optionally a pinned `receipt_key` and `roles` (`founder`, `entrant`;
+  default both). Before preparing the applications the run reads the
+  conversation's descriptor (`matrix publication status`) from inside the guest
+  and refuses a different surface or receipt key
+  (`qualification_exchange_echo_target_mismatch`); the echo's surface and
+  audience come from that descriptor, and the list cursor taken then bounds
+  what counts as this run's echo (no earlier content leaves the guest). After
+  the sends it lists the publications after that cursor, `inspect`s each whose
+  single part ends with the sent text and verifies the conversation's signed
+  `dm.visibility.publication-receipt/v1` (surface, audience, text digest,
+  sequence after the cursor, Ed25519 signature by the descriptor's key). The
+  receipt's `exchange.echo_target` records the target kind, roles, surface and
+  any pinned key fingerprint (never the socket); `exchange.echo` records, per
+  Gateway-routed body, the receipts observed and verified.
+  `gateway-general-conversation-echo` moves from `not_established` to
+  `established` only when every Gateway-routed body's echo has a verified
+  receipt and Matrix recorded it `published` (the target acknowledged its
+  confirmation). Neither proves that the human read it. The qualifier does not
+  create, restart or retire the operator's socket or Gateway.
 
 Founder to new being, then new being to founder: each tribe send is delivered
 once to the other being's home mailbox and returns its signed `entregado`
@@ -375,8 +400,10 @@ in its receipt.
 
 Still not established by the exchange (listed in `not_established`):
 
-- `gateway-general-conversation-echo`: the echo reaches the disposable sink,
-  not a paired human's general conversation in Gateway.
+- `gateway-general-conversation-echo`: by default the echo reaches the
+  disposable sink, not a paired human's general conversation in Gateway. It
+  is established only by a run with the Gateway echo target above whose
+  receipts were observed and verified.
 
 ```sh
 python3 -m tools.build_onboarding_sdk --matrix-checkout "$matrix" \

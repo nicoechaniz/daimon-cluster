@@ -21,7 +21,8 @@ from tools import qualify_onboarding_exchange as exchange
 
 
 @pytest.mark.parametrize('name', ['IDENTIFY', 'COSIGN', 'PREPARE', 'SELECT_RUNTIME', 'STATUS', 'SEND', 'READ',
-                                  'PUBLISHED', 'RUNNER', 'RUN_PROGRAM', 'SINK_PROGRAM', 'FIND_SDK'])
+                                  'PUBLISHED', 'RUNNER', 'RUN_PROGRAM', 'SINK_PROGRAM', 'FIND_SDK',
+                                  'GATEWAY_PROGRAM'])
 def test_guest_programs_are_complete_python(name):
     ast.parse(getattr(exchange, name))
 
@@ -222,3 +223,252 @@ def test_a_guest_result_passes_through_the_runner():
                              'import json,sys\nprint(json.dumps(dict(ok=sys.argv[1])))', 'yes'],
                             capture_output=True, text=True, timeout=30)
     assert exchange._result(result.stdout) == {'ok': 'yes'}
+
+
+# -- operator-selected Gateway general conversation as the echo target --------
+
+SURFACE_REF = 'conversation:test-general'
+AUDIENCE = ['human:test']
+
+
+def _binding(tmp_path, **changes):
+    value = dict(schema=exchange.ECHO_TARGET_SCHEMA, kind=exchange.GATEWAY_TARGET,
+                 socket='/home/agent/.local/state/gateway-echo/echo.sock', surface_ref=SURFACE_REF)
+    value.update(changes)
+    value = {k: v for k, v in value.items() if v is not None}
+    path = tmp_path / 'binding.json'
+    path.write_text(json.dumps(value))
+    return path
+
+
+def test_the_default_echo_target_is_the_disposable_sink(monkeypatch):
+    assert exchange.target_summary(None) == dict(kind='disposable-sink', roles=['founder', 'entrant'],
+                                                 surface_ref=exchange.SURFACE)
+    assert not exchange.routed(None, 'founder') and not exchange.routed(None, 'entrant')
+
+
+def test_an_operator_binding_selects_a_gateway_target_without_its_socket_in_the_receipt(tmp_path):
+    key = exchange._b64(b'\x02' * 32)
+    target = exchange.echo_target(_binding(tmp_path, roles=['entrant'], receipt_key=key))
+    assert target == dict(kind='gateway-general-conversation', socket='/home/agent/.local/state/gateway-echo/echo.sock',
+                          surface_ref=SURFACE_REF, roles=['entrant'], receipt_key=key)
+    assert exchange.routed(target, 'entrant') and not exchange.routed(target, 'founder')
+    summary = exchange.target_summary(target)
+    assert summary['kind'] == 'gateway-general-conversation' and summary['sink_roles'] == ['founder']
+    assert summary['surface_ref'] == SURFACE_REF and 'socket' not in json.dumps(summary)
+    assert '/home/agent' not in json.dumps(summary)
+    assert exchange.echo_target(_binding(tmp_path))['roles'] == ['founder', 'entrant']
+
+
+@pytest.mark.parametrize('changes', [
+    dict(schema='other/v1'), dict(kind='disposable-sink'), dict(socket='relative.sock'),
+    dict(socket='/' + 'a' * 120), dict(socket=exchange.SINK), dict(socket='/x/../y.sock'),
+    dict(surface_ref=''), dict(roles=[]), dict(roles=['founder', 'founder']), dict(roles=['steward']),
+    dict(receipt_key='short'), dict(extra=True), dict(surface_ref=None),
+])
+def test_an_invalid_binding_is_refused(tmp_path, changes):
+    with pytest.raises(OnboardingError, match='qualification_exchange_echo_target_invalid'):
+        exchange.echo_target(_binding(tmp_path, **changes))
+
+
+def test_mailbox_echo_goes_to_the_bound_gateway_surface_and_audience():
+    body = type('B', (), dict(address='entrant@dm-qualify-e2e-0', bridge='198.18.7.3',
+                              plan=dict(name='entrant', owner='qualify-owner')))()
+    echo = dict(socket='/home/agent/gateway.sock', surface_ref=SURFACE_REF, audience=AUDIENCE)
+    assert exchange.mailbox_block(body, routes=[], echo=echo)['echo'] == echo
+    assert exchange.mailbox_block(body, routes=[])['echo']['socket'] == exchange.SINK
+
+
+class _Gateway:
+    """A local fake of the conversation's owner socket: status, list, inspect."""
+
+    def __init__(self, path, key, surface=SURFACE_REF, prior=3):
+        import threading
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        self.key = key or Ed25519PrivateKey.generate()
+        public = self.key.public_key().public_bytes_raw()
+        self.descriptor = dict(kind='conversation-journal/v1', surface_ref=surface, audience=AUDIENCE,
+                               receipt_key=exchange._b64(public))
+        self.rows = []
+        self.tamper = False
+        for index in range(prior):
+            self.publish('earlier private text ' + str(index))
+        old = os.umask(0o177)
+        try:
+            self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.server.bind(path)
+        finally:
+            os.umask(old)
+        self.server.listen(8)
+        self.commands = []
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def publish(self, text):
+        sequence = len(self.rows) + 1
+        identifier = '00000000-0000-4000-8000-' + str(sequence).zfill(12)
+        body = dict(schema='dm.visibility.publication-receipt/v1', request_sha256='0' * 64,
+                    publication_id=identifier, surface_ref=self.descriptor['surface_ref'],
+                    audience=self.descriptor['audience'], text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                    committed_at_ms=1000 + sequence, sequence=sequence, durable=True)
+        signature = self.key.sign(exchange._canonical_receipt(body))
+        self.rows.append(dict(text=text, receipt=dict(body, signature=exchange._b64(signature))))
+
+    def answer(self, command):
+        if command == 'matrix publication status':
+            return self.descriptor
+        if command.startswith('matrix publication list '):
+            after = int(command.rsplit(' ', 1)[1])
+            rows = [row for row in self.rows if row['receipt']['sequence'] > after]
+            items = [dict(publication_id=row['receipt']['publication_id'], preview=row['text'][:512],
+                          sequence=row['receipt']['sequence'], part_index=0, part_count=1) for row in rows[:2]]
+            return dict(items=items, next_after=items[-1]['sequence'] if items else after, more=len(rows) > 2)
+        if command.startswith('matrix publication inspect '):
+            identifier = command.rsplit(' ', 1)[1]
+            [row] = [row for row in self.rows if row['receipt']['publication_id'] == identifier]
+            receipt = dict(row['receipt'])
+            if self.tamper:
+                receipt['committed_at_ms'] += 1
+            return receipt
+        return None
+
+    def serve(self):
+        while True:
+            try:
+                connection, _ = self.server.accept()
+            except OSError:
+                return
+            with connection:
+                raw = b''
+                while not raw.endswith(b'\n'):
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    raw += chunk
+                command = json.loads(raw)['command']
+                self.commands.append(command)
+                result = self.answer(command)
+                connection.sendall(json.dumps(dict(ok=result is not None, result=result)).encode() + b'\n')
+
+    def close(self):
+        self.server.close()
+
+
+def _guest(path, mode, request=None):
+    result = subprocess.run([sys.executable, '-B', '-I', '-c', exchange.RUNNER, exchange.GATEWAY_PROGRAM, path, mode],
+                            input=None if request is None else json.dumps(request),
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return exchange._result(result.stdout)
+
+
+@pytest.fixture
+def gateway():
+    directory = Path(tempfile.mkdtemp(prefix='qg-', dir='/tmp'))
+    path = str(directory / 'g.sock')
+    served = _Gateway(path, None)
+    try:
+        yield path, served
+    finally:
+        served.close()
+        for item in directory.iterdir():
+            item.unlink()
+        directory.rmdir()
+
+
+def test_a_verified_gateway_receipt_after_the_baseline_establishes_the_echo(gateway, tmp_path):
+    path, served = gateway
+    target = exchange.echo_target(_binding(tmp_path, receipt_key=served.descriptor['receipt_key']))
+    baseline = _guest(path, 'baseline')
+    assert exchange.check_descriptor(target, baseline['descriptor']) == served.descriptor
+    # The baseline returns only the cursor, never earlier conversation content.
+    assert baseline['cursor'] == 3 and 'earlier private text' not in json.dumps(baseline)
+    text = exchange.TEXTS['entrant']
+    served.publish('Mensaje a la tribu\n\n' + text)
+    served.publish('Mensaje a la tribu\n\n' + exchange.TEXTS['founder'])
+    observed = _guest(path, 'observe', dict(cursor=baseline['cursor'], suffix='\n\n' + text))
+    assert len(observed['items']) == 1
+    echo = exchange.gateway_echo(baseline, observed, text, 'published')
+    assert echo['receipt_observed'] is True and echo['verified'] == 1 and echo['committed'] == 1
+    assert echo['target'] == 'gateway-general-conversation' and echo['surface_ref'] == SURFACE_REF
+    assert echo['receipts'][0]['sequence'] == 4
+    # Matrix never recorded the target's acknowledgment: not established.
+    assert exchange.gateway_echo(baseline, observed, text, 'failed')['receipt_observed'] is False
+
+
+def test_no_receipt_a_tampered_receipt_or_an_earlier_echo_is_not_delivery(gateway):
+    path, served = gateway
+    text = exchange.TEXTS['founder']
+    served.publish('Mensaje a la tribu\n\n' + text)  # before the baseline: an earlier run
+    baseline = _guest(path, 'baseline')
+    nothing = _guest(path, 'observe', dict(cursor=baseline['cursor'], suffix='\n\n' + text))
+    assert nothing == dict(items=[])
+    assert exchange.gateway_echo(baseline, nothing, text, 'published')['receipt_observed'] is False
+    # An earlier echo reported after a stale cursor never verifies for this run.
+    stale = _guest(path, 'observe', dict(cursor=0, suffix='\n\n' + text))
+    assert stale['items'] and exchange.gateway_echo(baseline, stale, text, 'published')['verified'] == 0
+    served.publish('Mensaje a la tribu\n\n' + text)
+    served.tamper = True
+    tampered = _guest(path, 'observe', dict(cursor=baseline['cursor'], suffix='\n\n' + text))
+    echo = exchange.gateway_echo(baseline, tampered, text, 'published')
+    assert echo['committed'] == 1 and echo['verified'] == 0 and echo['receipt_observed'] is False
+
+
+def test_a_different_conversation_or_receipt_key_is_refused_before_any_send(gateway, tmp_path):
+    path, served = gateway
+    baseline = _guest(path, 'baseline')
+    other = exchange.echo_target(_binding(tmp_path, surface_ref='conversation:someone-else'))
+    with pytest.raises(OnboardingError, match='qualification_exchange_echo_target_mismatch'):
+        exchange.check_descriptor(other, baseline['descriptor'])
+    pinned = exchange.echo_target(_binding(tmp_path, receipt_key=exchange._b64(b'\x03' * 32)))
+    with pytest.raises(OnboardingError, match='qualification_exchange_echo_target_mismatch'):
+        exchange.check_descriptor(pinned, baseline['descriptor'])
+
+
+def test_an_unsafe_target_socket_is_refused_in_the_guest(gateway):
+    path, _ = gateway
+    os.chmod(path, 0o666)
+    try:
+        result = subprocess.run([sys.executable, '-B', '-I', '-c', exchange.RUNNER, exchange.GATEWAY_PROGRAM,
+                                 path, 'baseline'], capture_output=True, text=True, timeout=60)
+        with pytest.raises(exchange.ExchangeRefused) as refused:
+            exchange._result(result.stdout)
+        assert refused.value.detail['detail'] == 'qualification_exchange_echo_target_unsafe'
+    finally:
+        os.chmod(path, 0o600)
+
+
+@pytest.mark.parametrize('established', [[exchange.GATEWAY_ECHO], []])
+def test_only_an_observed_gateway_receipt_moves_the_echo_to_established(monkeypatch, established):
+    monkeypatch.setattr(exchange, 'run', lambda root, fixture, tribe: dict(state='complete', established=established))
+    fixture = type('F', (), dict(root=Path('/state')))()
+    report = _report()
+    e2e._exchange(fixture, report, dict(tribe_ref='dm:tribe:v1:test'))
+    assert report['state'] == 'complete'
+    assert (exchange.GATEWAY_ECHO in report['established']) is bool(established)
+    assert (exchange.GATEWAY_ECHO in report['not_established']) is not bool(established)
+
+
+def test_an_incomplete_exchange_establishes_nothing(monkeypatch):
+    monkeypatch.setattr(exchange, 'run', lambda root, fixture, tribe: dict(
+        state='incomplete', established=[exchange.GATEWAY_ECHO]))
+    fixture = type('F', (), dict(root=Path('/state')))()
+    report = _report()
+    e2e._exchange(fixture, report, dict(tribe_ref='dm:tribe:v1:test'))
+    assert report['state'] == 'incomplete' and 'established' not in report
+
+
+BASE = ['--incus-project', 'qualify-e2e', '--pool', 'qualify-e2e', '--image', 'a' * 64, '--code', '/code',
+        '--release-digest', 'b' * 64, '--test-identity']
+
+
+@pytest.mark.parametrize('extra', [
+    ['--echo-target', 'gateway-general-conversation'],
+    ['--echo-binding', '/binding.json'],
+    ['--echo-target', 'gateway-general-conversation', '--echo-binding', '/binding.json'],
+    ['--echo-target', 'somewhere-else'],
+])
+def test_a_gateway_echo_target_needs_an_explicit_binding_and_the_exchange(extra):
+    with pytest.raises(SystemExit) as stopped:
+        e2e.main(BASE + extra)
+    assert stopped.value.code == 2

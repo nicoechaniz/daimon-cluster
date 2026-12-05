@@ -1360,10 +1360,32 @@ def complete_code_update_readers(value: dict, *, operation_id: str,
             if not row['require_admitted']))
 
 
+def native_maintenance_config(config):
+    """Select the held native admission of a body onboarded through group admission.
+
+    A companion admitted by the v2 command keeps its explicit admission-only
+    runtime next to the protected group-admission (and optional peer) job.
+    Its matrix stage already composes the native owner without those two
+    selections; code maintenance of that same body uses the same composition.
+    The membership job itself is neither read nor changed. Every other
+    configuration is returned unchanged, so ManagedRuntime keeps refusing a
+    full or visibility-gated runtime that also selects group admission.
+    """
+    from dataclasses import replace
+    if getattr(config, 'admission', None) is None or (getattr(config, 'group_admission', None) is None
+                                    and getattr(config, 'peer', None) is None):
+        return config
+    settings = being_seed._read(config.admission)
+    if (settings.get('schema') != 'cluster-onboarding-managed-runtime/v2'
+            or settings.get('mode') != 'native-admission-only'):
+        return config
+    return replace(config, group_admission=None, peer=None)
+
+
 def maintenance_backend(host_config: str, vm_qualification: str | None, names) -> tuple:
     """Reuse current job placements for software and reader maintenance."""
     from .onboarding_host import HostBackend, HostConfig
-    config = HostConfig.load(Path(host_config))
+    config = native_maintenance_config(HostConfig.load(Path(host_config)))
     jobs = JobStore(config.jobs)
     plans = {name: jobs._load(name)['plan'] for name in names}
     runner = None

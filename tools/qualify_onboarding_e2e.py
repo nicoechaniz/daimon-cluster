@@ -18,10 +18,12 @@ A synthetic run proves orchestration, resume and retirement semantics. With
 `--incus-project` the environment, context and memory stages run for real in a
 disposable Incus VM; `--test-identity` adds the actual identity stage against
 isolated per-run test custody, `--home-release` a disposable daimon-home
-inside that VM for the conversation stage, and `--test-matrix` the actual
-admission and test-tribe membership (`tools.qualify_onboarding_matrix`). Access,
-the Conversation route and provider, a tribe message exchange and a person's
-device acceptance are not established and are listed in `not_established`.
+inside that VM for the conversation stage, `--test-matrix` the actual
+admission and test-tribe membership (`tools.qualify_onboarding_matrix`) and
+`--test-exchange` one tribe message each way through Matrix membership v2
+home mailboxes (`tools.qualify_onboarding_exchange`). Access, the Conversation
+route and provider and a person's device acceptance are not established and
+are listed in `not_established`.
 """
 from __future__ import annotations
 
@@ -116,6 +118,8 @@ class Fixture:
         self.home = None if self.incus is None else self.incus.get('home')
         # Optional actual Matrix stage: test founder, authority, relay and coordinator.
         self.matrix = None if self.incus is None or not self.identity else self.incus.get('matrix')
+        # Optional membership v2 exchange after the matrix stage.
+        self.exchange = None if self.matrix is None else self.matrix.get('exchange')
         self.marker = digest(self.plan)
         self.founder_public = selection['founder_public']
         if not NAME.fullmatch(self.plan['name']) or selection.get('marker') != self.marker:
@@ -639,6 +643,10 @@ class DisposableBackend:
             hands_on += time.monotonic() - actor
             fixture._journal('retirements', dict(service='identity', intent=intent, signature=signature))
             actual.update(qualify_onboarding_identity.retire(fixture.root, self.identity, fixture.plan))
+        if fixture.exchange is not None and self.host is not None:
+            # Mailbox hosts and echo sinks stop and their state goes first.
+            from tools import qualify_onboarding_exchange
+            actual['exchange'] = qualify_onboarding_exchange.retire(fixture.root, fixture)
         if fixture.matrix is not None and self.host is not None:
             # The test founder body (and with it the test tribe) retires too.
             from tools import qualify_onboarding_matrix
@@ -660,7 +668,9 @@ class DisposableBackend:
                    and not actual.get('home_credentials_remaining')
                    and actual.get('founder_instances_and_volumes_remaining', 0) == 0
                    and not actual.get('bridge_remaining') and not actual.get('firewall_table_remaining')
-                   and not actual.get('test_authority_keys_remaining'))
+                   and not actual.get('test_authority_keys_remaining')
+                   and all(not row['units_active'] and not row['state_remaining']
+                           for row in actual.get('exchange', {}).values()))
         return dict(state='retired' if retired else 'incomplete', remaining_owned=len(remaining), **actual,
                     elapsed_seconds=time.monotonic() - started, hands_on_seconds=hands_on)
 
@@ -804,6 +814,8 @@ def run(state: Path, *, timeout: float = 600, interrupt: str | None = 'conversat
             report['matrix'] = qualify_onboarding_matrix.report(fixture.root, DisposableBackend(fixture).matrix,
                                                                 fixture.plan, matrix_setup)
             report['matrix']['preflight'] = matrix_preflight
+        if fixture.exchange is not None:
+            report['exchange'] = _exchange(fixture, report, matrix_setup)
     finally:
         if authority is not None:
             authority.__exit__(None, None, None)
@@ -820,6 +832,28 @@ def run(state: Path, *, timeout: float = 600, interrupt: str | None = 'conversat
         report['state'] = 'incomplete'
     being_seed._write(fixture.root / 'receipt.json', report)
     return report
+
+
+def _exchange(fixture: Fixture, report: dict, matrix_setup: dict | None) -> dict:
+    """One tribe message each way through membership v2 mailboxes, after admission."""
+    from tools import qualify_onboarding_exchange
+    if report['state'] != 'complete' or matrix_setup is None:
+        report['state'] = 'incomplete'
+        return dict(state='not-attempted', reason='onboarding_incomplete')
+    try:
+        exchange = qualify_onboarding_exchange.run(fixture.root, fixture, matrix_setup['tribe_ref'])
+    except (OnboardingError, QualificationError, ValueError, KeyError, RuntimeError) as error:
+        exchange = dict(state='incomplete', reason=str(error) if isinstance(error, OnboardingError) else
+                        type(error).__name__)
+    if exchange['state'] == 'complete':
+        # Mailboxes, steward-signed admissions and one exchange each way exist
+        # now; what remains open is named precisely.
+        report['not_established'] = [item for item in report['not_established']
+                                     if item != 'tribe-message-exchange-and-mailbox'] + list(
+            qualify_onboarding_exchange.NOT_ESTABLISHED)
+    else:
+        report['state'] = 'incomplete'
+    return exchange
 
 
 def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: dict,
@@ -916,6 +950,12 @@ def main(argv: list[str] | None = None) -> int:
                         help='run the actual matrix stage: test founder VM and tribe, test authority, VM relay')
     actual.add_argument('--matrix-candidate', type=Path, help='qualified receiving successor code for group owners')
     actual.add_argument('--matrix-candidate-digest')
+    actual.add_argument('--test-exchange', action='store_true',
+                        help='after the actual matrix stage, exchange one tribe message each way through'
+                             ' membership v2 home mailboxes')
+    actual.add_argument('--exchange-candidate', type=Path,
+                        help='qualified receiving successor whose SDK is the Matrix membership v2 release')
+    actual.add_argument('--exchange-candidate-digest')
     args = parser.parse_args(argv)
     if not 10 <= args.timeout <= 7200 or not 0 <= args.consent_delay <= 600:
         parser.error('bounded timeout and consent delay are required')
@@ -956,8 +996,20 @@ def main(argv: list[str] | None = None) -> int:
             from tools import qualify_onboarding_matrix
             incus['matrix'] = dict(qualify_onboarding_matrix.selection(), candidate=dict(
                 code=str(args.matrix_candidate), digest=args.matrix_candidate_digest))
+            if args.test_exchange:
+                if (args.exchange_candidate is None or not args.exchange_candidate.is_absolute()
+                        or not args.exchange_candidate_digest):
+                    parser.error('the exchange needs the membership v2 exchange candidate')
+                from tools import qualify_onboarding_exchange
+                incus['matrix']['exchange'] = dict(
+                    code=str(args.exchange_candidate), digest=args.exchange_candidate_digest,
+                    matrix_commit=qualify_onboarding_exchange.matrix_commit(args.exchange_candidate))
+        elif args.test_exchange or args.exchange_candidate is not None:
+            parser.error('the exchange needs the actual matrix stage')
+        if args.exchange_candidate is not None and not args.test_exchange:
+            parser.error('an exchange candidate needs --test-exchange')
     elif (args.test_identity or args.home_release is not None or args.guest_packages is not None
-          or args.test_matrix):
+          or args.test_matrix or args.test_exchange):
         parser.error('the actual identity, Home, matrix and guest packages need --incus-project')
     state = args.state
     temporary = state is None

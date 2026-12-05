@@ -346,6 +346,90 @@ def republish_group_selection(hosted, group_root: Path, *, operation_id: str,
             application_sha256=document['application_sha256'], receiving_readiness='unobserved')
 
 
+def select_rebuilt_tribe_application(hosted, group_root: Path, *, operation_id: str,
+                                     expected_selection_sha256: str) -> dict:
+    """Select the v4 generation Matrix's rebuild published in place of v3.
+
+    Run after `operator_messaging.rebuild_tribe_application`, under the same
+    runtime writer with the unit stopped. The previous selector is
+    authenticated in its own historical epoch and must pin the rebuilt
+    application's predecessor; the new selector keeps tribe, directory,
+    visibility and socket and pins the v4 application. A retained exact
+    operation recovers a lost reply. Rollback restores the retained previous
+    selector together with the v3 publication.
+    """
+    import re
+    import uuid
+    from daimon_matrix.messaging_config import (
+        create_binding, read_document, read_publication, verify_binding,
+        verify_binding_within_history,
+    )
+    try:
+        if (str(uuid.UUID(operation_id)) != operation_id
+                or not isinstance(expected_selection_sha256, str)
+                or re.fullmatch(r'[0-9a-f]{64}', expected_selection_sha256) is None):
+            raise ValueError
+    except (TypeError, ValueError, AttributeError):
+        raise OnboardingError('onboarding_group_selection_operation_required') from None
+    private_directory(group_root)
+    with being_seed._locked(group_root):
+        path = group_root / 'selection.json'
+        before = being_seed._read(path, limit=being_seed.MAX_SELECTION)
+        operations = group_root / 'selection-operations'
+        operation = operations / (operation_id + '.json')
+        command = dict(operation_id=operation_id,
+            expected_selection_sha256=expected_selection_sha256)
+        operation_limit = 2 * being_seed.MAX_SELECTION + being_seed.MAX_RECORD
+        retained = (being_seed._read(operation, limit=operation_limit)
+                    if operation.exists() else None)
+        predecessor = before if retained is None else retained['before']
+        if (digest(predecessor) != expected_selection_sha256
+                or set(predecessor) != {'document', 'binding'}):
+            raise OnboardingError('onboarding_group_selection_changed')
+        verify_binding_within_history(hosted, predecessor['document'], predecessor['binding'])
+        previous = predecessor['document']
+        if previous.get('schema') not in {'cluster-onboarding-group-selection/v1',
+                                          'cluster-onboarding-group-selection/v2'}:
+            raise OnboardingError('onboarding_group_selection_changed')
+        application, _ = read_publication(hosted, group_root / 'application')
+        publication = read_document(group_root / 'application' / 'publication.json')
+        if (application.get('schema') != TRIBE_APPLICATION_SCHEMA
+                or application['archive']['predecessor_sha256'] != previous['application_sha256']
+                or publication['body']['predecessor_sha256'] != previous['application_sha256']):
+            raise OnboardingError('onboarding_tribe_rebuild_required')
+        document = dict(schema=TRIBE_SELECTION_SCHEMA, tribe_ref=previous['tribe_ref'],
+            directory=previous['directory'], visibility=previous['visibility'],
+            socket=previous['socket'], application_sha256=digest(application))
+        if retained is None:
+            candidate = dict(document=document, binding=create_binding(hosted, document))
+        else:
+            if (retained.get('schema') != 'cluster-onboarding-tribe-rebuild-selection/v1'
+                    or retained['command'] != command
+                    or retained['candidate']['document'] != document):
+                raise OnboardingError('onboarding_group_selection_operation_conflict')
+            candidate = retained['candidate']
+        _validate_group_packet(group_root, candidate,
+            lambda value, binding: verify_binding(hosted, value, binding))
+        if before not in (predecessor, candidate):
+            raise OnboardingError('onboarding_group_selection_changed')
+        private_directory(operations, create=True)
+        if retained is None:
+            being_seed._write(operation, dict(schema='cluster-onboarding-tribe-rebuild-selection/v1',
+                command=command, before=predecessor, candidate=candidate),
+                limit=operation_limit)
+        for directory in (operations, group_root):
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        if before != candidate:
+            being_seed._write(path, candidate, limit=being_seed.MAX_SELECTION)
+        return dict(schema='cluster-onboarding-group-selection-result/v1',
+            status='selected', operation_id=operation_id, selection_sha256=digest(candidate),
+            application_sha256=document['application_sha256'], receiving_readiness='unobserved')
+
+
 def _approved_group(group_root: Path, verify):
     packet = _approved_group_packet(group_root, verify)
     return None if packet is None else packet[0]
@@ -357,6 +441,14 @@ def _approved_group_packet(group_root: Path, verify):
         return None
     packet = json.loads(onboarding_release.regular(path, uid=os.geteuid()))
     return _validate_group_packet(group_root, packet, verify)
+
+
+# Matrix tribe membership v2 (specs/tribe-membership.md): a rebuilt tribe
+# application is dm.messaging.application/v4. Its selector pins the application
+# only; members and their authorities are adopted by the mailbox itself, so it
+# carries no per-peer authority history.
+TRIBE_APPLICATION_SCHEMA = 'dm.messaging.application/v4'
+TRIBE_SELECTION_SCHEMA = 'cluster-onboarding-group-selection/v3'
 
 
 def _validate_group_packet(group_root: Path, packet: dict, verify):
@@ -372,12 +464,19 @@ def _validate_group_packet(group_root: Path, packet: dict, verify):
     if schema == 'cluster-onboarding-group-selection/v2':
         fields.add('authority_history')
     if (set(document) != fields
-            or schema not in {'cluster-onboarding-group-selection/v1', 'cluster-onboarding-group-selection/v2'}
+            or schema not in {'cluster-onboarding-group-selection/v1', 'cluster-onboarding-group-selection/v2',
+                              TRIBE_SELECTION_SCHEMA}
             or document['directory'] != str(directory)
             or document['visibility'] != str(visibility)
             or document['socket'] != 'tribe.sock'):
         raise OnboardingError('approved_onboarding_group_required')
     application, _ = _read_publication(directory, verify)
+    if schema == TRIBE_SELECTION_SCHEMA:
+        if (application['schema'] != TRIBE_APPLICATION_SCHEMA
+                or application['tribe']['tribe_ref'] != document['tribe_ref']
+                or digest(application) != document['application_sha256']):
+            raise OnboardingError('approved_onboarding_group_required')
+        return document, None
     if (application['schema'] != APPLICATION_SCHEMA_V3
             or application['tribe']['policy']['tribe_ref'] != document['tribe_ref']
             or digest(application) != document['application_sha256']):
@@ -665,6 +764,10 @@ def approved_group_authorities(runtime_root: Path, group_root: Path, bundle: dic
     if packet is None:
         return membership
     selected, histories = packet
+    if selected['schema'] == TRIBE_SELECTION_SCHEMA:
+        # A rebuilt tribe application pins no peer authorities: the mailbox
+        # adopts members and their authority from signed admissions.
+        return membership
     import time
     from daimon_matrix.messaging_config import read_application_authorities
     current = read_application_authorities(runtime_root, 'runtime.json',

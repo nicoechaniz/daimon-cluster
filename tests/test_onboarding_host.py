@@ -1612,3 +1612,22 @@ def test_vm_context_without_bundle_places_private_state_on_native_disk_first(tmp
     # Before the receiver creates its fresh memory pool, after the code mounts.
     assert index < calls.index(['guest', 'execute', 'context'])
     assert index > max(i for i, argv in enumerate(calls) if argv[:3] == ['config', 'device', 'add'])
+
+
+def test_project_scoped_runner_keeps_owner_sessions_in_its_own_project(tmp_path, monkeypatch):
+    import uuid
+    import time
+    backend, value, _, candidate, _calls = candidate_call_fixture(tmp_path, monkeypatch)
+    original = backend.run
+    class Scoped:
+        session_incus = ('incus', '--force-local', '--project', 'qualify-e2e')
+        def __call__(self, *arguments, **options):
+            return original(*arguments, **options)
+    backend.run = Scoped()
+    packet = dict(command=dict(operation_id=str(uuid.uuid4()), step='observe',
+        method='relationship.snapshot', params={'tribe_ref': 'tribe', 'at_ms': None}),
+        offline=True, authority_closure={})
+    owner = backend._target_relationship_session(value, packet, candidate=candidate,
+        timeout_seconds=5, deadline_ns=time.monotonic_ns()+4_000_000_000)
+    assert owner.argv[:10] == ['incus', '--force-local', '--project', 'qualify-e2e', 'exec', 'dm-eko',
+                               '--user', '1000', '--group', '1000']

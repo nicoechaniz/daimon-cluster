@@ -203,10 +203,13 @@ def admitted_local_runtime_body(backend, plan: dict) -> VMBody | None:
         raise OnboardingError('host_authorization_required')
     lock = private_directory(directory / '.runtime-body', create=True)
     locator = directory / 'helper-vm-placement.json'
+    # A project-scoped runner already scopes its own queries; the ordinary
+    # host runner keeps the original default-project placement.
+    project = getattr(backend.run, 'project', None) or 'default'
     with being_seed._locked(lock):
         if not locator.exists():
-            row = json.loads(backend._dispatch(plan,
-                ['query', '/1.0/instances/'+backend.instance(plan)+'?project=default'], timeout_seconds=8))
+            row = json.loads(backend._dispatch(plan, ['query', '/1.0/instances/' + backend.instance(plan)
+                + ('?project=default' if project == 'default' else '')], timeout_seconds=8))
             if (row.get('type') != 'virtual-machine'
                     or row.get('config', {}).get('user.dm.onboarding-plan') != digest(plan)):
                 raise OnboardingError('vm_receiving_instance_changed')
@@ -214,7 +217,7 @@ def admitted_local_runtime_body(backend, plan: dict) -> VMBody | None:
                 uid=0, gid=0, timeout_seconds=8).strip()
             if re.fullmatch('[0-9a-f]{32}', machine) is None:
                 raise OnboardingError('vm_receiving_instance_unconfirmed')
-            value = dict(schema=VMBody.placement_schema, plan_digest=digest(plan), project='default',
+            value = dict(schema=VMBody.placement_schema, plan_digest=digest(plan), project=project,
                 instance=backend.instance(plan), instance_uuid=row['config'].get('volatile.uuid'),
                 host_machine_id_sha256=hashlib.sha256(Path('/etc/machine-id').read_bytes().strip()).hexdigest(),
                 machine_id_sha256=hashlib.sha256(machine.encode()).hexdigest(),

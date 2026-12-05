@@ -1373,3 +1373,27 @@ def test_expired_unpublished_migration_reconciles_only_actual_unchanged_restorat
     test_plain_native_code_update_reuses_unit_writer_and_retains_lost_ack(
         tmp_path, monkeypatch, 'migration', 'published', True,
         recovery_fault=fault, capability_expansion=True, restored_repair=True)
+
+
+def test_first_start_presence_waits_for_the_native_socket_without_restarting(monkeypatch):
+    """A refused read right after start is repeated within its bound; never a second start."""
+    from clusterctl import onboarding_managed
+    calls = []
+    def target_call(_plan, action, **_options):
+        calls.append(action)
+        if len(calls) < 3:
+            raise OnboardingError('onboarding_host_operation_failed')
+        return {'origin': {'body_ref': 'b'}}
+    runtime = object.__new__(ManagedRuntime)
+    runtime.backend = SimpleNamespace(_target_call=target_call)
+    monkeypatch.setattr(onboarding_managed.time, 'sleep', lambda _seconds: None)
+    assert runtime._await_presence({'name': 'x'}) == {'origin': {'body_ref': 'b'}}
+    assert calls == ['admitted-running'] * 3
+    calls.clear()
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(onboarding_managed.time, 'monotonic', lambda: next(clock))
+    runtime.backend = SimpleNamespace(_target_call=lambda *_a, **_k: (calls.append(1), (_ for _ in ()).throw(
+        OnboardingError('onboarding_host_operation_failed')))[1])
+    with pytest.raises(OnboardingError, match='onboarding_host_operation_failed'):
+        runtime._await_presence({'name': 'x'}, timeout_seconds=30)
+    assert 1 <= len(calls) <= 4

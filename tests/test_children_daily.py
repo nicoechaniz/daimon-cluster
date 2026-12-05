@@ -386,6 +386,12 @@ class KnownExploitationTests(unittest.TestCase):
             with patch.object(daily,'load_public_matcher',side_effect=ValueError('bad hash')):
                 failed=daily.known_exploitation(self.selection,{'guest-a':[]},report,root)
             self.assertEqual(failed['state'],'unavailable')
+            self.assertNotIn('reason_code',failed)
+            with patch.object(daily,'load_public_matcher',side_effect=ValueError('vendor_required_tables_or_identity')):
+                closed=daily.known_exploitation(self.selection,{'guest-a':[]},report,root)
+            self.assertEqual(closed['reason_code'],'vendor_required_tables_or_identity')
+            status=json.loads((root/'known-exploitation/status.json').read_text())
+            self.assertEqual((status['reason'],status['reason_code']),('ValueError','vendor_required_tables_or_identity'))
             self.assertEqual(failed['last_success_checked'],100)
             self.assertEqual((root/'known-exploitation/current.json').read_bytes(),original)
             with patch.object(daily,'load_public_matcher') as loader:

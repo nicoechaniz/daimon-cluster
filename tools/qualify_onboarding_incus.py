@@ -46,6 +46,8 @@ class ProjectRun:
         if not PROJECT.fullmatch(project) or not FINGERPRINT.fullmatch(marker):
             raise OnboardingError('qualification_project_required')
         self.project, self.marker, self.incus = project, marker, tuple(incus)
+        # Long-lived owner sessions use this same project-scoped invocation.
+        self.session_incus = (*self.incus, '--force-local', '--project', project)
 
     def __call__(self, argv: list[str], *, timeout_seconds: float | None = None,
                  input_data: str | None = None) -> str:
@@ -81,7 +83,8 @@ def verify_project(run: ProjectRun) -> None:
         raise OnboardingError('qualification_isolated_empty_profile_required')
 
 
-def prepare(root: Path, name: str, *, code: Path, release_digest: str) -> dict:
+def prepare(root: Path, name: str, *, code: Path, release_digest: str, owner: str = SEED_OWNER,
+            resources: dict | None = None) -> dict:
     """Verify the sealed receiving code and freeze one fresh empty-history seed."""
     if not FINGERPRINT.fullmatch(release_digest):
         raise OnboardingError('qualification_release_required')
@@ -89,15 +92,15 @@ def prepare(root: Path, name: str, *, code: Path, release_digest: str) -> dict:
     intake = private_directory(root / 'intake', create=True)
     being_seed.create(intake, dict(name=name, label='Disposable Qualification Being', mode='new',
                                    soul='A disposable synthetic being with no previous memories.'),
-                      owner=SEED_OWNER, key=str(uuid.uuid4()))
-    being_seed.queue_prepare(intake, name, None, owner=SEED_OWNER)
-    being_seed.prepare(intake, name, None, owner=SEED_OWNER)
+                      owner=owner, key=str(uuid.uuid4()))
+    being_seed.queue_prepare(intake, name, None, owner=owner)
+    being_seed.prepare(intake, name, None, owner=owner)
     private_directory(root / 'inputs', create=True)
     private_directory(root / 'views', create=True)
     captured = onboarding_input.capture(intake / 'being-seeds' / name / 'received', root / 'inputs' / name,
                                         source_uid=os.geteuid(), seed_mode='new')
     return dict(seed_digest=captured['seed_digest'], release_digest=release_digest,
-                resources=dict(RESOURCES))
+                resources=dict(RESOURCES if resources is None else resources))
 
 
 def host_backend(root: Path, selection: dict, plan: dict) -> HostBackend:

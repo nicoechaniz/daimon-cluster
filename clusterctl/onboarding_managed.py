@@ -716,11 +716,28 @@ class ManagedRuntime:
         self.backend._dispatch(plan, ['exec', self.backend.instance(plan), '--', 'python3', '-B', '-I', '-c',
             launcher, str(runtime_code), '--code', str(code), *runtime_args, '--plan', '/home/agent/.onboarding-input/plan.json', *selection])
         # Observe authenticated, admitted presence before committing canonical state.
-        presence = self.backend._target_call(plan, 'admitted-running')
+        presence = self._await_presence(plan)
         origin = presence['origin']
         if any(origin.get(key) != expected[key] for key in ('body_ref', 'embodiment_id', 'incarnation_id')):
             raise OnboardingError('onboarding_managed_presence_rejected')
         self.registry.adopt_running(**{key: expected[key] for key in ('body_ref', 'embodiment_id', 'incarnation_id')})
+
+    def _await_presence(self, plan: dict, *, timeout_seconds: float = 90, interval_seconds: float = 2) -> dict:
+        """Read admitted presence once the started daemon has opened its socket.
+
+        The launcher returns when the unit is started, not when the native
+        daemon has finished loading and publishing its authenticated socket
+        (a cold KVM body measured over ten seconds). A refused read is repeated
+        within this bound; it is a read-only observation, never a second start.
+        """
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                return self.backend._target_call(plan, 'admitted-running')
+            except OnboardingError:
+                if time.monotonic() + interval_seconds >= deadline:
+                    raise
+                time.sleep(interval_seconds)
 
     @contextmanager
     def _initial_scope(self, plan: dict, cohort):

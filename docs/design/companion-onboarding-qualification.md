@@ -139,10 +139,10 @@ an isolated Incus project, and their timings must come from that run.
 
 With `--incus-project`, the same run executes the environment, context and
 memory stages through the ordinary `HostBackend` adapters in an operator-created
-`qualify-*` project. `--test-identity` adds the actual identity stage and
-`--home-release` a disposable Home for the conversation stage (see below).
-Access, the Conversation route and provider, and Matrix keep their synthetic
-owners.
+`qualify-*` project. `--test-identity` adds the actual identity stage,
+`--home-release` a disposable Home for the conversation stage and
+`--test-matrix` the actual matrix stage (see below). Access and the Conversation
+route and provider keep their synthetic owners.
 
 ```sh
 incus storage create "$pool" btrfs size=45GiB
@@ -225,6 +225,78 @@ descriptor. Retirement stops the unit, removes the guest's Home state and
 release, and reads back their absence. The Conversation route and its simulator
 provider remain synthetic.
 
+
+### Actual Matrix admission and test-tribe membership
+
+`--test-matrix` (with `--test-identity`, run as root) replaces the synthetic
+matrix owner with the ordinary `HostBackend._companion_matrix`: the managed
+`native-admission-only` runtime and the group coordinator's membership-only
+transaction, driven by the worker's `advance_group_admission` hook. Everything
+it needs is created by `tools.qualify_onboarding_matrix` for the run only:
+
+- **Test founder body.** A second disposable VM in the same project (8 GiB root,
+  6 GiB Home, 2 GiB cold, 4 GiB RAM) is taken through the ordinary environment,
+  context, memory and identity stages with the run's isolated test custody. Its
+  own native runtime then declares one test tribe (`tribe.declare`, policy
+  `dm:tribe-policy:v1:disposable-qualification`) under its native writer.
+- **Test admission authority.** Fresh authority and registrar keys in the run's
+  private state; `AdmissionTCPServer` listens on the run bridge address only.
+- **VM relay.** Incus 6.0 refuses managed bridge networks in non-default
+  projects (OVN only), so no Incus network object is created anywhere. The run
+  creates one host bridge (`qe2e<hex>`, a /29 of the benchmarking range) and an nftables table
+  `inet qualify_e2e` *before* the bridge: input from the bridge is dropped
+  except the authority port, nothing is forwarded on or off it. Only the
+  project's two VMs get a bridged NIC (the project keeps `features.networks`
+  with no networks and needs `restricted.devices.nic=allow`). Each guest gets a
+  networkd-managed static address, and the maintained `vm_relay` (loopback
+  systemd-socket-proxyd) carries the signed admission protocol.
+- **Group policy.** Both bodies are guest owners; one `membership_preparations`
+  template for the entrant names the test founder. The owners run a qualified
+  SDK successor of the sealed release (`--matrix-candidate`): it is placed in
+  each body and `sdk-prepare` derives its closed imports, as a deployed body's
+  runtime selection does. The entrant's matrix backend selects the same
+  successor as its runtime.
+
+The coordinator collects both owners' public previews, binds the request,
+and runs the signed sequence with both native writers held (founder invite,
+governance ingest, entrant acceptance, both snapshots). The stage then enrolls
+the entrant through the relay, starts its receive-only service, observes admitted
+presence and adopts it in the run's registry. The receipt's `matrix` section
+carries the founder timings, the tribe, the completed membership operation with
+both signed events and both owners' snapshots, and the registry row.
+
+The preflight refuses a project above 3 instances, 10 GiB memory or 60 GiB
+disk, without `restricted`, separate networks and bridged NICs, or a host with
+less than 14 GiB available memory. Check at least 70 GiB of free disk before
+creating the 60 GiB pool. Retirement deletes the founder VM and volumes, the
+bridge, the firewall table and the test keys, and reads back their absence.
+
+```sh
+incus storage create "$pool" btrfs size=60GiB
+incus project create "$project" -c restricted=true -c restricted.devices.disk=allow \
+    -c restricted.devices.nic=allow -c features.images=false -c features.profiles=true \
+    -c features.storage.volumes=true -c features.networks=true \
+    -c limits.instances=3 -c limits.cpu=4 -c limits.memory=10GiB -c limits.disk=60GiB
+sudo python3 -m tools.qualify_onboarding_e2e ... --test-identity --home-release "$home_tar" \
+    --home-release-sha256 "$home_sha256" --test-matrix \
+    --matrix-candidate "$successor" --matrix-candidate-digest "$successor_digest" \
+    --interrupt matrix --interrupt-at after --consent-delay 5
+```
+
+The interpreter needs the pinned SDK installed from Git (the holder runner
+checks `direct_url.json`). Build the successor with
+`onboarding_code_successor.build` from the sealed release, the same SDK
+wheelhouse and the group-owner module closure (`onboarding_receiving_update`,
+the membership modules and their imports).
+
+Not established by this stage: a tribe message exchange and a mailbox address.
+Admission and signed membership publish no group application: the receive and
+publication phases (`receive_preparations` with maintenance helpers, receive
+keys and intake, the founder's group application, an outbound visibility
+installation whose mandatory echo needs a paired-human destination) are
+separate and have no disposable stand-in yet. The receipt lists
+`tribe-message-exchange-and-mailbox` in `not_established`.
+
 ### Earlier findings
 
 The first run exposed that a cold VM job without a selected Conversation bundle
@@ -252,9 +324,59 @@ once after the Home effect, it observed the verified Home and publication. Both
 kept every operation ID with zero duplicate effects. Retirement took about 1 s
 and left no instance, volume, guest Home, test custody or credential.
 
-Still not established by this run: real custody holders and a deployed Source,
-SSH access and a provider account, the Conversation app and provider login,
-Matrix native admission and a signed test-tribe membership through the group
-coordinator (this needs a test founder body with its own native runtime and
-tribe, a test admission authority and the VM relay), and a person's device
+With the actual matrix stage (Debian 13 KVM, two VMs, both runs complete; host
+had more than 60 GiB memory and 79 GiB disk available):
+
+- Test founder about 87-95 s before the entrant starts: environment 10-11 s,
+  context 17 s, memory 4 s, identity 41-43 s, owner SDK 7-8 s, tribe
+  declaration 0.5-0.6 s.
+- Run A (SIGKILL after the matrix effect): entrant onboarding 428.7 s on a
+  loaded host; matrix 35.8 s of adapter time in a 104.3 s span (this run did not
+  yet time the coordinator's membership transaction). The resumed worker kept
+  every operation ID, observed the admitted presence and finished in 49.5 s.
+- Run B (SIGKILL after the Home effect): entrant onboarding 414.5 s, 417.7 s end
+  to end. Environment 11.4 s, context 21.2 s, memory 4.0 s, identity 49.1 s
+  active in a 59.3 s span (15.1 s waits), Home 0.8 s, matrix 162.5 s including
+  the coordinator (public previews, signed invite/acceptance with both native
+  writers held, both snapshots, enrollment through the relay, first start and
+  admitted presence), acceptance 50.2 s. 30.2 s of consent waits against 0.06 s
+  hands-on; the matrix stage needed no human signature.
+- Run C (same as B, final bridge subnet): entrant onboarding 355.3 s, 358.1 s
+  end to end; identity 48.4 s, matrix 121.3 s including the coordinator,
+  acceptance 24.2 s; founder 95.4 s.
+- All: both owners' snapshots show founder and entrant `active` in the test
+  tribe, the entrant is `running`/`external-owner` in the run registry, zero
+  duplicate effects; retirement 2.4-3.0 s left no instance, volume, bridge,
+  firewall table, test key, test custody or credential. A third run interrupted
+  by a lost controller session was retired afterwards from its retained state
+  through the same retirement path (2.3 s), with the same absence readback.
+
+The matrix runs exposed and fixed:
+
+- Owner sessions (`_target_relationship_session`) ran a bare `incus exec`,
+  i.e. in the default project. A project-scoped runner now supplies its own
+  invocation (`session_incus`).
+- The VM helper placement hard-coded the default project; it now records the
+  runner's project.
+- The managed first start read admitted presence once, immediately after the
+  launcher returned; the cold KVM daemon took over ten seconds to open its
+  socket, so the stage failed and needed a second worker run. The read is now
+  repeated within 90 s (read-only, never a second start).
+- A cold KVM guest boots about 1.5-2 s behind its host and has no time source.
+  The coordinator stamps `accepted_at_ms` with the controller clock and each
+  owner judges validity on its own clock, so the founder's snapshot saw the
+  entrant as not yet valid. The retained snapshot then keeps the operation from
+  completing on any retry. The run steps each guest clock onto the host's
+  before membership (residual skew 0-2 ms); a deployed body relies on its own
+  time synchronization.
+- The guest unit orders after `network-online.target`; an unmanaged or
+  DHCP-only qualification NIC held it for the wait-online timeout. The NIC is now
+  a networkd-managed static link.
+- A release built only by `tools.build_onboarding_code` cannot answer
+  `admitted-running` (it lacks `onboarding_receiving_update`); admitted bodies
+  need the qualified successor as their runtime.
+
+Still not established: real custody holders and a deployed Source, SSH access
+and a provider account, the Conversation app and provider login, a tribe
+message exchange and mailbox address (see above), and a person's device
 acceptance.

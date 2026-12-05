@@ -1748,7 +1748,10 @@ while True:
             return native.relationship_conversation(command, packet,
                 deadline_ns=deadline, validate=authorized)
         command = self.owner_clock_argv(command, deadline_ns=deadline)
-        return OwnerConversation(['incus', 'exec', self.instance(plan), '--user', '1000', '--group', '1000',
+        # A project-scoped runner names its own Incus invocation; owner
+        # sessions must reach the same instance as every other dispatch.
+        incus = list(getattr(self.run, 'session_incus', None) or ('incus',))
+        return OwnerConversation([*incus, 'exec', self.instance(plan), '--user', '1000', '--group', '1000',
             '--env', 'HOME=/home/agent', '--', *command], packet, deadline_ns=deadline,
             validate=authorized, env={'PATH': os.defpath, 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1'})
 

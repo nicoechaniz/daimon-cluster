@@ -366,3 +366,26 @@ def test_original_verified_vm_reuses_code_transport_without_changing_service_pro
     record['steps']['environment']['state'] = 'running'
     being_seed._write(directory/'job.json', record)
     assert backend._runtime_body(plan) is None and len(calls) == 2
+
+
+def test_project_scoped_runner_records_its_own_project_for_the_helper_placement(tmp_path):
+    from dataclasses import replace
+    from clusterctl.onboarding import private_directory
+    from tests.test_onboarding_host import configured
+    config, plan, _, backend = configured(tmp_path)
+    backend.config = replace(config, instance_type='virtual-machine')
+    backend.authorize = lambda *a: True
+    backend.run = SimpleNamespace(project='qualify-e2e')
+    directory = private_directory(config.jobs / plan['name'], create=True)
+    being_seed._write(directory/'job.json', dict(plan=plan, plan_digest=digest(plan), steps={'environment': {
+        'state': 'complete', 'facts': {'virtual_machine_verified': True}}}))
+    def dispatch(selected, argv, **options):
+        # The scoped runner adds its own project; no default-project query.
+        assert argv == ['query', '/1.0/instances/dm-eko']
+        return json.dumps({'type': 'virtual-machine', 'config': {'user.dm.onboarding-plan': digest(plan),
+            'volatile.uuid': '18f437a2-bc2d-408a-8aaf-7693ebc797e4'}})
+    backend._dispatch = dispatch
+    backend.execute_body = lambda selected, argv, **options: 'a'*32+'\n'
+    body = backend._runtime_body(plan)
+    assert body.value['project'] == 'qualify-e2e'
+    assert body._incus() == ['incus', '--force-local', '--project', 'qualify-e2e']

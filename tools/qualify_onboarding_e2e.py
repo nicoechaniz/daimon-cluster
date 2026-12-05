@@ -17,10 +17,11 @@ absence is verified, while pre-existing foreign resources stay byte-identical.
 A synthetic run proves orchestration, resume and retirement semantics. With
 `--incus-project` the environment, context and memory stages run for real in a
 disposable Incus VM; `--test-identity` adds the actual identity stage against
-isolated per-run test custody, and `--home-release` a disposable daimon-home
-inside that VM for the conversation stage. Access, the Conversation route and
-provider, Matrix admission/membership and a person's device acceptance stay
-synthetic and are listed in the receipt's `not_established`.
+isolated per-run test custody, `--home-release` a disposable daimon-home
+inside that VM for the conversation stage, and `--test-matrix` the actual
+admission and test-tribe membership (`tools.qualify_onboarding_matrix`). Access,
+the Conversation route and provider, a tribe message exchange and a person's
+device acceptance are not established and are listed in `not_established`.
 """
 from __future__ import annotations
 
@@ -81,7 +82,8 @@ def actual_stages(fixture) -> tuple[str, ...]:
         return ()
     from tools.qualify_onboarding_incus import REAL_STAGES
     return (REAL_STAGES + (('identity',) if fixture.identity else ())
-            + (('conversation',) if fixture.home is not None and fixture.identity else ()))
+            + (('conversation',) if fixture.home is not None and fixture.identity else ())
+            + (('matrix',) if fixture.matrix is not None and fixture.identity else ()))
 
 
 class QualificationError(RuntimeError):
@@ -112,6 +114,8 @@ class Fixture:
         # Optional actual identity (isolated test custody) and disposable Home.
         self.identity = bool(self.incus and self.incus.get('identity'))
         self.home = None if self.incus is None else self.incus.get('home')
+        # Optional actual Matrix stage: test founder, authority, relay and coordinator.
+        self.matrix = None if self.incus is None or not self.identity else self.incus.get('matrix')
         self.marker = digest(self.plan)
         self.founder_public = selection['founder_public']
         if not NAME.fullmatch(self.plan['name']) or selection.get('marker') != self.marker:
@@ -150,6 +154,9 @@ class Fixture:
             from tools import qualify_onboarding_identity
             qualify_onboarding_identity.create(
                 root, name=name, sign=lambda value: _b64(founder.sign(_canonical(value))))
+            if incus.get('matrix'):
+                from tools import qualify_onboarding_matrix
+                qualify_onboarding_matrix.create(root, entrant=plan, selection=incus)
         being_seed._write(root / 'grants' / (name + '.json'),
                           dict(schema='cluster-onboarding-host-grant/v1', plan=plan, revoked=False))
         # Pre-existing resources owned by someone else in every service. The
@@ -203,6 +210,9 @@ class Fixture:
     def consents(self, stage: str) -> tuple:
         if stage == 'identity' and self.identity:
             return ACTUAL_IDENTITY_CONSENTS
+        if stage == 'matrix' and self.matrix is not None:
+            # The founder's own runtime signs the native invitation; no fixture signature.
+            return ()
         return CONSENTS.get(stage, ())
 
     def request_consent(self, kind: str, operation_id: str) -> None:
@@ -291,13 +301,17 @@ class DisposableBackend:
     def __init__(self, fixture: Fixture, *, interrupt: str | None = None, interrupt_at: str = 'after'):
         self.fixture = fixture
         self.interrupt, self.interrupt_at = interrupt, interrupt_at
-        self.host = self.identity = None
+        self.host = self.identity = self.matrix = None
         if fixture.incus is not None:
             from tools import qualify_onboarding_incus
             self.host = qualify_onboarding_incus.host_backend(fixture.root, fixture.incus, fixture.plan)
             if fixture.identity:
                 from tools import qualify_onboarding_identity
                 self.identity = qualify_onboarding_identity.backend(fixture.root, self.host)
+            if fixture.matrix is not None:
+                from tools import qualify_onboarding_matrix
+                self.matrix = qualify_onboarding_matrix.backend(fixture.root, self.identity,
+                                                                fixture.matrix['candidate'])
 
     def real(self, stage: str) -> bool:
         """Whether this stage runs its actual host adapter instead of a fixture owner."""
@@ -352,6 +366,8 @@ class DisposableBackend:
             return pending if pending is not None else self.identity.observe(fixture.plan, stage, operation_id)
         if stage == 'conversation' and self.real(stage):
             return self._observe_conversation(operation_id)
+        if stage == 'matrix' and self.real(stage):
+            return self.matrix.observe(fixture.plan, stage, operation_id)
         if self.real(stage):
             return self.host.observe(fixture.plan, stage, operation_id)
         if stage == 'acceptance':
@@ -431,6 +447,7 @@ class DisposableBackend:
                 self._interrupt()
             self.identity.execute(fixture.plan, stage, operation_id)
             fixture._journal('effects', dict(service='native-identity', operation_id=operation_id))
+            self._prepare_owner_sdk()
             if self.interrupt == stage and self.interrupt_at == 'after':
                 self._interrupt()
             return
@@ -438,11 +455,24 @@ class DisposableBackend:
             coordinates = self._coordinates()
             if coordinates is None:
                 raise OnboardingError('identity_authorization_required')
+            self._prepare_owner_sdk()
             if self.interrupt == stage and self.interrupt_at == 'before':
                 self._interrupt()
             self._home(operation_id).apply(coordinates)
             fixture._journal('effects', dict(service='guest-home', operation_id=operation_id))
             fixture.apply('conversation', operation_id)
+            if self.interrupt == stage and self.interrupt_at == 'after':
+                self._interrupt()
+            return
+        if stage == 'matrix' and self.real(stage):
+            from tools import qualify_onboarding_matrix
+            # The run's relay network reaches this VM before its admission relay.
+            qualify_onboarding_matrix.attach(self.host, fixture.plan, fixture.matrix,
+                                             qualify_onboarding_matrix.ENTRANT_ADDRESS)
+            if self.interrupt == stage and self.interrupt_at == 'before':
+                self._interrupt()
+            self.matrix.execute(fixture.plan, stage, operation_id)
+            fixture._journal('effects', dict(service='native-admission', operation_id=operation_id))
             if self.interrupt == stage and self.interrupt_at == 'after':
                 self._interrupt()
             return
@@ -485,6 +515,14 @@ class DisposableBackend:
         if self.interrupt == stage and self.interrupt_at == 'after':
             self._interrupt()
 
+    def _prepare_owner_sdk(self) -> None:
+        """Group owner code/SDK for the actual matrix stage (idempotent, see matrix tool)."""
+        if self.fixture.matrix is not None and self._coordinates() is not None:
+            from tools import qualify_onboarding_matrix
+            qualify_onboarding_matrix.prepare_candidate(self.identity, self.fixture.plan,
+                                                        self.fixture.matrix['candidate'])
+            qualify_onboarding_matrix.sync_clock(self.host, self.fixture.plan)
+
     def _interrupt(self) -> None:
         # The supervising parent kills this whole process group on this marker.
         being_seed._write(self.fixture.root / 'journal' / 'interrupt.json', {'reached': True})
@@ -523,6 +561,10 @@ class DisposableBackend:
     def _acceptance(self) -> dict | None:
         fixture = self.fixture
         membership = fixture.record('membership')
+        if fixture.matrix is not None:
+            # Actual signed membership and admitted native presence, read afresh.
+            observed = self.matrix.observe(fixture.plan, 'matrix', JobStore.operation_id(fixture.marker, 'matrix'))
+            membership = observed.facts if observed.state == 'complete' else None
         body = fixture.record('body') if self.host is None else ({'running': True} if self._actual_body() else None)
         if fixture.identity:
             # Native verification of the genesis, activation and credential.
@@ -546,8 +588,11 @@ class DisposableBackend:
                                       and self.converse(probe, owner=None) is None
                                       and self.converse(probe, owner='foreign') is None),
             'shared_login_verified': shared_login and fixture.record('pairing') is not None,
-            'native_running_verified': body.get('running') is True,
-            'tribe_membership_verified': fixture.verify(membership['intent'], membership['receipt']),
+            'native_running_verified': (body.get('running') is True if fixture.matrix is None
+                                        else membership.get('native_running_verified') is True),
+            'tribe_membership_verified': (fixture.verify(membership['intent'], membership['receipt'])
+                                          if fixture.matrix is None
+                                          else membership.get('tribe_membership_verified') is True),
         }
 
     def companion_entry(self, plan: dict) -> dict:
@@ -594,17 +639,28 @@ class DisposableBackend:
             hands_on += time.monotonic() - actor
             fixture._journal('retirements', dict(service='identity', intent=intent, signature=signature))
             actual.update(qualify_onboarding_identity.retire(fixture.root, self.identity, fixture.plan))
+        if fixture.matrix is not None and self.host is not None:
+            # The test founder body (and with it the test tribe) retires too.
+            from tools import qualify_onboarding_matrix
+            actual.update(qualify_onboarding_matrix.retire_founder(fixture.root, fixture))
         if self.host is not None:
             # The marked VM and its volumes retire while the host grant still
             # authorizes this exact plan; absence is read back from Incus.
             from tools import qualify_onboarding_incus
             actual.update(qualify_onboarding_incus.retire(self.host, fixture.plan))
+        if fixture.matrix is not None:
+            from tools import qualify_onboarding_matrix
+            actual.update(qualify_onboarding_matrix.network_remove(fixture.matrix))
+            actual.update(qualify_onboarding_matrix.retire_keys(fixture.root))
         grant = fixture.root / 'grants' / (fixture.plan['name'] + '.json')
         being_seed._write(grant, {**being_seed._read(grant), 'revoked': True})
         remaining = [service for service in SERVICES if fixture._record_path(service).exists()]
         retired = (not remaining and actual.get('instances_and_volumes_remaining', 0) == 0
                    and not actual.get('test_custody_remaining') and actual.get('home_unit_active') in (None, False)
-                   and not actual.get('home_credentials_remaining'))
+                   and not actual.get('home_credentials_remaining')
+                   and actual.get('founder_instances_and_volumes_remaining', 0) == 0
+                   and not actual.get('bridge_remaining') and not actual.get('firewall_table_remaining')
+                   and not actual.get('test_authority_keys_remaining'))
         return dict(state='retired' if retired else 'incomplete', remaining_owned=len(remaining), **actual,
                     elapsed_seconds=time.monotonic() - started, hands_on_seconds=hands_on)
 
@@ -617,7 +673,18 @@ def child(state: Path, *, timeout: float, interrupt: str | None, interrupt_at: s
     original = store.submit(fixture.plan, backend)
     retained = ForegroundRun(store, fixture.plan['name'], original['plan_digest'])
     retained.prepare(timeout)
-    status, result = Worker(store, lambda: backend, concurrency=1).until(
+    advance = None
+    if backend.matrix is not None:
+        def advance(name: str):
+            # The coordinator runs before each tick, outside the stage adapter;
+            # its time belongs to the matrix stage only while that stage is current.
+            started = time.monotonic()
+            try:
+                return backend.matrix.advance_group_admission(name)
+            finally:
+                if store._load(name)['stage'] == 'matrix':
+                    backend._time('matrix', 'coordinator', JobStore.operation_id(fixture.marker, 'matrix'), started)
+    status, result = Worker(store, lambda: backend, concurrency=1, advance_group_admission=advance).until(
         fixture.plan['name'], deadline=lambda: time.monotonic() + retained.remaining())
     print(json.dumps(dict(schema='cluster-onboarding-foreground/v1', state=result['state'], result=result)))
     return status
@@ -638,12 +705,34 @@ def run(state: Path, *, timeout: float = 600, interrupt: str | None = 'conversat
     """Drive the complete disposable onboarding, then retire it. Returns the timing receipt."""
     root = root or Path(__file__).resolve().parents[1]
     started = time.monotonic()
+    matrix_preflight = None
     if incus is not None:
         from tools import qualify_onboarding_incus
-        qualify_onboarding_incus.verify_project(qualify_onboarding_incus.ProjectRun(
-            incus['project'], '0' * 64, tuple(incus.get('command', ('incus',)))))
+        project_run = qualify_onboarding_incus.ProjectRun(
+            incus['project'], '0' * 64, tuple(incus.get('command', ('incus',))))
+        qualify_onboarding_incus.verify_project(project_run)
+        if incus.get('matrix'):
+            from tools import qualify_onboarding_matrix
+            matrix_preflight = qualify_onboarding_matrix.preflight(project_run)
     fixture = Fixture.create(state, name=name, incus=incus)
     preparation_seconds = time.monotonic() - started
+    matrix_setup = None
+    authority = None
+    if fixture.matrix is not None:
+        # Test founder body, its test tribe, the run's relay network and authority.
+        from tools import qualify_onboarding_matrix
+        try:
+            qualify_onboarding_matrix.network_prepare(fixture.matrix)
+            matrix_setup = qualify_onboarding_matrix.prepare_founder(fixture.root, fixture, fixture.matrix)
+            qualify_onboarding_matrix.write_group(fixture.root, entrant=fixture.plan,
+                founder=qualify_onboarding_matrix.founder_plan(fixture.root),
+                tribe_ref=matrix_setup['tribe_ref'], candidate=fixture.matrix['candidate'])
+            authority = qualify_onboarding_matrix.Authority(fixture.root, fixture.matrix).__enter__()
+        except BaseException:
+            if authority is not None:
+                authority.__exit__(None, None, None)
+            DisposableBackend(fixture).retire()
+            raise
     plan_name = fixture.plan['name']
     foreign = _snapshot_foreign(fixture.root)
     invocations: list[dict] = []
@@ -701,12 +790,23 @@ def run(state: Path, *, timeout: float = 600, interrupt: str | None = 'conversat
                 time.sleep(consent_delay)
                 consents[kind] = fixture.answer(kind)
     except BaseException:
+        if authority is not None:
+            authority.__exit__(None, None, None)
         if fixture.incus is not None:
             # Never leave the actual disposable VM behind a failed run.
             DisposableBackend(fixture).retire()
         raise
     onboarding_seconds = time.monotonic() - started
-    report = _report(fixture, final, invocations, consents, interruption, onboarding_seconds)
+    try:
+        report = _report(fixture, final, invocations, consents, interruption, onboarding_seconds)
+        if matrix_setup is not None:
+            from tools import qualify_onboarding_matrix
+            report['matrix'] = qualify_onboarding_matrix.report(fixture.root, DisposableBackend(fixture).matrix,
+                                                                fixture.plan, matrix_setup)
+            report['matrix']['preflight'] = matrix_preflight
+    finally:
+        if authority is not None:
+            authority.__exit__(None, None, None)
     report['preparation_seconds'] = preparation_seconds
     # Actual Incus resources always retire; synthetic-only runs keep a failed
     # state for inspection as before.
@@ -780,8 +880,11 @@ def _report(fixture: Fixture, final: dict, invocations: list[dict], consents: di
             + ([] if 'identity' in actual else ['native-identity-ceremony'])
             + ([] if 'conversation' in actual else ['home-deployment'])
             + ['real-custody-holders-and-source', 'real-access-ssh-and-provider-account',
-               'conversation-app-and-provider', 'provider-login', 'human-device-acceptance',
-               'matrix-native-admission-and-group-roster'])
+               'conversation-app-and-provider', 'provider-login', 'human-device-acceptance']
+            + ([] if 'matrix' in actual else ['matrix-native-admission-and-group-roster'])
+            # Admission and signed membership do not publish a group application:
+            # no tribe message exchange or mailbox address is established here.
+            + ['tribe-message-exchange-and-mailbox'])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -809,6 +912,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='run the actual identity stage against isolated per-run test custody')
     actual.add_argument('--home-release', type=Path, help='pinned daimon-home release archive (tar)')
     actual.add_argument('--home-release-sha256')
+    actual.add_argument('--test-matrix', action='store_true',
+                        help='run the actual matrix stage: test founder VM and tribe, test authority, VM relay')
+    actual.add_argument('--matrix-candidate', type=Path, help='qualified receiving successor code for group owners')
+    actual.add_argument('--matrix-candidate-digest')
     args = parser.parse_args(argv)
     if not 10 <= args.timeout <= 7200 or not 0 <= args.consent_delay <= 600:
         parser.error('bounded timeout and consent delay are required')
@@ -842,8 +949,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.home_release is not None:
             from tools.qualify_onboarding_home import release
             incus['home'] = release(args.home_release, args.home_release_sha256)
-    elif args.test_identity or args.home_release is not None or args.guest_packages is not None:
-        parser.error('the actual identity, Home and guest packages need --incus-project')
+        if args.test_matrix:
+            if (not args.test_identity or args.matrix_candidate is None or not args.matrix_candidate.is_absolute()
+                    or not args.matrix_candidate_digest or os.geteuid() != 0 or args.incus_sudo):
+                parser.error('the actual matrix stage needs the test identity, a candidate and root')
+            from tools import qualify_onboarding_matrix
+            incus['matrix'] = dict(qualify_onboarding_matrix.selection(), candidate=dict(
+                code=str(args.matrix_candidate), digest=args.matrix_candidate_digest))
+    elif (args.test_identity or args.home_release is not None or args.guest_packages is not None
+          or args.test_matrix):
+        parser.error('the actual identity, Home, matrix and guest packages need --incus-project')
     state = args.state
     temporary = state is None
     if temporary:

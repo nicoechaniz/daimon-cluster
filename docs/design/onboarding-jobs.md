@@ -2188,6 +2188,17 @@ Installed-module verification exercises that repaired closure. The predecessor
 is preserved, and package preparation selects no service or identity.
 
 
+### Code maintenance of a group-admitted companion
+
+A companion admitted by the finite v2 command keeps its explicit
+`native-admission-only` runtime next to the protected group-admission job.
+The bounded native code maintenance (`onboarding_managed --spec`) composes that
+body's owner the same way its matrix stage does: without the group-admission
+and peer selections, which it neither reads nor changes. The ordinary update
+route then reaches this body like every other admitted body; no runbook
+fallback that edits its unit by hand is needed. A full or visibility-gated
+runtime that also selects group admission is still refused.
+
 ### Cold KVM receiving result and bounded membership continuation
 
 The finite v2 companion command has completed actual cold KVM admission for

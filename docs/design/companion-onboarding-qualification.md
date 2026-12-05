@@ -308,8 +308,9 @@ receiver from its peers' publications, and no group application.
   successor of the sealed release whose SDK is the Matrix membership v2 release
   (built with `tools.build_onboarding_sdk --matrix-commit` and
   `onboarding_code_successor.build`). Each body gets it through the ordinary
-  owner verbs (verified placement, `sdk-prepare`), as a deployed body moves to a
-  new Matrix release; the run uses that body's installed interpreter.
+  owner verbs (verified placement, `sdk-prepare`), and the ordinary unit
+  selector (`onboarding_service.select_entrypoint`) moves the admitted native
+  unit's runtime pins to it, as a deployed body moves to a new Matrix release.
 - **Founder-pair admission.** A test steward key lives in the run's private
   state, never in body custody. The test tribe's policy names the test founder
   as co-signer, so the policy and both admissions carry two signatures: the
@@ -317,22 +318,38 @@ receiver from its peers' publications, and no group application.
   founder's active body's, made by its own custody inside its guest with
   Matrix's `sign_policy`/`sign_admission`. Each admission pins the being's
   current manifest hash, its home `being@host` and its intake endpoint.
-- **Home mailboxes.** In each guest a transient unit loads the body's runtime
-  (holding the runtime writer; the admitted receive-only unit stops for the
-  exchange and starts again afterwards), and Matrix's `compose_mailbox`
-  composes the v4 application's `mailbox` and `membership` blocks with the
-  runtime's authority lane and custody signer. Each mailbox listens on its
-  body's bridge address; its receive key is the body's signing key, stated in
-  its own signed address binding. VM-to-VM traffic stays on the run bridge.
+- **Home mailboxes in the native daemon.** With the admitted unit stopped
+  (runtime writer held), Matrix's ordinary `operator_messaging.prepare`
+  provisions each body's v4 tribe application directly (`mailbox` and
+  `membership` blocks, no v3 predecessor, no transport secrets) in
+  `<matrix>/tribe/application`, and Cluster's `select_new_tribe_application`
+  writes its v3 selector. Each body then takes the ordinary update steps to the
+  exchange release: `closed-catalogs-prepare` migrates its closed native
+  catalogs, and `onboarding_service.select_entrypoint` moves the admitted
+  unit's runtime pins. The new being's admitted native daemon
+  (`daimon-onboarding-matrix.service`) serves the application on start:
+  mailbox intake and publication on its bridge address, outbox retries, and
+  the application's local messaging client (`messaging.send`,
+  `messaging.delivery`, `messaging.inbox` on `tribe.sock`) for the send and
+  the read. The test founder stands in for an established tribe host and has
+  no admitted unit of its own; Matrix's native `operator_messaging run` serves
+  its v4 application (closed native visibility, no installation needed for
+  v4) under a transient unit. No separate mailbox composition exists. Each
+  receive key is the body's signing key, stated in its own signed address
+  binding. VM-to-VM traffic stays on the run bridge.
 - **Adoption.** The founder's mailbox starts with the pinned policy and both
   admissions. The new being's starts with the pinned policy only and the
   founder's endpoint; it adopts both admissions and the founder's binding from
   the founder's publication (`GET /dm-mailbox/v1/bindings`). The founder reads
   the new being's endpoint from its admission and adopts its authority, anchored
   by the admission (`anchor: admission`), and its binding. A new being must
-  already trust its tribe's co-signer to pin the policy: the run supplies the
-  founder's published authority through Matrix's trusted-host seam
-  (`relationship_authorities`), as Cluster does for group owners.
+  already trust its tribe's co-signer to pin the policy: its application
+  carries the founder's published authority in `membership.co_signers`,
+  accepted only for the being the steward-signed policy names and through its
+  self-certifying chain (`anchor: policy`; Matrix
+  `specs/tribe-membership.md` §2.1). No host-supplied authority is used. The
+  new being's daemon starts first so the founder's first refresh finds it; the
+  new being reads the founder at its own refresh or when mail arrives.
 - **Mandatory echo stand-in.** Each mailbox's echo goes to a disposable sink
   that speaks the general-conversation journal protocol (`dm.visibility.publication/v1`
   commit, then confirm with the request digest) on an owner-only socket. The
@@ -346,18 +363,18 @@ receipt, which the sender verifies against the recipient's bound mailbox key.
 The recipient's inbox read returns the exact text and author and records
 `tomado`; the echo is `published` and confirmed once per send. The receipt's
 `exchange` section carries homes, mailbox key fingerprints, the founder-pair
-signatures, both hosts' membership and authority adoption receipts, both
+signatures, the native daemon's application, selector and runtime selection
+per body, both hosts' membership and authority adoption receipts, both
 messages and the echo journal summary, with per-phase timings. Retirement stops
-both units, removes their state and reads back absence before the VMs retire;
-the steward key goes with the run's test keys.
+the echo sinks and the founder's serving unit, removes their state and reads
+back absence before the VMs retire (the tribe applications live in the bodies'
+state and retire with them); the steward key goes with the run's test keys.
+A failed exchange keeps the phase it reached and the guest's bounded refusal
+(exception class, code, last frames, or the serving unit's last journal lines)
+in its receipt.
 
 Still not established by the exchange (listed in `not_established`):
 
-- `native-daemon-v4-tribe-application`: Matrix `prepare` does not accept a v4
-  tribe specification for a new being (`application_routes` reads the
-  `incoming`/`outgoing` routes of the older schema), and the only path to v4 is
-  rebuilding an existing v3 group application. So the admitted native daemon
-  does not serve the mailbox here; a separate unit composes the same mailbox.
 - `gateway-general-conversation-echo`: the echo reaches the disposable sink,
   not a paired human's general conversation in Gateway.
 
@@ -473,7 +490,40 @@ matrix, Home or identity effect):
   credential left. Project, pool and cached image volume deleted afterwards;
   host inventory snapshot identical before and after.
 
+With `--test-exchange` on the native path (Matrix
+AlterMundi/daimon-matrix#603 at 86420c0; same host and project limits; one
+complete run, SIGKILL after the matrix effect):
+
+- Entrant onboarding 357.9 s, 450.2 s end to end including the founder
+  (89.5 s) and the exchange; matrix stage 61.6 s active in a 120.9 s span; the
+  resumed worker kept its operation IDs, zero duplicate effects.
+- Exchange 88.5 s: exchange release placement and `sdk-prepare` 13.6-14.8 s
+  per body, identity read 1.1 s, founder-pair signing 0.5 s, v4 `prepare`
+  and selection 0.9 s per body (0.37-0.38 s of it Matrix `prepare`),
+  `closed-catalogs-prepare` 8.3-9.6 s per body, runtime selection 0.1 s,
+  admitted daemon start to published mailbox 15.2 s, founder's native `run`
+  0.7 s.
+- The new being's application carried the founder's published authority:
+  its adoption receipt is `anchor: policy` from `application`, with no
+  host-supplied authority. It adopted both admissions from the founder's
+  publication (9.0 s, the daemon's first refresh); the founder adopted the
+  new being's authority with `anchor: admission` (0.1 s).
+- Founder to new being: `entregado` after 10.6 s (one refused attempt, then
+  the next outbox round); new being to founder: `entregado` in 0.33 s. Both
+  receipts verified against the recipient's bound mailbox key; each read
+  (0.29 s) returned the exact text and author and recorded `tomado`; each
+  echo `published`, committed and confirmed once in the sink.
+- Retirement 3.4 s: no sink or serving unit, state, instance, volume, bridge,
+  firewall table, steward or authority key, test custody or credential left.
+  Project, pool and cached image volume deleted afterwards; host inventory
+  snapshot identical before and after.
+- The earlier attempts of this run series found, from their retained
+  refusals: the exchange release lives in the guest at
+  `/opt/daimon-onboarding-runtime/<digest>`, not the host path; the test
+  founder has no admitted unit; and a body moving to the new Matrix release
+  must migrate its closed native catalogs (`egress_catalog_invalid` from
+  `_validate_visibility_schema` otherwise) before its daemon starts.
+
 Still not established: real custody holders and a deployed Source, SSH access
-and a provider account, the Conversation app and provider login, the admitted
-native daemon serving a v4 tribe application, the echo into a Gateway general
-conversation (see above), and a person's device acceptance.
+and a provider account, the Conversation app and provider login, the echo into
+a Gateway general conversation (see above), and a person's device acceptance.

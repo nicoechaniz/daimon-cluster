@@ -1035,6 +1035,25 @@ def _group_authorities_with_history(bundle: dict, histories: dict | None, curren
     return result
 
 
+def _known_peer_descendant(known: dict, row: dict) -> bool:
+    """Whether a runtime's adopted peer row exactly descends from the approved one.
+
+    The row's own public authority and history must verify as a chain that
+    extends the approved peer; nothing else is trusted from the row.
+    """
+    from daimon_matrix.operator_messaging import known_peer_successor
+    from daimon_matrix.operator_rebirth import AUTHORITY_SCHEMA
+    fields = ('manifest', 'control_artifacts', 'control_head', 'credentials', 'incarnations')
+    if not isinstance(row, dict) or set(row) != {*fields, 'authority_history', 'ledger_filename'}:
+        return False
+    try:
+        successor, _ = known_peer_successor(known,
+            dict(schema=AUTHORITY_SCHEMA, **{key: row[key] for key in fields}), row['authority_history'])
+    except Exception:
+        return False
+    return successor == row
+
+
 def augmented(target, original: dict, bundle: dict) -> tuple[dict, bool]:
     """Verify only the exact native additive peer change, not a new identity.
 
@@ -1108,6 +1127,17 @@ def augmented(target, original: dict, bundle: dict) -> tuple[dict, bool]:
                 if successor in actual:
                     comparison = copy.deepcopy(bundle)
                     comparison['sources']['known_beings'][actual.index(successor)] = known
+        elif group is not None and group[0]['schema'] == TRIBE_SELECTION_SCHEMA:
+            # A rebuilt v4 tribe application pins no peer authorities: the
+            # mailbox adopts them itself. Accept only the runtime's own adopted
+            # row when it is the exact self-certifying descendant of the peer
+            # this archived pair approved.
+            ref = authorities[0].state.being_ref
+            actual = bundle['sources']['known_beings']
+            rows = [index for index, row in enumerate(actual) if row['manifest']['being_ref'] == ref]
+            if len(rows) == 1 and _known_peer_descendant(known, actual[rows[0]]):
+                comparison = copy.deepcopy(bundle)
+                comparison['sources']['known_beings'][rows[0]] = known
     if comparison != expected:
         prior = copy.deepcopy(expected)
         prior['sources']['known_beings'] = [prior_known if row['manifest']['being_ref'] == authorities[0].state.being_ref else row

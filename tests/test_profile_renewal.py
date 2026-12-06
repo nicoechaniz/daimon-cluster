@@ -80,6 +80,34 @@ def test_failure_backs_off_without_retrying_until_due(tmp_path):
     assert profile_renewal.backoff_ms(50) == profile_renewal.BACKOFF_CAP_MS
 
 
+def test_stale_socket_is_cleared_and_live_socket_refuses(tmp_path):
+    import socket
+    root, _ = _runtime(tmp_path, remaining_ms=2 * DAY)
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale.bind(str(root / 'matrix.sock'))
+    stale.close()
+    (root / 'matrix.sock').chmod(0o600)
+    seen = []
+
+    def renew(*, source, **_):
+        seen.append(sorted(path.name for path in source.iterdir()))
+        return {'state': 'renewed', 'renewed': 3}
+
+    result = profile_renewal.maintain(root, lambda: bytearray(b'x'), tmp_path / 'state.json', renew=renew)
+    assert result['state'] == 'renewed' and seen == [['runtime.json']]
+    live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    live.bind(str(root / 'matrix.sock'))
+    (root / 'matrix.sock').chmod(0o600)
+    live.listen(1)
+    try:
+        result = profile_renewal.maintain(root, lambda: pytest.fail('custody read'), tmp_path / 'other.json',
+                                          renew=lambda **_: pytest.fail('renewed live runtime'))
+        assert result['state'] == 'failed' and result['error'] == 'profile_renewal_runtime_busy'
+        assert (root / 'matrix.sock').exists()
+    finally:
+        live.close()
+
+
 def test_all_expired_always_attempts_despite_backoff(tmp_path):
     root, now = _runtime(tmp_path, remaining_ms=-1000)
     state = tmp_path / 'state.json'

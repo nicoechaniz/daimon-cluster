@@ -21,6 +21,8 @@ from __future__ import annotations
 import json
 import os
 import random
+import socket
+import stat
 import sys
 import threading
 import time
@@ -119,6 +121,44 @@ def attempt_allowed(state: dict[str, Any], current: dict[str, Any], now_ms: int)
     return current['all_expired'] or state['failures'] == 0 or now_ms >= state['next_attempt_ms']
 
 
+def clear_stale_sockets(runtime_root: Path) -> int:
+    """Remove the stopped runtime's leftover sockets; refuse a live listener.
+
+    A runtime that was killed rather than stopped leaves its owner-only Unix
+    socket behind. The daemon removes it at its next start, but the renewal
+    snapshot refuses special files, so the parent clears it first. A socket
+    that still accepts a connection belongs to a running process and stops
+    the renewal instead.
+    """
+    removed = 0
+    for directory, names, files in os.walk(runtime_root, followlinks=False):
+        for name in [*files, *names]:
+            path = Path(directory) / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISSOCK(info.st_mode):
+                continue
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                raise OSError('profile_renewal_foreign_socket')
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.5)
+            try:
+                probe.connect(str(path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                path.unlink(missing_ok=True)
+                removed += 1
+                continue
+            except OSError:
+                raise OSError('profile_renewal_runtime_busy') from None
+            else:
+                raise OSError('profile_renewal_runtime_busy')
+            finally:
+                probe.close()
+    return removed
+
+
 def log(value: dict[str, Any]) -> None:
     try:
         print(json.dumps({'schema': SCHEMA, **value}, sort_keys=True), file=sys.stderr, flush=True)
@@ -171,6 +211,7 @@ def maintain(runtime_root: Path, password_reader: Callable[[], bytearray], state
         return result
     password = bytearray()
     try:
+        clear_stale_sockets(Path(runtime_root))
         password = password_reader()
         outcome = renew(source=Path(runtime_root), password=bytes(password), externally_quiesced=True)
         if not isinstance(outcome, dict) or outcome.get('state') not in {'renewed', 'not-due'}:

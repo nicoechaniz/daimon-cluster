@@ -570,6 +570,45 @@ complete run, SIGKILL after the matrix effect):
   must migrate its closed native catalogs (`egress_catalog_invalid` from
   `_validate_visibility_schema` otherwise) before its daemon starts.
 
+With `--test-exchange` and the Gateway echo target through the vsock relay
+(2026-12-06; same host and project limits; exchange release on Matrix
+86420c0, matrix-stage owners on the pinned 5cab713; one SIGKILL after the
+matrix effect). A dress rehearsal first sent the relay to a local fake owner
+socket with real Ed25519 receipts (complete, both echoes verified, retired).
+The real run then targeted the paired human's actual general conversation in
+Gateway, with its receipt key pinned in the binding:
+
+- Entrant onboarding 902.5 s, 1112.2 s end to end on a loaded host (load
+  average above 20); founder 229.5 s; matrix 176.0 s active in a 335.9 s span;
+  the resumed worker kept its operation IDs (resume 134.7 s), zero duplicate
+  effects.
+- Exchange 203.4 s. Guest relay start 0.25 s per body; descriptor and cursor
+  read through the relay 0.5-0.7 s; the live descriptor matched the bound
+  surface and pinned key.
+- Founder to new being: `entregado` after 12.0 s (one refused attempt, then
+  the next outbox round); new being to founder: 0.5 s. Both receipts verified
+  against the recipient's bound mailbox key; each read returned the exact text
+  and author and recorded `tomado`. Adoption: `anchor: policy` (new being),
+  `anchor: admission` (founder).
+- Echo: each body's echo `published`; exactly two publications were committed
+  and confirmed in the conversation (relay journal: two commits, two
+  confirmations, no refusal), each labelled `[PRUEBA e2e onboarding]`; each
+  signed `dm.visibility.publication-receipt/v1` verified against the
+  descriptor's key with a sequence after the pre-send cursor.
+  `gateway-general-conversation-echo` moved to `established`. This does not
+  show that the human read them.
+- Retirement 6.1 s: no relay socket, relay, sink or serving unit, state,
+  instance, volume, bridge, firewall table, steward or authority key, test
+  custody or credential left. The host relay was stopped; project, pool and
+  cached image volume deleted afterwards; the host inventory snapshot was
+  unchanged apart from loopback listeners of unrelated processes.
+- An earlier rehearsal with the exchange release on the pinned 5cab713 stopped at
+  the exchange's identify step with `ModuleNotFoundError: daimon_core`: the
+  exchange's guest programs import `daimon_core`, which the 5cab713 release
+  line does not ship. The run kept its bounded refusal, retired cleanly and
+  sent no echo. Running the exchange on that release line needs those imports
+  adapted; it remains open.
+
 Still not established: real custody holders and a deployed Source, SSH access
-and a provider account, the Conversation app and provider login, the echo into
-a Gateway general conversation (see above), and a person's device acceptance.
+and a provider account, the Conversation app and provider login, and a
+person's device acceptance.

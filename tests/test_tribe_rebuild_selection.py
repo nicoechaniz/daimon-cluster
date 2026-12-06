@@ -131,3 +131,83 @@ def test_new_being_selection_needs_an_operation_id(tmp_path, monkeypatch):
     with pytest.raises(OnboardingError) as refused:
         onboarding_peer.select_new_tribe_application(object(), tmp_path, operation_id='not-a-uuid')
     assert str(refused.value) == 'onboarding_group_selection_operation_required'
+
+
+def _switch(tmp_path, monkeypatch, prior, successor, *, predecessor=None):
+    """A selected v4 application and its role-switch successor publication."""
+    import daimon_matrix.messaging_config as config
+    tmp_path.chmod(0o700)
+    metadata = tmp_path / 'application' / 'generation-switch'
+    metadata.mkdir(parents=True)
+    (metadata / 'predecessor.json').write_text(json.dumps(prior))
+    (tmp_path / 'application' / 'publication.json').write_text(json.dumps(
+        {'body': {'predecessor_sha256': predecessor or digest(prior)}}))
+    selected = _packet(tmp_path, prior)
+    (tmp_path / 'selection.json').write_text(json.dumps(selected))
+    for path in (metadata / 'predecessor.json', tmp_path / 'application' / 'publication.json',
+                 tmp_path / 'selection.json'):
+        path.chmod(0o600)
+    for path in (metadata, tmp_path / 'application'):
+        path.chmod(0o700)
+    monkeypatch.setattr(config, 'read_publication', lambda hosted, directory: (successor, metadata))
+    monkeypatch.setattr(config, '_read_publication', lambda directory, verify: (successor, directory))
+    monkeypatch.setattr(config, 'create_binding', lambda hosted, document: {'signed': True})
+    monkeypatch.setattr(config, 'verify_binding', lambda hosted, document, binding: verify(document, binding))
+    monkeypatch.setattr(config, 'verify_binding_within_history',
+                        lambda hosted, document, binding: verify(document, binding))
+    monkeypatch.setattr(config, 'read_document', lambda path: json.loads(path.read_text()))
+    return digest(selected)
+
+
+def _holder():
+    application = _application()
+    application['mailbox'] = {'address': 'sample@host-a', 'store': 'mailbox.sqlite',
+                              'listen': {'host': 'intake.example', 'port': 8740}, 'sequence_floor': 10}
+    return application
+
+
+def test_role_switch_repins_the_selector_and_recovers(tmp_path, monkeypatch):
+    """specs/tribe-membership.md §6.3: one signed switch, the selector follows."""
+    import copy
+    import uuid
+    prior = _holder()
+    successor = copy.deepcopy(prior)
+    successor['mailbox'].update(listen={'host': '127.0.0.1', 'port': 8746}, sequence_floor=500)
+    expected = _switch(tmp_path, monkeypatch, prior, successor)
+    operation_id = str(uuid.uuid4())
+    result = onboarding_peer.select_switched_tribe_application(
+        object(), tmp_path, operation_id=operation_id, expected_selection_sha256=expected)
+    assert result['status'] == 'selected'
+    assert result['application_sha256'] == digest(successor)
+    selected = json.loads((tmp_path / 'selection.json').read_text())
+    assert selected['document'] == dict(_packet(tmp_path, prior)['document'],
+                                        application_sha256=digest(successor))
+    assert onboarding_peer.select_switched_tribe_application(
+        object(), tmp_path, operation_id=operation_id, expected_selection_sha256=expected) == result
+
+
+@pytest.mark.parametrize('change', ['address', 'store', 'membership', 'predecessor', 'old-schema'])
+def test_role_switch_refuses_anything_but_the_listener(tmp_path, monkeypatch, change):
+    import copy
+    import uuid
+    prior = _holder()
+    successor = copy.deepcopy(prior)
+    successor['mailbox']['listen'] = {'host': '127.0.0.1', 'port': 8746}
+    predecessor = None
+    if change == 'address':
+        successor['mailbox']['address'] = 'other@host-a'
+    elif change == 'store':
+        successor['mailbox']['store'] = 'other.sqlite'
+    elif change == 'membership':
+        successor['membership'] = {'changed': True}
+    elif change == 'predecessor':
+        predecessor = 'f' * 64
+    else:
+        successor['schema'] = 'dm.messaging.application/v3'
+    expected = _switch(tmp_path, monkeypatch, prior, successor, predecessor=predecessor)
+    before = (tmp_path / 'selection.json').read_bytes()
+    with pytest.raises(OnboardingError) as refused:
+        onboarding_peer.select_switched_tribe_application(
+            object(), tmp_path, operation_id=str(uuid.uuid4()), expected_selection_sha256=expected)
+    assert str(refused.value) == 'onboarding_tribe_role_switch_required'
+    assert (tmp_path / 'selection.json').read_bytes() == before

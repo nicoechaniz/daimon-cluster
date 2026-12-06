@@ -22,7 +22,7 @@ from tools import qualify_onboarding_exchange as exchange
 
 @pytest.mark.parametrize('name', ['IDENTIFY', 'COSIGN', 'PREPARE', 'SELECT_RUNTIME', 'STATUS', 'SEND', 'READ',
                                   'PUBLISHED', 'RUNNER', 'RUN_PROGRAM', 'SINK_PROGRAM', 'FIND_SDK',
-                                  'GATEWAY_PROGRAM'])
+                                  'GATEWAY_PROGRAM', 'RELAY_PROGRAM'])
 def test_guest_programs_are_complete_python(name):
     ast.parse(getattr(exchange, name))
 
@@ -93,7 +93,8 @@ def test_exchange_retirement_reads_back_each_body_and_tolerates_a_retired_vm(mon
         def __init__(self, role, fails):
             self.role, self.fails = role, fails
 
-        def retire(self):
+        def retire(self, relay=None):
+            assert relay is None
             if self.fails:
                 raise OnboardingError('onboarding_host_operation_failed')
             return dict(units_active=[], state_remaining=False)
@@ -265,10 +266,28 @@ def test_an_operator_binding_selects_a_gateway_target_without_its_socket_in_the_
     dict(socket='/' + 'a' * 120), dict(socket=exchange.SINK), dict(socket='/x/../y.sock'),
     dict(surface_ref=''), dict(roles=[]), dict(roles=['founder', 'founder']), dict(roles=['steward']),
     dict(receipt_key='short'), dict(extra=True), dict(surface_ref=None),
+    dict(relay=dict(kind='tcp', port=47250)), dict(relay=dict(kind='vsock', port=80)),
+    dict(relay=dict(kind='vsock', port='47250')), dict(relay=dict(kind='vsock', port=exchange.PORT)),
+    dict(relay=dict(kind='vsock')), dict(relay=dict(kind='vsock', port=47250), socket='/run/echo.sock'),
 ])
 def test_an_invalid_binding_is_refused(tmp_path, changes):
     with pytest.raises(OnboardingError, match='qualification_exchange_echo_target_invalid'):
         exchange.echo_target(_binding(tmp_path, **changes))
+
+
+def test_a_relay_binding_is_kept_and_summarized_without_its_socket(tmp_path):
+    target = exchange.echo_target(_binding(tmp_path, relay=dict(kind='vsock', port=47250)))
+    assert target['relay'] == dict(kind='vsock', port=47250)
+    summary = exchange.target_summary(target)
+    assert summary['relay'] == 'vsock' and summary['label'] == exchange.TEST_LABEL.strip()
+    assert '/home/agent' not in json.dumps(summary)
+
+
+def test_messages_to_a_real_gateway_say_they_are_a_test():
+    assert exchange.texts(None) == exchange.TEXTS
+    labelled = exchange.texts(dict(kind=exchange.GATEWAY_TARGET))
+    assert all(text == exchange.TEST_LABEL + exchange.TEXTS[role] for role, text in labelled.items())
+    assert labelled['founder'].startswith('[PRUEBA e2e onboarding] ')
 
 
 def test_mailbox_echo_goes_to_the_bound_gateway_surface_and_audience():

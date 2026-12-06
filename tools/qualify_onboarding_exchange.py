@@ -97,6 +97,15 @@ ECHO_TARGET_SCHEMA = 'cluster-qualify-echo-target/v1'
 ROLES = ('founder', 'entrant')
 TEXTS = {'founder': 'Bienvenida a la tribu de prueba (fundador a nuevo ser).',
          'entrant': 'Gracias, recibido (nuevo ser al fundador).'}
+# With a real Gateway target the messages, and so their echoes, say they are a test.
+TEST_LABEL = '[PRUEBA e2e onboarding] '
+# Optional guest side of an operator relay to the Gateway conversation: a
+# transient unit, as the body's own user, serving the binding's socket and
+# forwarding each connection over vsock to the host (CID 2) port the binding names.
+RELAY_UNIT = 'qualify-echo-relay'
+RELAY_KINDS = ('vsock',)
+VSOCK_HOST_CID = 2
+GUEST_HOME = '/home/agent/'
 
 # The runtime and its custody, loaded as the matrix stage left them (unit stopped).
 COMMON = '''import json,os,sys,time
@@ -459,15 +468,65 @@ else:
     raise SystemExit('qualification_exchange_echo_target_mode')
 '''
 
+# Guest side of the operator's relay, run as the body's own user: serve the
+# bound owner-only socket and pipe each connection to the host over vsock. It
+# reads nothing itself; the operator's host relay decides what may pass.
+RELAY_PROGRAM = '''import os,socket,sys,threading
+path,port=sys.argv[1],int(sys.argv[2])
+os.makedirs(os.path.dirname(path),0o700,exist_ok=True)
+if os.path.lexists(path):os.unlink(path)
+server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+old=os.umask(0o177);server.bind(path);os.umask(old);server.listen(8)
+def pipe(source,sink):
+    try:
+        while True:
+            chunk=source.recv(65536)
+            if not chunk:break
+            sink.sendall(chunk)
+    except OSError:
+        pass
+    for end in (sink,):
+        try:end.shutdown(socket.SHUT_WR)
+        except OSError:pass
+def serve(connection):
+    with connection:
+        try:
+            upstream=socket.socket(socket.AF_VSOCK,socket.SOCK_STREAM)
+            upstream.settimeout(30)
+            upstream.connect((''' + str(VSOCK_HOST_CID) + ''',port))
+        except OSError:
+            return
+        with upstream:
+            back=threading.Thread(target=pipe,args=(upstream,connection),daemon=True)
+            back.start()
+            pipe(connection,upstream)
+            back.join(60)
+while True:
+    connection,_=server.accept()
+    threading.Thread(target=serve,args=(connection,),daemon=True).start()
+'''
+
+
+def texts(target: dict | None) -> dict:
+    """The two messages; labelled as a test when a real Gateway target is bound."""
+    if target is None:
+        return dict(TEXTS)
+    return {role: TEST_LABEL + text for role, text in TEXTS.items()}
+
 
 def echo_target(path: Path) -> dict:
     """Read and validate an operator's Gateway echo binding (no network, no effect).
 
     `{"schema": "cluster-qualify-echo-target/v1", "kind": "gateway-general-conversation",
     "socket": <absolute guest socket>, "surface_ref": <the conversation's surface>,
-    "receipt_key": <optional pinned receipt key>, "roles": <optional subset of founder/entrant>}`.
+    "receipt_key": <optional pinned receipt key>, "roles": <optional subset of founder/entrant>,
+    "relay": <optional {"kind": "vsock", "port": <host port>}>}`.
     The socket is the guest-visible, owner-only journal socket of the paired
-    human's general conversation; it is never written into the receipt.
+    human's general conversation; it is never written into the receipt. With
+    `relay` the run serves that socket itself in each routed guest (as the
+    body's user, under the agent's home) and forwards every connection over
+    vsock to the host port, where the operator's filtering relay
+    (`tools.qualify_echo_relay`) speaks to the conversation's owner socket.
     """
     try:
         value = json.loads(Path(path).read_text())
@@ -475,7 +534,7 @@ def echo_target(path: Path) -> dict:
         raise OnboardingError('qualification_exchange_echo_target_invalid') from error
     if (not isinstance(value, dict)
             or not {'schema', 'kind', 'socket', 'surface_ref'} <= set(value)
-            or not set(value) <= {'schema', 'kind', 'socket', 'surface_ref', 'receipt_key', 'roles'}
+            or not set(value) <= {'schema', 'kind', 'socket', 'surface_ref', 'receipt_key', 'roles', 'relay'}
             or value['schema'] != ECHO_TARGET_SCHEMA or value['kind'] != GATEWAY_TARGET):
         raise OnboardingError('qualification_exchange_echo_target_invalid')
     socket_path, surface = value['socket'], value['surface_ref']
@@ -493,6 +552,13 @@ def echo_target(path: Path) -> dict:
                   roles=[role for role in ROLES if role in roles])
     if key is not None:
         target['receipt_key'] = key
+    if 'relay' in value:
+        relay = value['relay']
+        if (not isinstance(relay, dict) or set(relay) != {'kind', 'port'} or relay['kind'] not in RELAY_KINDS
+                or type(relay['port']) is not int or not 1024 <= relay['port'] <= 65535
+                or relay['port'] == PORT or not socket_path.startswith(GUEST_HOME)):
+            raise OnboardingError('qualification_exchange_echo_target_invalid')
+        target['relay'] = dict(kind=relay['kind'], port=relay['port'])
     return target
 
 
@@ -516,9 +582,11 @@ def target_summary(target: dict | None) -> dict:
     if target is None:
         return dict(kind=SINK_TARGET, roles=list(ROLES), surface_ref=SURFACE)
     value = dict(kind=target['kind'], roles=list(target['roles']), surface_ref=target['surface_ref'],
-                 sink_roles=[role for role in ROLES if role not in target['roles']])
+                 sink_roles=[role for role in ROLES if role not in target['roles']], label=TEST_LABEL.strip())
     if 'receipt_key' in target:
         value['receipt_key_pinned'] = _fingerprint(target['receipt_key'])
+    if 'relay' in target:
+        value['relay'] = target['relay']['kind']
     return value
 
 
@@ -758,6 +826,17 @@ class Body:
                                         timeout_seconds=60)
         return _result(output)
 
+    def start_relay(self, target: dict, seconds: float = 30) -> None:
+        """Serve the bound socket in this guest, relayed to the operator's host port."""
+        self.root('systemd-run', '--collect', '--uid=1000', '--gid=1000', '--setenv=HOME=/home/agent',
+                  '--property=NoNewPrivileges=yes', '--unit=' + RELAY_UNIT, '--', '/usr/bin/python3', '-B', '-I',
+                  '-c', RELAY_PROGRAM, target['socket'], str(target['relay']['port']))
+        program = 'import os,stat,sys; p=sys.argv[1]; print(int(os.path.exists(p) and stat.S_ISSOCK(os.lstat(p).st_mode)))'
+        if not _wait(lambda: self.host.execute_body(self.plan, ['/usr/bin/python3', '-B', '-I', '-c', program,
+                                                                 target['socket']], timeout_seconds=30).strip() == '1',
+                     seconds):
+            raise OnboardingError('qualification_exchange_echo_relay_unavailable')
+
     def gateway(self, target: dict, mode: str, **request) -> dict:
         """Read the operator's Gateway target from inside the guest (read-only)."""
         return self.run(GATEWAY_PROGRAM, target['socket'], mode,
@@ -770,15 +849,19 @@ class Body:
                                      timeout_seconds=30)
         return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
-    def retire(self) -> dict:
-        program = ('import json,os,shutil,subprocess,sys; state=sys.argv[1]; units=sys.argv[2:]; '
+    def retire(self, relay_socket: str | None = None) -> dict:
+        program = ('import json,os,shutil,subprocess,sys; state,relay=sys.argv[1:3]; units=sys.argv[3:]; '
                    '[subprocess.run(["systemctl",c,u],capture_output=True) for u in units for c in ("stop","reset-failed")]; '
                    'shutil.rmtree(state,ignore_errors=True); '
+                   'relay and os.path.lexists(relay) and os.unlink(relay); '
                    'active=[u for u in units if subprocess.run(["systemctl","is-active",u],'
                    'capture_output=True,text=True).stdout.strip()=="active"]; '
-                   'print(json.dumps(dict(active=active,state=os.path.exists(state))))')
-        value = json.loads(self.root('python3', '-B', '-I', '-c', program, STATE, SINK_UNIT, FOUNDER_UNIT))
-        return dict(units_active=value['active'], state_remaining=value['state'])
+                   'print(json.dumps(dict(active=active,state=os.path.exists(state),'
+                   'relay=bool(relay) and os.path.lexists(relay))))')
+        value = json.loads(self.root('python3', '-B', '-I', '-c', program, STATE, relay_socket or '',
+                                     SINK_UNIT, FOUNDER_UNIT, RELAY_UNIT))
+        return dict(units_active=value['active'], state_remaining=value['state'],
+                    relay_socket_remaining=value['relay'])
 
 
 class ExchangeRefused(OnboardingError):
@@ -907,8 +990,11 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
     # An operator-bound Gateway target: its live descriptor must name the bound
     # conversation; its list cursor before any send bounds what counts as ours.
     gateway = {}
+    sent_texts = texts(target)
     for body in bodies:
         if routed(target, body.role):
+            if 'relay' in target:
+                timed('echo_relay_' + body.role, lambda body=body: body.start_relay(target))
             baseline = timed('echo_target_' + body.role, lambda body=body: body.gateway(target, 'baseline'))
             check_descriptor(target, baseline.get('descriptor'))
             gateway[body.role] = baseline
@@ -965,7 +1051,7 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
     legs = []
     for sender, recipient in ((founder, entrant), (entrant, founder)):
         sent = sender.run(SEND, sender.socket, sender.application,
-                          input_data=json.dumps(dict(text=TEXTS[sender.role], wait=240, keys=keys)), timeout=300)
+                          input_data=json.dumps(dict(text=sent_texts[sender.role], wait=240, keys=keys)), timeout=300)
         [leg] = sent['recipients']
         tick = time.monotonic()
         read = recipient.run(READ, recipient.socket, recipient.application)
@@ -976,7 +1062,7 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
             receipt_verified=leg['receipt_verified'], mailbox_seq=(leg['receipt'] or {}).get('receipt', {}).get('mailbox_seq'),
             attempts=leg['attempts'], echo=sent['echo'], delivery_seconds=sent['delivery_seconds'],
             read_seconds=time.monotonic() - tick,
-            read_by_recipient=len(mine) == 1 and mine[0]['text'] == TEXTS[sender.role]
+            read_by_recipient=len(mine) == 1 and mine[0]['text'] == sent_texts[sender.role]
                 and mine[0]['author'] == who[sender.role]['being_ref'] and mine[0]['tomado'] is True))
     after = {body.role: body.status(tribe_ref) for body in bodies}
     echoes = {}
@@ -984,8 +1070,8 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
         if body.role in gateway:
             [leg] = [leg for leg in legs if leg['sender'] == body.role]
             observed = timed('echo_receipt_' + body.role, lambda body=body: body.gateway(
-                target, 'observe', cursor=gateway[body.role]['cursor'], suffix='\n\n' + TEXTS[body.role]))
-            echoes[body.role] = gateway_echo(gateway[body.role], observed, TEXTS[body.role],
+                target, 'observe', cursor=gateway[body.role]['cursor'], suffix='\n\n' + sent_texts[body.role]))
+            echoes[body.role] = gateway_echo(gateway[body.role], observed, sent_texts[body.role],
                                              (leg['echo'] or {}).get('state'))
             being_seed._write(exchange / ('echo-' + body.role + '.json'), dict(gateway=echoes[body.role]))
             continue
@@ -1042,11 +1128,13 @@ def _exchange(root: Path, tribe_ref: str, bodies: list, timed, timings: dict, st
 
 
 def retire(root: Path, fixture) -> dict:
-    """Stop the echo sinks, remove their state, read back absence."""
+    """Stop the echo sinks and any guest relay, remove their state, read back absence."""
     result = {}
+    target = (getattr(fixture, 'exchange', None) or {}).get('echo_target')
     for body in _bodies(root, fixture):
+        relay = target['socket'] if target and 'relay' in target and routed(target, body.role) else None
         try:
-            result[body.role] = body.retire()
+            result[body.role] = body.retire(relay)
         except (OnboardingError, ValueError, RuntimeError):
             # The VM itself retires next; an absent body has nothing left.
             result[body.role] = dict(units_active=[], state_remaining=False, body_unavailable=True)

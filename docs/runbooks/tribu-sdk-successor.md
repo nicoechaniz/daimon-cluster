@@ -103,8 +103,9 @@ For an admitted native body, prepare the immutable replacement code/SDK, retaini
 the existing source config and SDK home, then select its protected native profile
 through scoped Matrix maintenance. The H8 host retains a new deterministic start
 linked to the completed predecessor. Exact retries resume that record; unfinished
-or degraded predecessors, changed identity/manifest/config/home and non-native
-transitions remain refused. The same singleton admission, registry, parent-death
+or degraded predecessors and changed identity/manifest/config/home remain
+refused. For a completed standalone start, use the scoped adoption below.
+The same singleton admission, registry, parent-death
 fencing and actual PID/SDK readiness checks still govern startup. The original
 start/audit remains intact; no re-enrollment, key, model or native-session change
 is implied. Published code and prepared SDKs are not receiving acceptance.
@@ -2437,15 +2438,18 @@ redacted. Inspect the underlying category before retrying a publication phase.
 ### Standalone Matrix bodies
 
 Use the existing Source group owner writer for a standalone body. Bind the
-Source profile to that body's runtime and custody, with its outputs directory
-set to the same runtime root. Apply the already-authorized signed membership
-and the ordinary application, visibility and selection operations while the
-runtime writer is safely quiescent. The resulting selector must be at
-`tribe/selection.json` under that runtime. Another body's client, application or
-visibility installation cannot substitute for this body's own publication.
+Source profile to that body's runtime and custody. Select a separate, absolute,
+owner-private outputs directory outside the Matrix runtime. The native SDK
+requires the new group application to live outside the runtime tree. Apply the
+already-authorized membership and the ordinary application, visibility and
+selection operations while the runtime writer is safely quiescent. The
+resulting selector lives at `tribe/selection.json` inside the Source outputs.
+Another body's client, application or visibility installation cannot
+substitute for this body's own publication.
 
-After the signed group is prepared, explicitly select `--with-tribe` on the
-existing `clusterctl.rebirth_host` unit at a safe receiving transition.
+After the signed group is prepared, pass `--tribe-root` with the absolute path
+to the Source outputs' `tribe` directory on the existing
+`clusterctl.rebirth_host` unit at a safe receiving transition.
 The launcher verifies the signed selection before advancing start. The child
 checks it again under the same native writer lock, loads the selected
 relationship authorities, and adds the group view alongside the base view.
@@ -2457,3 +2461,22 @@ The ordinary messaging attachment must point to this body's own signed app
 client and `tribe.sock`. Select its generated body-local `connection.json`
 as Portability's messaging input. Qualify its catalog and the `tribe` channel
 without sending, and keep receipt, delivery and model use as separate facts.
+
+If another receiver requires a qualified reader proof, select the prepared
+`--native-source-profile` on the Rebirth launcher during a scoped transition.
+It must reference the same installed body and use its existing custody, native
+visibility and Source outputs. A completed standalone start is retained as the
+predecessor of the qualified Source start. Set `group_socket_at_runtime: true`
+in the owner-private Source configuration when existing consumers already
+connect to the standalone runtime's `tribe.sock`. The signed selector and
+application remain in the Source outputs directory. Without this option,
+the listener stays in Source outputs. Confirm the ordinary private listener
+and the selected group listener both start.
+
+If the qualified start failed before recording a runtime or logical
+observation, the exact preceding standalone selection can be restarted using
+`--recover-native-start <failed-operation-id>`. Keep the original standalone
+options and remove the candidate Source option for that recovery. The journal
+retains the failed attempt and admits recovery only for the original same-body
+selection. After a start has been observed, resolve any later issue through
+the qualified Source maintenance path.

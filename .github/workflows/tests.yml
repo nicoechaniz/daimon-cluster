@@ -622,7 +622,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: AlterMundi/daimon-matrix
-          ref: 5cab7136103817bb5eca399c4c8e144b37dc521a
+          ref: 3608167e8e97a002b1a1d7c2e58cf15c9844c753
           path: matrix-source
           fetch-depth: 0
           persist-credentials: false
@@ -638,7 +638,7 @@ jobs:
           done
           docker version
           test "$(git -C matrix-source rev-parse HEAD)" = \
-            5cab7136103817bb5eca399c4c8e144b37dc521a
+            3608167e8e97a002b1a1d7c2e58cf15c9844c753
       - name: Prove isolated recovery roles and read-only snapshot restore
         env:
           DAIMON_RUN_DOCKER_RECOVERY_TESTS: "1"

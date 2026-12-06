@@ -6,8 +6,10 @@ explicitly enrolled holder client and the concrete child process.
 """
 from __future__ import annotations
 
+import json
 import random
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -62,15 +64,20 @@ def renewal_retry_delay(failures: int, *, cap_s: float, draw: float) -> float:
 def renewal_attempt_timeout(failures: int, *, base_s: float, budget_s: float) -> float | None:
     """Per-round-trip bound for the next renew attempt.
 
-    The first attempt keeps the client's ordinary bound. Each retry doubles it,
-    but both round trips (position + CAS) must still fit the remaining budget
-    before the local hard-kill fence, so a slow authority gets more time while a
-    lost connection is still observed quickly and the lease is never extended.
+    The first attempt keeps the client's ordinary bound so a lost connection is
+    observed quickly. A retry after a transient failure gets the longest bound
+    that still fits both round trips (position + CAS) before the local
+    hard-kill fence: a slow but live authority can answer while the body keeps
+    serving on its still-valid lease, and the lease is never extended locally.
     """
     if failures <= 0:
         return None
-    escalated = base_s * 2 ** failures
-    return max(base_s, min(escalated, (budget_s - _RETRY_MARGIN_S) / 2, 30.0))
+    return max(base_s, min((budget_s - _RETRY_MARGIN_S) / 2, 30.0))
+
+
+# Renew once a tenth of the confirmed lease has elapsed, leaving most of the
+# lease (up to the hard-kill fence at three quarters) for transient retries.
+_RENEW_AFTER_FRACTION = 0.1
 
 
 def renewal_failure_diagnostic(value: Any) -> dict[str, Any] | None:
@@ -114,6 +121,19 @@ def _renewal_failure(error: AdmissionError, elapsed_s: float) -> dict[str, Any]:
             and isinstance(action, str) and action in _RENEWAL_ACTIONS):
         result.update(phase=phase, action=action)
     return result
+
+def _report_retry(failure: dict[str, Any] | None, failures: int) -> None:
+    """Make a retried transient renewal failure visible without stopping the body."""
+    frame = renewal_failure_diagnostic(failure)
+    if frame is None:
+        return
+    try:
+        print(json.dumps({**frame, 'schema': 'cluster-admission-renewal-retry/v1',
+                          'consecutive_failures': min(failures, 1000)}),
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
 
 def _terminate_without_consuming_output(process: subprocess.Popen[bytes]) -> None:
     """Revoke execution immediately while leaving pipes to the owning caller."""
@@ -263,7 +283,7 @@ class AdmissionSupervisor:
                         self._shutdown_signal_sent.set()
                         continue
                 with self._condition:
-                    renew_at = self._lease_deadline - self.ttl_s * 3 / 4
+                    renew_at = self._lease_deadline - self.ttl_s * (1 - _RENEW_AFTER_FRACTION)
                 interval = max(
                     0.01,
                     min(0.25, renew_at - time.monotonic()),
@@ -317,6 +337,8 @@ class AdmissionSupervisor:
                                 max(0.0, remaining - minimum),
                             )
                             retry = remaining - delay > minimum
+                        if retry:
+                            _report_retry(self._renewal_failure, renewal_failures)
                         if retry and delay > 0:
                             self._condition.wait(timeout=delay)
                     if retry:

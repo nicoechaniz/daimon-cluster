@@ -33,6 +33,8 @@ MAX_FRAME = 1024 * 1024
 # Real receiving histories can take longer than five seconds to authenticate.
 # Readiness still requires the actual native READY pipe under current admission.
 READY_TIMEOUT_S = STARTUP_TIMEOUT_S
+# EX_TEMPFAIL: a graceful stop so the next start renews due local profiles.
+RENEWAL_RESTART_EXIT = 75
 
 
 def serve(target, profile: dict, *, receive_only=False, visibility_installation=None, messaging_application=None,
@@ -51,13 +53,24 @@ def serve(target, profile: dict, *, receive_only=False, visibility_installation=
     # Persisted authority enrollment survives service/profile expiry. Probe its
     # binding first instead of trying an expired enrollment on every restart.
     holder.ensure_enrolled(profile, enroll=True)
+    # Body-owned maintenance while the runtime is still stopped: renew local
+    # operator profiles that are expired or inside their renewal window.
+    from . import profile_renewal
+    package = getattr(target, 'package', None)
+    runtime_root = package / 'runtime' if isinstance(package, Path) else None
+    renewal_state = target.root / 'profile-renewal.json' if runtime_root else None
+    if runtime_root:
+        profile_renewal.maintain(runtime_root, target._reader, renewal_state)
     owned = AdmittedDaemon(target,client)
     stopping = threading.Event()
+    renewal_due = threading.Event()
     def request_stop(_number,_frame):
         stopping.set()
     signal.signal(signal.SIGTERM,request_stop)
     signal.signal(signal.SIGINT,request_stop)
     started = False
+    monitor = (profile_renewal.Monitor(runtime_root, renewal_state, renewal_due.set)
+               if runtime_root else None)
     try:
         owned.start(receive_only=receive_only,visibility_installation=visibility_installation,
                     messaging_application=messaging_application, expected_initial_context=expected_initial_context)
@@ -65,16 +78,28 @@ def serve(target, profile: dict, *, receive_only=False, visibility_installation=
         if ready_descriptor is not None:
             os.write(ready_descriptor,b'READY\n')
             os.close(ready_descriptor)
-        while not stopping.wait(0.25) and owned.process.poll() is None:
+        if monitor is not None:
+            monitor.start()
+        while (not stopping.wait(0.25) and not renewal_due.is_set()
+               and owned.process.poll() is None):
             pass
-        return 0 if stopping.is_set() else 1
+        if stopping.is_set():
+            return 0
+        if renewal_due.is_set():
+            # Stop gracefully and let the service manager start again; the
+            # start path above renews before the runtime is loaded.
+            return RENEWAL_RESTART_EXIT
+        return 1
     finally:
+        if monitor is not None:
+            monitor.stop()
         try:
             owned.close()
         finally:
             if started:
                 report_runtime_exit(owned.supervisor.termination_reason,
-                    owned.process.returncode, requested_stop=stopping.is_set(),
+                    owned.process.returncode,
+                    requested_stop=stopping.is_set() or renewal_due.is_set(),
                     renewal_failure=owned.supervisor.renewal_failure)
 
 

@@ -311,6 +311,8 @@ jobs:
           python -m ruff check
           clusterctl/admission.py
           clusterctl/admission_supervisor.py
+          clusterctl/profile_renewal.py
+          tests/test_profile_renewal.py
           clusterctl/audit.py
           clusterctl/adapters.py
           clusterctl/cli.py

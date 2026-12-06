@@ -36,6 +36,7 @@ def test_source_cli_observation_passes_one_deadline_to_the_reader(tmp_path, monk
     monkeypatch.setattr(onboarding_source.time, 'monotonic_ns', lambda: now)
     config = tmp_path / 'source.json'
     config.write_text('{}')
+    config.chmod(0o600)
 
     class ObservedSource:
         def __init__(self, *args, **kwargs):

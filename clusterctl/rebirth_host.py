@@ -581,7 +581,7 @@ def launch_rebirth_host(
                 and registered["current_incarnation_id"] is None
                 and native_selection is None
                 and visibility_installation is None
-                and not with_tribe
+                and tribe_root is None
             ):
                 try:
                     provision_descriptor, password_descriptor = password_descriptor, -1

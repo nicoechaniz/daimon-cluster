@@ -679,3 +679,62 @@ def test_receive_only_group_reads_verified_application_without_visibility(group_
         send_id=str(uuid.uuid4()), thread_id=str(uuid.uuid4()), text='Closed native fixture')))
     assert outgoing['ok'] is False, outgoing
     assert not visibility.exists()
+
+
+def test_v4_group_accepts_only_an_exact_verified_descendant_of_the_approved_peer(tmp_path):
+    """A rebuilt v4 tribe pins no peer authorities (specs/tribe-membership.md).
+
+    An archived pair's approved peer may since have advanced; the runtime's own
+    adopted row is accepted only as that peer's exact verified descendant.
+    """
+    from daimon_matrix.keystore import EncryptedKeystore
+    from daimon_matrix.operator_messaging import known_peer_successor
+    from daimon_matrix.operator_rebirth import (
+        AUTHORITY_SCHEMA, apply_activation_to_runtime_bundle, authority_from_runtime_bundle,
+        authorize_enrollment_request, create_enrollment_request,
+    )
+    from clusterctl.onboarding_peer import _known_peer_descendant
+
+    location = tmp_path / 'peer'
+    location.mkdir(mode=0o700)
+    ceremony, plan, target = receiving(location)
+    target.activate(ceremony.authorize_target(plan, target.prepare()))
+    target.apply_credential(ceremony.authorize_credential(plan, target.credential_request()))
+    bundle = target.document_bundle()
+    fields = ('manifest', 'control_artifacts', 'control_head', 'credentials', 'incarnations')
+    known = dict(**{key: bundle[key] for key in fields}, authority_history=bundle['authority_history'],
+        ledger_filename='peer-' + str(uuid.uuid4()) + '.sqlite')
+    # The approved peer genuinely advances: it enrolls a sibling body.
+    base = authority_from_runtime_bundle(bundle)
+    custody = target.home.parent / 'custody' / digest(target.plan)
+    contents = EncryptedKeystore(custody / 'root/holder.json').open(
+        lambda: bytearray((custody / 'root.unlock').read_bytes()))
+    now = time.time_ns() // 1_000_000
+    request = create_enrollment_request(base, signing_seed=os.urandom(32),
+        encryption_private=os.urandom(32), transport_seed=os.urandom(32),
+        body_ref='codex:test:sibling', embodiment_id='embodiment:' + str(uuid.uuid4()),
+        incarnation_id='incarnation:' + str(uuid.uuid4()), principal_id='sibling@test',
+        created_at_ms=now, expires_at_ms=now + 60000, nonce=os.urandom(32))
+    activation = authorize_enrollment_request(request, base,
+        root_seeds=tuple(contents.secrets.values()), issued_at_ms=now)
+    advanced = apply_activation_to_runtime_bundle(bundle, activation, base,
+        target_endpoint='http://127.0.0.1:45999/dm-peer/v1')
+    adopted, _ = known_peer_successor(known,
+        dict(schema=AUTHORITY_SCHEMA, **{key: advanced[key] for key in fields}), advanced['authority_history'])
+    assert adopted['manifest'] != known['manifest']
+    assert _known_peer_descendant(known, adopted)
+    assert _known_peer_descendant(known, known)
+    # Anything that is not exactly that descendant is refused.
+    forged = copy.deepcopy(adopted)
+    forged['ledger_filename'] = known['ledger_filename']
+    assert not _known_peer_descendant(known, forged)
+    truncated = copy.deepcopy(adopted)
+    truncated['authority_history'] = known['authority_history']
+    assert not _known_peer_descendant(known, truncated)
+    extra = dict(adopted, note='unexpected')
+    assert not _known_peer_descendant(known, extra)
+    altered = copy.deepcopy(adopted)
+    altered['manifest']['revision'] += 1
+    assert not _known_peer_descendant(known, altered)
+    # A predecessor is never a descendant of its successor.
+    assert not _known_peer_descendant(adopted, known)

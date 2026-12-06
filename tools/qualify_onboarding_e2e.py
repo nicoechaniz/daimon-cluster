@@ -674,7 +674,7 @@ class DisposableBackend:
                    and not actual.get('bridge_remaining') and not actual.get('firewall_table_remaining')
                    and not actual.get('test_authority_keys_remaining')
                    and all(not row['units_active'] and not row['state_remaining']
-                           for row in actual.get('exchange', {}).values()))
+                           and not row.get('relay_socket_remaining') for row in actual.get('exchange', {}).values()))
         return dict(state='retired' if retired else 'incomplete', remaining_owned=len(remaining), **actual,
                     elapsed_seconds=time.monotonic() - started, hands_on_seconds=hands_on)
 

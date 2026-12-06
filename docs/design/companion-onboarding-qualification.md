@@ -381,6 +381,25 @@ receiver from its peers' publications, and no group application.
   receipt and Matrix recorded it `published` (the target acknowledged its
   confirmation). Neither proves that the human read it. The qualifier does not
   create, restart or retire the operator's socket or Gateway.
+- **Relay to a host Gateway (optional).** A guest has no path to a host
+  socket, so the binding may add `relay: {"kind": "vsock", "port": PORT}`
+  (the socket must then be under the agent's home). In each routed guest the
+  run serves the bound socket itself, as the body's user in a transient unit
+  (`qualify-echo-relay`), and pipes every connection over vsock to that host
+  port; retirement stops the unit and reads back the socket's absence. On the
+  host the operator runs `python3 -m tools.qualify_echo_relay --upstream
+  OWNER_SOCKET --port PORT --incus-project PROJECT --journal JOURNAL` as the
+  owner of the conversation's control socket. It admits only connections from
+  the selected `qualify-*` project's VMs (their vsock CIDs, read from Incus at
+  each connection) and forwards only `status`, `completion-status`, `list`
+  (items reduced to their positions; a preview passes only when it carries the
+  test label, so no other conversation content reaches the guest), `commit`
+  of a single-part publication carrying the label (at most `--max-commits`,
+  default two, distinct publications), and `confirm`/`inspect` of this run's
+  publications. Anything else is refused before the owner socket. Its journal
+  records operation, peer CID, publication identity and outcome, never content.
+  With a Gateway target both messages carry the label `[PRUEBA e2e onboarding]`,
+  so each echo says it is a test.
 
 Founder to new being, then new being to founder: each tribe send is delivered
 once to the other being's home mailbox and returns its signed `entregado`

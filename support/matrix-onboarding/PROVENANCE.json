@@ -1,6 +1,6 @@
 {
   "commit": "63968130294c4db6eac51a94800a837f2c10bad5",
-  "installed_sdk_commit": "dd286d08b19ad9fb373da725680df020cc460f3e",
+  "installed_sdk_commit": "6e51324b6b81baa14a6404cad6d058f6796281f6",
   "path": "tools/chat_link.py",
   "purpose": "Explicitly directed legacy peer ceremony. Upstream origin is retained; the qualified receiving copy includes maintained runtime compatibility extensions. It is not the Tribe group onboarding default.",
   "repository": "https://github.com/AlterMundi/daimon-matrix",

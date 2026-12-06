@@ -27,7 +27,7 @@ from . import being_seed, onboarding_release
 from .onboarding import OnboardingError, digest, private_directory
 
 SCHEMA = "cluster-onboarding-sdk/v1"
-MATRIX_COMMIT = "dd286d08b19ad9fb373da725680df020cc460f3e"
+MATRIX_COMMIT = "6e51324b6b81baa14a6404cad6d058f6796281f6"
 # The immutable original receiving plan's SDK: every admitted body's approved
 # base still carries it, and successors verify that base against it.
 PREVIOUS_MATRIX_COMMIT = "196ec7219f954cf4e514a1f61ae72eb3451d851e"

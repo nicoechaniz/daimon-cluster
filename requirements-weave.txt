@@ -1,3 +1,3 @@
-daimon-matrix @ git+https://github.com/AlterMundi/daimon-matrix.git@dd286d08b19ad9fb373da725680df020cc460f3e
+daimon-matrix @ git+https://github.com/AlterMundi/daimon-matrix.git@6e51324b6b81baa14a6404cad6d058f6796281f6
 PyYAML==6.0.3
 cryptography==50.0.0

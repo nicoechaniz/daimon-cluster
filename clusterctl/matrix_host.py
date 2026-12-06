@@ -31,12 +31,13 @@ from typing import Any
 from .embodiments import Registry, RegistryError
 from .fences import FenceError, ResourceFenceStore
 
-MATRIX_CONTRACT_COMMIT = "3608167e8e97a002b1a1d7c2e58cf15c9844c753"
+MATRIX_CONTRACT_COMMIT = "dd286d08b19ad9fb373da725680df020cc460f3e"
 
 # Both releases satisfy the same Cluster wire contract. The second includes
 # the owner-signed native visibility installation for a private sibling pair.
 _MATRIX_CONTRACT_COMPATIBLE_COMMITS = frozenset((
     MATRIX_CONTRACT_COMMIT,
+    "3608167e8e97a002b1a1d7c2e58cf15c9844c753",
     "5cab7136103817bb5eca399c4c8e144b37dc521a",
     "bc418a809a2030b3a6d2160c78640e3a7c3c6e8e",
     "017e5516992cb500387e933067e38ace255558f6",

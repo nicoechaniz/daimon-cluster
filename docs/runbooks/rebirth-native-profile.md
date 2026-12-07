@@ -143,3 +143,25 @@ the `profile_renewal` backoff state in `<state-dir>/profile-renewal/`; a body
 whose SDK lacks the renewal command starts unchanged and logs `unsupported`.
 The parent must also include `clusterctl/profile_renewal.py`, and the selected
 code must carry an SDK that provides `renew-due-profiles`.
+
+A matrix-host body (no native profile) starts the same way with
+`--renewal-sdk-profile` instead of `--native-source-profile`, plus its own
+`--admission-body-observer` and `--visibility-installation` arguments. The
+renewal SDK profile is an owner-only canonical `cluster-renewal-sdk-profile/v1`
+document naming `code`, `code_digest` and the `home` of that code's installed
+qualified SDK; it is checked like a native profile. The password descriptor
+must be a regular file and is read in place with `pread`, so the runtime child
+still reads it from the start. Before the SDK runs, the parent creates the
+keystore's empty `.custody.json.lock` in a stopped tree that never had one,
+because the renewal compares the exact file inventory.
+
+A visibility installation is signed over the exact runtime bundle digest, so a
+published renewal makes the next signed start refuse it. After the renewal step
+every start runs `clusterctl/renewal_visibility.py` with the SDK that verifies
+the installation (the selected SDK for a native body, the parent's Matrix
+package for a matrix-host body). It re-attests the installation with the
+body's own key only when the installation names the bundle that a published
+automatic renewal replaced, then loads the runtime with it exactly as the start
+does. Any other mismatch is logged as `unrelated` and left for the start to
+refuse. The parent must ship `renewal_visibility.py` beside
+`rebirth_renewal.py`.

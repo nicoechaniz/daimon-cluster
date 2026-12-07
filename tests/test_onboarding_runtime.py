@@ -972,3 +972,89 @@ def test_realm_retains_exact_admitted_surface_and_partial_measurements(monkeypat
     assert realm['resource_state'] == 'partial'
     assert len(count) >= 3
     assert '/proc' not in json.dumps(realm) and 'machine' not in json.dumps(realm)
+
+
+def _late_commit_client(script):
+    """Fake signed client replaying a scripted sequence of renew outcomes.
+
+    'uncertain' loses the CAS response after the request was sent (the
+    authority may still commit it), 'uncertain-position' loses the position
+    read before any CAS, 'stale' is the authority's signed stale-position
+    refusal and 'ok' renews.
+    """
+    from clusterctl.admission import AdmissionConflict, AdmissionUnavailable
+
+    class Client:
+        timeout_s = 0.05
+        session_id = 'synthetic-session'
+
+        def __init__(self):
+            self.outcomes = list(script)
+            self.attempts = 0
+            self.renewed = 0
+            self.released = False
+
+        def renew(self, *, ttl_s, roundtrip_timeout_s=None):
+            self.attempts += 1
+            outcome = self.outcomes.pop(0) if self.outcomes else 'ok'
+            if outcome in {'uncertain', 'uncertain-position'}:
+                error = AdmissionUnavailable('admission round-trip deadline expired')
+                error.phase = 'receive'
+                error.action = 'renew' if outcome == 'uncertain' else 'position'
+                raise error
+            if outcome == 'stale':
+                raise AdmissionConflict('resource fence expected position is stale')
+            self.renewed += 1
+            return {'renewed': self.renewed}
+
+        def release(self):
+            self.released = True
+
+    return Client()
+
+
+def test_stale_position_after_own_uncertain_renew_is_retried_with_fresh_position():
+    # Observed: a renew CAS whose response timed out committed late, after the
+    # retry had read its position, so the retry was refused as stale and the
+    # body was stopped although its own session still held the lease.
+    client = _late_commit_client(['uncertain', 'stale', 'ok'])
+    process, supervisor = _supervised(client, 4, elapsed_s=0.5)
+    try:
+        supervisor.start()
+        with supervisor._condition:
+            assert supervisor._condition.wait_for(lambda: client.renewed >= 1, timeout=4)
+        assert process.poll() is None
+        assert supervisor.termination_reason is None
+        assert supervisor.renewal_failure is None
+        assert client.attempts >= 3
+    finally:
+        supervisor.request_shutdown()
+        process.kill()
+        process.wait(timeout=3)
+        supervisor.thread.join(timeout=5)
+    assert client.released
+
+
+@pytest.mark.parametrize('script', [
+    ['stale'],
+    ['uncertain-position', 'stale'],
+    ['uncertain', 'stale', 'stale', 'stale'],
+])
+def test_stale_position_without_own_uncertain_renew_still_stops(script):
+    client = _late_commit_client(script)
+    process, supervisor = _supervised(client, 4, elapsed_s=0.5)
+    deadline = supervisor._lease_deadline
+    try:
+        supervisor.start()
+        process.wait(timeout=5)
+        supervisor.thread.join(timeout=5)
+        assert process.returncode == -9
+        assert supervisor.termination_reason == 'admission-renew-failed'
+        assert supervisor.renewal_failure['code'] == 'fence-position-stale'
+        assert client.attempts == len(script) and client.renewed == 0
+        assert supervisor._lease_deadline == deadline
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+    assert client.released

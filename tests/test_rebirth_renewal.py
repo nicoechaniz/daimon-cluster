@@ -3,10 +3,11 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
-from clusterctl import profile_renewal, rebirth_host, rebirth_renewal
+from clusterctl import profile_renewal, rebirth_host, rebirth_renewal, renewal_visibility
 
 DAY = 24 * 60 * 60 * 1000
 
@@ -161,3 +162,199 @@ def test_failed_runtime_still_reports_failure(monkeypatch, capsys):
     _launch(monkeypatch, process, None)
     assert rebirth_renewal.main(ARGS) == 1
     assert 'rebirth_host_process_failed' in capsys.readouterr().err
+
+
+HOST_ARGS = ['--state-dir', '/s', '--embodiment-id', 'embodiment:x', '--password-fd', '9',
+             '--renewal-sdk-profile', '/r.json', '--admission-body-observer',
+             '--visibility-installation', '/v/installation.json']
+
+
+def _host_source(tmp_path, visibility=None):
+    source = _source(tmp_path)
+    descriptor = os.open(source.pop('password_file'), os.O_RDONLY)
+    return {**source, 'password_fd': descriptor, 'visibility': visibility, 'visibility_sdk': 'parent'}
+
+
+def test_host_password_is_read_in_place_for_the_runtime_child(tmp_path):
+    source = _host_source(tmp_path)
+    try:
+        read = rebirth_renewal.password_reader(source)
+        assert read() == b'q' * 48 and read() == b'q' * 48
+        # The runtime child still reads the whole password from the same descriptor.
+        assert os.read(source['password_fd'], 4097) == b'q' * 48
+    finally:
+        os.close(source['password_fd'])
+
+
+def test_host_resolution_requires_a_regular_password_file(monkeypatch, tmp_path):
+    root = tmp_path / 'matrix' / ('b' * 32)
+    root.mkdir(parents=True)
+    (root / 'runtime.json').write_text('{}')
+    profile = tmp_path / 'renewal-sdk.json'
+    from clusterctl.rebirth import canonical_bytes
+    profile.write_bytes(canonical_bytes({'schema': rebirth_renewal.SDK_PROFILE_SCHEMA, 'code': '/c',
+                                         'code_digest': '0' * 64, 'home': '/h'}))
+    profile.chmod(0o600)
+    password = tmp_path / 'password'
+    password.write_bytes(b'q' * 48)
+    password.chmod(0o600)
+    from clusterctl import matrix_host
+    monkeypatch.setattr(matrix_host, 'matrix_root', lambda *a: root)
+    monkeypatch.setattr(rebirth_renewal, '_selected_sdk', lambda value: {'venv': tmp_path / 'v',
+                        'imports': tmp_path / 'i', 'code': Path(value['code'])})
+    descriptor = os.open(password, os.O_RDONLY)
+    read_end, write_end = os.pipe()
+    try:
+        source = rebirth_renewal.resolve_host(tmp_path, 'embodiment:x', profile, descriptor,
+                                              Path('/v/installation.json'))
+        assert source['runtime_root'] == root and source['password_fd'] == descriptor
+        assert source['visibility'] == Path('/v/installation.json') and source['visibility_sdk'] == 'parent'
+        with pytest.raises(rebirth_renewal.RenewalSourceError):
+            rebirth_renewal.resolve_host(tmp_path, 'embodiment:x', profile, read_end)
+        with pytest.raises(rebirth_renewal.RenewalSourceError):
+            rebirth_renewal.resolve_host(tmp_path, 'embodiment:x', profile, descriptor, Path('relative.json'))
+    finally:
+        for fd in (descriptor, read_end, write_end):
+            os.close(fd)
+
+
+def test_renewal_creates_the_missing_custody_lock_before_the_sdk_runs(tmp_path):
+    source = _source(tmp_path)
+    lock = source['runtime_root'] / rebirth_renewal.CUSTODY_LOCK
+
+    def run(command, **options):
+        assert lock.is_file() and lock.stat().st_size == 0 and lock.stat().st_mode & 0o077 == 0
+        return subprocess.CompletedProcess(command, 0, json.dumps({'state': 'renewed'}).encode(), b'')
+
+    renew = rebirth_renewal.sdk_renewal(source, run=run)
+    assert renew(source=source['runtime_root'], password=b'q' * 48, externally_quiesced=True)['state'] == 'renewed'
+    assert rebirth_renewal.ensure_custody_lock(source['runtime_root']) is False
+
+
+def test_visibility_helper_runs_with_the_sdk_that_verifies_the_installation(tmp_path, monkeypatch):
+    source = {**_source(tmp_path), 'visibility_sdk': 'selected'}
+    command = rebirth_renewal.visibility_command(source, ['--source', 'x'])
+    assert command[:5] == [str(source['venv'] / 'bin/python'), '-B', '-I', '-S', '-c']
+    assert command[6:10] == [str(source['venv']), str(source['imports']), str(source['code']),
+                             str(rebirth_renewal.VISIBILITY_HELPER)]
+    assert rebirth_renewal.VISIBILITY_HELPER.is_file()
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(['/parent', '/parent/matrix-sdk', 'relative']))
+    command = rebirth_renewal.visibility_command({**source, 'visibility_sdk': 'parent'}, ['--source', 'x'])
+    assert command[1:4] == ['-B', '-I', '-c']
+    assert json.loads(command[5]) == ['/parent', '/parent/matrix-sdk']
+    assert command[6:] == [str(rebirth_renewal.VISIBILITY_HELPER), '--source', 'x']
+
+
+def _visibility_run(seen, code, outcome):
+    def run(command, **options):
+        fd = int(command[command.index('--password-fd') + 1])
+        assert options['pass_fds'] == (fd,)
+        assert not any('q' * 48 in part for part in command)
+        seen['password'] = os.read(fd, 4097)
+        seen['installation'] = command[command.index('--installation') + 1]
+        return subprocess.CompletedProcess(command, code, json.dumps(outcome).encode() + b'\n', b'')
+    return run
+
+
+def test_reconcile_reissues_through_a_password_pipe(tmp_path, capsys):
+    source = _host_source(tmp_path, visibility=tmp_path / 'installation.json')
+    seen = {}
+    try:
+        result = rebirth_renewal.reconcile_visibility(source, run=_visibility_run(
+            seen, 0, {'state': 'reissued', 'reissued': True, 'installation_generation': 6}))
+    finally:
+        os.close(source['password_fd'])
+    assert result == {'state': 'reissued', 'installation_generation': 6}
+    assert seen == {'password': b'q' * 48, 'installation': str(tmp_path / 'installation.json')}
+    assert '"reissued"' in capsys.readouterr().err
+
+
+def test_reconcile_reports_unrelated_and_failed_installations(tmp_path, capsys):
+    source = _host_source(tmp_path, visibility=tmp_path / 'installation.json')
+    try:
+        assert rebirth_renewal.reconcile_visibility(source, run=_visibility_run(
+            {}, rebirth_renewal.VISIBILITY_UNRELATED_EXIT, {'state': 'unrelated'})) == {'state': 'unrelated'}
+        assert rebirth_renewal.reconcile_visibility(source, run=_visibility_run(
+            {}, 1, {'state': 'failed', 'error': 'egress_installation_invalid'})) == {
+                'state': 'failed', 'error': 'egress_installation_invalid'}
+        assert rebirth_renewal.reconcile_visibility(source, run=_visibility_run(
+            {}, 1, {'state': 'failed', 'error': '/private/path'}))['error'] == 'renewal_visibility_rejected'
+        assert rebirth_renewal.reconcile_visibility(source, run=_visibility_run(
+            {}, 0, {'state': 'current'})) == {'state': 'current'}
+    finally:
+        os.close(source['password_fd'])
+    assert '/private/path' not in capsys.readouterr().err
+    assert rebirth_renewal.reconcile_visibility({'visibility': None}) == {'state': 'none'}
+
+
+def test_matrix_host_start_keeps_its_observer_and_visibility(monkeypatch, capsys):
+    process = _Process(code=0)
+    process.stopped.set()
+    seen = {}
+    monkeypatch.setattr(rebirth_renewal, 'prestart', lambda *a: pytest.fail('native'))
+    monkeypatch.setattr(rebirth_renewal, 'prestart_host', lambda *a: seen.setdefault('prestart', a) and None)
+
+    def launch(*args, **options):
+        seen['options'] = options
+        return process, {'ok': True}
+
+    monkeypatch.setattr(rebirth_host, 'launch_rebirth_host', launch)
+    monkeypatch.setattr(rebirth_host, 'wait_rebirth_host_shutdown', lambda p: None)
+    monkeypatch.setattr(rebirth_renewal.signal, 'signal', lambda *a: None)
+    assert rebirth_renewal.main(HOST_ARGS) == 0
+    assert seen['prestart'][2:] == (Path('/r.json'), 9, Path('/v/installation.json'))
+    assert seen['options'] == {'admission_body_observer': True,
+                               'visibility_installation': Path('/v/installation.json')}
+
+
+@pytest.mark.parametrize('argv', [
+    ARGS + ['--renewal-sdk-profile', '/r.json'],
+    ARGS + ['--admission-body-observer'],
+    ARGS[:6],
+    HOST_ARGS + ['--recover-native-start', 'op'],
+])
+def test_profile_selection_is_exclusive(argv):
+    with pytest.raises(SystemExit):
+        rebirth_renewal.main(argv)
+
+
+def _renewal_tree(tmp_path, monkeypatch, *, previous, current, installed):
+    monkeypatch.setattr(renewal_visibility, 'digest', lambda value: value['id'])
+    root = tmp_path / 'state' / 'rt'
+    root.mkdir(parents=True)
+    (root / 'runtime.json').write_text(json.dumps({'id': current}))
+    transaction = tmp_path / 'state' / ('.rt' + renewal_visibility.RENEWAL_PREFIX + '1796600000000-0a0b0c0d')
+    (transaction / 'checkpoint').mkdir(parents=True)
+    (transaction / 'checkpoint' / 'runtime.json').write_text(json.dumps({'id': previous}))
+    (transaction / 'published.json').write_text('{}')
+    installation = tmp_path / 'installation.json'
+    installation.write_text(json.dumps({'document': {'application_sha256': installed}}))
+    password = tmp_path / 'password'
+    password.write_bytes(b'q' * 48)
+    return root, installation, os.open(password, os.O_RDONLY)
+
+
+def test_visibility_helper_leaves_a_current_installation(tmp_path, monkeypatch, capsys):
+    root, installation, fd = _renewal_tree(tmp_path, monkeypatch, previous='a', current='b', installed='b')
+    assert renewal_visibility.main(['--source', str(root), '--installation', str(installation),
+                                    '--password-fd', str(fd)]) == 0
+    assert json.loads(capsys.readouterr().out)['state'] == 'current'
+
+
+def test_visibility_helper_refuses_a_mismatch_no_renewal_explains(tmp_path, monkeypatch, capsys):
+    root, installation, fd = _renewal_tree(tmp_path, monkeypatch, previous='a', current='b', installed='z')
+    assert renewal_visibility.main(['--source', str(root), '--installation', str(installation),
+                                    '--password-fd', str(fd)]) == renewal_visibility.UNRELATED_EXIT
+    assert json.loads(capsys.readouterr().out)['state'] == 'unrelated'
+
+
+def test_visibility_helper_traces_the_installation_to_a_published_renewal(tmp_path, monkeypatch):
+    root, installation, fd = _renewal_tree(tmp_path, monkeypatch, previous='a', current='b', installed='a')
+    os.close(fd)
+    assert renewal_visibility.renewed_from(root, 'a')
+    assert not renewal_visibility.renewed_from(root, 'b')
+    for entry in root.parent.iterdir():
+        if entry.name.startswith('.rt'):
+            (entry / 'published.json').unlink()
+    # A staged but never published renewal does not explain the mismatch.
+    assert not renewal_visibility.renewed_from(root, 'a')

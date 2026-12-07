@@ -1,24 +1,36 @@
-"""Body-owned operator-profile renewal for native-profile rebirth bodies.
+"""Body-owned operator-profile renewal for rebirth-host bodies.
 
 A native body (``rebirth_host --native-source-profile``) serves its Matrix runtime
 as a child of the H8 admission parent instead of through
-``onboarding_runtime.serve``, so it never ran the guest renewal path. This entry
-point starts the same body through the public ``rebirth_host`` functions and adds
-the same body maintenance:
+``onboarding_runtime.serve``, so it never ran the guest renewal path. A
+matrix-host body (``rebirth_host`` without a native profile) serves it through
+``clusterctl.matrix_host`` with the parent's pinned Matrix package, which has no
+renewal command either. This entry point starts either body through the public
+``rebirth_host`` functions and adds the same body maintenance:
 
 * before admission, while nothing serves the runtime, due local operator
   profiles are renewed with the body's own selected SDK
   (``daimon_matrix.operator_runtime_upgrade renew-due-profiles``), with the
   retry backoff of :mod:`clusterctl.profile_renewal`;
+* a visibility installation signed over the replaced bundle is re-attested by
+  the body's own key for the renewed bundle (``renewal_visibility``), because
+  the signed start verifies the installation against the exact bundle digest;
 * while it serves, a :class:`profile_renewal.Monitor` asks for the ordinary
   admission-coordinated graceful shutdown when profiles enter their renewal
   window, and the process exits with ``RENEWAL_RESTART_EXIT`` so the service
   manager starts it again and the start renews first.
 
+A native body renews with the SDK of its selected code. A matrix-host body names
+a separately qualified renewal SDK (``--renewal-sdk-profile``); its password
+descriptor is read in place with ``pread``, so the runtime child still reads it
+from the start, and its installation is re-attested with the parent's own Matrix
+package, the one that verifies it at start.
+
 It reads no inbox, sends no peer message, starts no model turn and adds no
 capability. The signed renewal and every integrity check belong to the SDK.
-The password is read from the selected source configuration's owner-only file
-and passed to the SDK only through an inherited pipe, never argv or environment.
+A native body's password is read from the selected source configuration's
+owner-only file. Every password reaches an SDK process only through an inherited
+pipe, never argv or environment.
 Only public ``rebirth_host`` functions are used, so earlier selected parent
 releases can run it unchanged.
 """
@@ -29,6 +41,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -42,9 +55,14 @@ RENEWAL_RESTART_EXIT = 75
 RENEWAL_TIMEOUT_S = 30 * 60
 STATUS_TIMEOUT_S = 120
 MAX_OUTPUT = 64 * 1024
+VISIBILITY_TIMEOUT_S = 10 * 60
 PROFILE_SCHEMA = 'dm.cluster.rebirth-native-profile/v1'
+SDK_PROFILE_SCHEMA = 'cluster-renewal-sdk-profile/v1'
 SOURCE_SCHEMA = 'cluster-onboarding-source/v1'
 SDK_MODULE = 'daimon_matrix.operator_runtime_upgrade'
+VISIBILITY_HELPER = Path(__file__).resolve().with_name('renewal_visibility.py')
+VISIBILITY_UNRELATED_EXIT = 3
+CUSTODY_LOCK = '.custody.json.lock'
 _LAUNCHER = '''import sys,runpy
 sys.prefix = sys.exec_prefix = sys.argv.pop(1)
 imports = sys.argv.pop(1)
@@ -54,6 +72,25 @@ sys.path[:0] = [code, imports]
 sys.dont_write_bytecode = True
 sys.pycache_prefix = imports + '/.disabled-bytecode'
 runpy.run_module(module, run_name='__main__', alter_sys=True)
+'''
+# The same bootstrap for one standalone script that imports only the SDK.
+_SCRIPT_LAUNCHER = '''import sys,runpy
+sys.prefix = sys.exec_prefix = sys.argv.pop(1)
+imports = sys.argv.pop(1)
+code = sys.argv.pop(1)
+script = sys.argv.pop(1)
+sys.path[:0] = [code, imports]
+sys.dont_write_bytecode = True
+sys.pycache_prefix = imports + '/.disabled-bytecode'
+runpy.run_path(script, run_name='__main__')
+'''
+# The parent's own Matrix package, from its PYTHONPATH, without the script directory.
+_PARENT_LAUNCHER = '''import sys,json,runpy
+paths = json.loads(sys.argv.pop(1))
+script = sys.argv.pop(1)
+sys.path[:0] = [path for path in paths if path not in sys.path]
+sys.dont_write_bytecode = True
+runpy.run_path(script, run_name='__main__')
 '''
 
 
@@ -78,6 +115,35 @@ def state_path(state_dir: Path, runtime_root: Path) -> Path:
     return directory / (Path(runtime_root).name + '.json')
 
 
+def _profile(path: Path, keys: set[str], schema: str) -> dict[str, Any]:
+    from .rebirth import _read_json
+    from .rebirth_host import _owner_file
+
+    value = _read_json(_owner_file(Path(path)))
+    if (not isinstance(value, dict) or set(value) != keys or value['schema'] != schema
+            or any(not isinstance(value[key], str) or not Path(value[key]).is_absolute()
+                   or '..' in Path(value[key]).parts for key in keys - {'schema', 'code_digest'})):
+        raise ValueError('profile')
+    return value
+
+
+def _selected_sdk(value: dict[str, Any]) -> dict[str, Any]:
+    """The sealed code digest and the installed qualified SDK of that code."""
+    from . import onboarding_code_successor, onboarding_release, onboarding_sdk
+    from .onboarding import digest
+
+    code = Path(value['code'])
+    onboarding_release.verify(code, value['code_digest'], uid=0)
+    parameters = onboarding_code_successor.sdk_parameters(code, uid=0)
+    if not parameters:
+        raise ValueError('qualified SDK required')
+    sdk = onboarding_sdk.verify(code, uid=0, **parameters)
+    venv = Path(value['home']) / '.local/share/daimon-matrix/sdk' / digest(sdk) / 'venv'
+    if not (venv / 'bin/python').is_file():
+        raise ValueError('SDK not installed')
+    return {'venv': venv, 'imports': venv.parent / 'runtime-imports', 'code': code}
+
+
 def resolve(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any]:
     """Resolve the selected runtime root, SDK and password file of a native profile.
 
@@ -85,37 +151,51 @@ def resolve(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any
     configuration, the runtime root of this embodiment, the sealed code digest
     and the installed qualified SDK of that code.
     """
-    from . import onboarding_code_successor, onboarding_release, onboarding_sdk
     from .matrix_host import matrix_root
-    from .onboarding import digest
     from .rebirth import _read_json
     from .rebirth_host import _owner_file
 
     try:
-        value = _read_json(_owner_file(Path(profile)))
-        if (not isinstance(value, dict) or set(value) != {'schema', 'config', 'code', 'code_digest', 'home'}
-                or value['schema'] != PROFILE_SCHEMA
-                or any(not isinstance(value[key], str) or not Path(value[key]).is_absolute()
-                       or '..' in Path(value[key]).parts for key in ('config', 'code', 'home'))):
-            raise ValueError('profile')
+        value = _profile(profile, {'schema', 'config', 'code', 'code_digest', 'home'}, PROFILE_SCHEMA)
         settings = _read_json(_owner_file(Path(value['config'])))
         root = matrix_root(Path(state_dir), embodiment_id)
         if settings.get('schema') != SOURCE_SCHEMA or settings.get('runtime_root') != str(root):
             raise ValueError('root')
         password_file = Path(settings['password_file'])
-        code = Path(value['code'])
-        onboarding_release.verify(code, value['code_digest'], uid=0)
-        parameters = onboarding_code_successor.sdk_parameters(code, uid=0)
-        if not parameters:
-            raise ValueError('qualified SDK required')
-        sdk = onboarding_sdk.verify(code, uid=0, **parameters)
-        venv = Path(value['home']) / '.local/share/daimon-matrix/sdk' / digest(sdk) / 'venv'
-        if not (venv / 'bin/python').is_file():
-            raise ValueError('SDK not installed')
+        visibility = settings.get('native_visibility')
+        if visibility is not None and (not isinstance(visibility, str) or not Path(visibility).is_absolute()):
+            raise ValueError('visibility')
+        selected = _selected_sdk(value)
     except Exception as error:
         raise RenewalSourceError('profile_renewal_source_rejected') from error
-    return {'runtime_root': root, 'password_file': password_file, 'venv': venv,
-            'imports': venv.parent / 'runtime-imports', 'code': code}
+    return {'runtime_root': root, 'password_file': password_file, **selected,
+            'visibility': None if visibility is None else Path(visibility), 'visibility_sdk': 'selected'}
+
+
+def resolve_host(state_dir: Path, embodiment_id: str, sdk_profile: Path, password_fd: int,
+                 visibility: Path | None = None) -> dict[str, Any]:
+    """Resolve a matrix-host body's runtime root, renewal SDK and password descriptor.
+
+    The renewal SDK profile names sealed code and the home of its installed
+    qualified SDK, with the same checks as a native profile. The body's password
+    descriptor must be a regular file, so it can be read in place.
+    """
+    from .matrix_host import matrix_root
+
+    try:
+        value = _profile(sdk_profile, {'schema', 'code', 'code_digest', 'home'}, SDK_PROFILE_SCHEMA)
+        root = matrix_root(Path(state_dir), embodiment_id)
+        if not (root / 'runtime.json').is_file():
+            raise ValueError('root')
+        if type(password_fd) is not int or password_fd < 0 or not stat.S_ISREG(os.fstat(password_fd).st_mode):
+            raise ValueError('password descriptor')
+        if visibility is not None and not Path(visibility).is_absolute():
+            raise ValueError('visibility')
+        selected = _selected_sdk(value)
+    except Exception as error:
+        raise RenewalSourceError('profile_renewal_source_rejected') from error
+    return {'runtime_root': root, 'password_fd': password_fd, **selected,
+            'visibility': None if visibility is None else Path(visibility), 'visibility_sdk': 'parent'}
 
 
 def sdk_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
@@ -123,6 +203,50 @@ def sdk_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
     venv = Path(source['venv'])
     return [str(venv / 'bin/python'), '-B', '-I', '-S', '-c', _LAUNCHER, str(venv),
             str(source['imports']), str(source['code']), SDK_MODULE, *arguments]
+
+
+def visibility_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
+    """Run the visibility helper with the SDK that verifies the installation at start."""
+    if source['visibility_sdk'] == 'selected':
+        venv = Path(source['venv'])
+        return [str(venv / 'bin/python'), '-B', '-I', '-S', '-c', _SCRIPT_LAUNCHER, str(venv),
+                str(source['imports']), str(source['code']), str(VISIBILITY_HELPER), *arguments]
+    paths = [path for path in os.environ.get('PYTHONPATH', '').split(os.pathsep) if os.path.isabs(path)]
+    return [sys.executable, '-B', '-I', '-c', _PARENT_LAUNCHER, json.dumps(paths),
+            str(VISIBILITY_HELPER), *arguments]
+
+
+def _with_password(password: bytes, call: Callable[[int], Any]) -> Any:
+    """Give ``call`` a read descriptor of a pipe that holds only the password."""
+    if not 1 <= len(password) <= 4096:
+        raise ValueError('profile_renewal_password_rejected')
+    read_end, write_end = os.pipe()
+    try:
+        # The bounded password fits the pipe buffer; close before the child reads.
+        os.write(write_end, password)
+        os.close(write_end)
+        write_end = -1
+        return call(read_end)
+    finally:
+        os.close(read_end)
+        if write_end >= 0:
+            os.close(write_end)
+
+
+def ensure_custody_lock(runtime_root: Path) -> bool:
+    """Create the keystore's empty lock file in a stopped tree that never had one.
+
+    The SDK keystore creates it at its first custody write. A renewal snapshot
+    compares the exact file inventory, so a tree that never wrote custody since
+    it was installed fails the renewal when the successor gains the lock file.
+    """
+    path = Path(runtime_root) / CUSTODY_LOCK
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return False
+    os.close(descriptor)
+    return True
 
 
 def _result(stdout: bytes) -> dict[str, Any]:
@@ -160,23 +284,18 @@ def sdk_renewal(selected: dict[str, Any], *, run: Callable[..., Any] = subproces
             raise ValueError('profile_renewal_quiescence_required')
         if not 1 <= len(password) <= 4096:
             raise ValueError('profile_renewal_password_rejected')
-        read_end, write_end = os.pipe()
-        try:
-            # The bounded password fits the pipe buffer; close before the child reads.
-            os.write(write_end, password)
-            os.close(write_end)
-            write_end = -1
+        ensure_custody_lock(Path(source))
+
+        def call(read_end: int) -> Any:
             command = sdk_command(selected, ['renew-due-profiles', '--source', str(source),
                                              '--password-fd', str(read_end), '--externally-quiesced'])
             try:
-                completed = run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                                pass_fds=(read_end,), timeout=timeout_s, check=False)
+                return run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                           pass_fds=(read_end,), timeout=timeout_s, check=False)
             except subprocess.TimeoutExpired:
                 raise ValueError('profile_renewal_sdk_timeout') from None
-        finally:
-            os.close(read_end)
-            if write_end >= 0:
-                os.close(write_end)
+
+        completed = _with_password(password, call)
         if completed.returncode != 0:
             raise ValueError('profile_renewal_sdk_rejected')
         return _result(completed.stdout)
@@ -188,8 +307,12 @@ def password_reader(source: dict[str, Any]) -> Callable[[], bytearray]:
     from .rebirth_host import _owner_file
 
     def read() -> bytearray:
-        with _owner_file(Path(source['password_file'])).open('rb') as stream:
-            value = bytearray(stream.read(4097))
+        if 'password_fd' in source:
+            # In place: the runtime child still reads the same descriptor from the start.
+            value = bytearray(os.pread(source['password_fd'], 4097, 0))
+        else:
+            with _owner_file(Path(source['password_file'])).open('rb') as stream:
+                value = bytearray(stream.read(4097))
         if not 1 <= len(value) <= 4096:
             value[:] = b'\x00' * len(value)
             raise ValueError('profile_renewal_password_rejected')
@@ -198,10 +321,55 @@ def password_reader(source: dict[str, Any]) -> Callable[[], bytearray]:
     return read
 
 
-def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any] | None:
-    """Renew due profiles before admission. Never raises; returns the monitor context."""
+def reconcile_visibility(source: dict[str, Any], *, run: Callable[..., Any] = subprocess.run,
+                         timeout_s: float = VISIBILITY_TIMEOUT_S) -> dict[str, Any]:
+    """Keep the body's visibility installation bound to its current bundle. Never raises.
+
+    The helper re-attests the installation only when it was signed over the
+    bundle that a published automatic renewal replaced; any other mismatch is
+    reported and left for the start to refuse as before.
+    """
+    installation = source.get('visibility')
+    if installation is None:
+        return {'state': 'none'}
+    password = bytearray()
     try:
-        source = resolve(state_dir, embodiment_id, profile)
+        password = password_reader(source)()
+
+        def call(read_end: int) -> Any:
+            command = visibility_command(source, ['--source', str(source['runtime_root']),
+                                                  '--installation', str(installation),
+                                                  '--password-fd', str(read_end)])
+            try:
+                return run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                           pass_fds=(read_end,), timeout=timeout_s, check=False)
+            except subprocess.TimeoutExpired:
+                raise ValueError('renewal_visibility_timeout') from None
+
+        completed = _with_password(bytes(password), call)
+        outcome = _result(completed.stdout)
+        state = outcome.get('state')
+        if (completed.returncode, state) not in {(0, 'current'), (0, 'reissued'),
+                                                 (VISIBILITY_UNRELATED_EXIT, 'unrelated')}:
+            error = outcome.get('error')
+            raise ValueError(error if isinstance(error, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,119}', error)
+                             else 'renewal_visibility_rejected')
+        result = {'state': state}
+        if type(outcome.get('installation_generation')) is int:
+            result['installation_generation'] = outcome['installation_generation']
+    except Exception as error:
+        code = str(error) if str(error).replace('_', '').isalnum() else type(error).__name__
+        result = {'state': 'failed', 'error': code[:120]}
+    finally:
+        password[:] = b'\x00' * len(password)
+    if result['state'] != 'current':
+        log({'visibility': result})
+    return result
+
+
+def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]]) -> dict[str, Any] | None:
+    try:
+        source = resolve_source()
         state = state_path(state_dir, source['runtime_root'])
     except Exception as error:
         code = str(error) if isinstance(error, RenewalSourceError) else type(error).__name__
@@ -212,11 +380,25 @@ def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, An
         return None
     outcome = profile_renewal.maintain(source['runtime_root'], password_reader(source), state,
                                        renew=sdk_renewal(source))
+    visibility = reconcile_visibility(source)
     # Visible schedule: the monitor restarts the body for renewal at next_due_ms.
     log({'state': 'monitoring', 'start_outcome': outcome.get('state'),
+         'visibility': visibility['state'],
          **{key: outcome[key] for key in ('earliest_not_after_ms', 'next_due_ms')
             if type(outcome.get(key)) is int}})
     return {'runtime_root': source['runtime_root'], 'state': state}
+
+
+def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any] | None:
+    """Renew a native body's due profiles before admission. Never raises."""
+    return _prestart(state_dir, lambda: resolve(state_dir, embodiment_id, profile))
+
+
+def prestart_host(state_dir: Path, embodiment_id: str, sdk_profile: Path, password_fd: int,
+                  visibility: Path | None = None) -> dict[str, Any] | None:
+    """Renew a matrix-host body's due profiles before admission. Never raises."""
+    return _prestart(state_dir, lambda: resolve_host(state_dir, embodiment_id, sdk_profile,
+                                                     password_fd, visibility))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -227,13 +409,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--state-dir', type=Path, required=True)
     parser.add_argument('--embodiment-id', required=True)
     parser.add_argument('--password-fd', type=int, required=True)
-    parser.add_argument('--native-source-profile', type=Path, required=True)
+    profiles = parser.add_mutually_exclusive_group(required=True)
+    profiles.add_argument('--native-source-profile', type=Path)
+    profiles.add_argument('--renewal-sdk-profile', type=Path)
     parser.add_argument('--admission-client-config', type=Path)
+    parser.add_argument('--admission-body-observer', action='store_true')
+    parser.add_argument('--visibility-installation', type=Path)
     parser.add_argument('--ready-fd', type=int)
     parser.add_argument('--recover-native-start')
     args = parser.parse_args(argv)
-    context = prestart(args.state_dir, args.embodiment_id, args.native_source_profile)
-    options: dict[str, Any] = {'native_source_profile': args.native_source_profile}
+    if args.native_source_profile is not None:
+        if args.admission_body_observer or args.visibility_installation is not None:
+            parser.error('a native profile names its own visibility and body observer')
+        context = prestart(args.state_dir, args.embodiment_id, args.native_source_profile)
+        options: dict[str, Any] = {'native_source_profile': args.native_source_profile}
+    else:
+        if args.recover_native_start is not None:
+            parser.error('--recover-native-start requires --native-source-profile')
+        context = prestart_host(args.state_dir, args.embodiment_id, args.renewal_sdk_profile,
+                                args.password_fd, args.visibility_installation)
+        options = {'admission_body_observer': args.admission_body_observer}
+        if args.visibility_installation is not None:
+            options['visibility_installation'] = args.visibility_installation
     if args.admission_client_config is not None:
         options['admission_client_config'] = args.admission_client_config
     if args.recover_native_start is not None:
@@ -287,5 +484,6 @@ if __name__ == '__main__':
     raise SystemExit(main())
 
 
-__all__ = ['RENEWAL_RESTART_EXIT', 'main', 'prestart', 'resolve', 'sdk_command', 'sdk_renewal',
-           'sdk_supported', 'state_path']
+__all__ = ['RENEWAL_RESTART_EXIT', 'ensure_custody_lock', 'main', 'prestart', 'prestart_host',
+           'reconcile_visibility', 'resolve', 'resolve_host', 'sdk_command', 'sdk_renewal',
+           'sdk_supported', 'state_path', 'visibility_command']

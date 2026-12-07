@@ -539,6 +539,7 @@ class Target:
         Its transaction lineage is retained by the native owner/update journals.
         """
         from daimon_matrix import canonical, local_api, operator_capabilities as profiles
+        from .profile_renewal import window_ms as renewal_window_ms
         fields = ('capabilities', 'operator_capability_binding', 'keystore')
         if all(bundle.get(key) == expected[key] for key in fields):
             return bundle, None
@@ -553,7 +554,7 @@ class Target:
                     or bundle['keystore'] != {**expected['keystore'], 'counter': bundle['keystore']['counter']}
                     or store.counter != bundle['keystore']['counter']):
                 raise ValueError
-            # A native V8 profile renewal changes only expired active windows.
+            # A native V8 profile renewal changes only expired or due active windows.
             # The authenticated current signature and unchanged key IDs below
             # establish ownership; neither a newer counter nor dates alone do.
             renewed = []
@@ -577,7 +578,11 @@ class Target:
                         or before['status'] != 'active'
                         or not (expanded or window_changed)
                         or window_changed and (
-                            not before['not_before_ms'] < before['not_after_ms'] <= after['not_before_ms']
+                            not before['not_before_ms'] < before['not_after_ms']
+                            # Renewed after expiry or inside the previous window's
+                            # renewal lead (Matrix profile_renewal_due), never earlier.
+                            or not before['not_before_ms'] < after['not_before_ms']
+                            or after['not_before_ms'] < before['not_after_ms'] - renewal_window_ms(before)
                             or not after['not_before_ms'] < after['not_after_ms'] <=
                                 after['not_before_ms'] + profiles.OPERATOR_CAPABILITY_TTL_MS
                                 + profiles.OPERATOR_CAPABILITY_NOT_BEFORE_SKEW_MS)):

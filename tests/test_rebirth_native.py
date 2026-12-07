@@ -629,6 +629,56 @@ def test_native_start_can_select_sdk_and_verified_authority_together(tmp_path):
         embodiment_id='body', authority_predecessors=known) == current
 
 
+@pytest.mark.parametrize('authority', [False, True])
+def test_standalone_start_continues_on_the_current_contract_commit(tmp_path, authority):
+    from clusterctl.matrix_host import MATRIX_CONTRACT_COMMIT
+    from clusterctl.operation_journal import OperationJournal
+
+    journal = OperationJournal(tmp_path / 'state')
+    def plan(intent, known=frozenset()):
+        return rebirth_native.start_record(journal, 'target', intent, actor='fixture',
+            embodiment_id='body', authority_predecessors=known)
+    before = _startup_intent()
+    before['runtime_call'] = {'operation': 'matrix-host',
+                              'matrix_contract_commit': '017e5516992cb500387e933067e38ace255558f6'}
+    current = {**before, 'runtime_call': {'operation': 'matrix-host',
+                                          'matrix_contract_commit': MATRIX_CONTRACT_COMMIT}}
+    known = frozenset()
+    if authority:
+        current['successor_manifest_hash'] = 'verified-successor'
+        known = frozenset({before['successor_manifest_hash']})
+    original = plan(before)
+    with pytest.raises(rebirth_host.RebirthHostError, match='journal_conflict'):
+        plan(current, known)
+    original = journal.advance(original['operation_id'], 'completed', result={'fixture': 'planner-only'})
+    for refused in (
+        {**current, 'runtime_call': {'operation': 'matrix-host', 'matrix_contract_commit': '0' * 40}},
+        {**current, 'origin': {**current['origin'], 'incarnation_id': 'other'}},
+    ) + (() if authority else ({**current, 'successor_manifest_hash': 'unverified'},)):
+        with pytest.raises(rebirth_host.RebirthHostError, match='journal_conflict'):
+            plan(refused, known)
+    successor = plan(current, known)
+    assert successor['intent']['native_start_predecessor'] == {
+        'operation_id': original['operation_id'], 'intent_hash': original['intent_hash']}
+    assert plan(current, known) == successor
+    assert journal.get(original['operation_id']) == original
+
+
+def test_standalone_contract_advance_refuses_an_unaccepted_predecessor_commit(tmp_path):
+    from clusterctl.matrix_host import MATRIX_CONTRACT_COMMIT
+    from clusterctl.operation_journal import OperationJournal
+
+    journal = OperationJournal(tmp_path / 'state')
+    before = _startup_intent()
+    before['runtime_call'] = {'operation': 'matrix-host', 'matrix_contract_commit': 'f' * 40}
+    original = rebirth_native.start_record(journal, 'target', before, actor='fixture', embodiment_id='body')
+    journal.advance(original['operation_id'], 'completed', result={'fixture': 'planner-only'})
+    current = {**before, 'runtime_call': {'operation': 'matrix-host',
+                                          'matrix_contract_commit': MATRIX_CONTRACT_COMMIT}}
+    with pytest.raises(rebirth_host.RebirthHostError, match='journal_conflict'):
+        rebirth_native.start_record(journal, 'target', current, actor='fixture', embodiment_id='body')
+
+
 def test_standalone_start_only_accepts_a_verified_authority_successor(tmp_path):
     from clusterctl.operation_journal import OperationJournal
 

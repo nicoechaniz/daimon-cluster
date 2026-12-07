@@ -50,6 +50,29 @@ _TRANSIENT_RENEWAL_FAILURES = frozenset({
 _RETRY_BASE_S = 0.25
 _RETRY_MARGIN_S = 0.25
 
+# A renew CAS whose response was lost may still commit at the authority after
+# the retry has read its fresh position (the authority serves requests
+# concurrently and a relayed request can arrive late). The retry's CAS is then
+# refused as stale by this body's own late commit. That signed refusal changed
+# nothing, so after an uncertain renew it is retried once more with a fresh
+# position; the authority still requires this session to own the lease, so a
+# different holder is refused as before. Bounded per renewal cycle.
+_STALE_AFTER_UNCERTAIN = 'resource fence expected position is stale'
+_STALE_RETRIES_AFTER_UNCERTAIN = 2
+_UNCERTAIN_RENEW_PHASES = frozenset({'send', 'receive', 'decode', 'verify-response'})
+
+
+def renewal_left_uncertain_mutation(error: AdmissionError) -> bool:
+    """Whether a transient failure may have left the renew CAS committed.
+
+    Only the CAS round trip of a renew mutates; a failure before its request
+    was sent (or on the position read) cannot have committed anything.
+    """
+    return (isinstance(error, AdmissionUnavailable)
+            and str(error) in _TRANSIENT_RENEWAL_FAILURES
+            and getattr(error, 'action', None) == 'renew'
+            and getattr(error, 'phase', None) in _UNCERTAIN_RENEW_PHASES)
+
 
 def renewal_retry_delay(failures: int, *, cap_s: float, draw: float) -> float:
     """Exponential backoff with equal jitter, never above ``cap_s``.
@@ -263,6 +286,8 @@ class AdmissionSupervisor:
 
     def _run(self) -> None:
         renewal_failures = 0
+        uncertain_renew = False
+        stale_retries = 0
         try:
             while self.process.poll() is None:
                 if (
@@ -321,9 +346,19 @@ class AdmissionSupervisor:
                         # Retry obtains a fresh signed position/CAS, never
                         # replays the uncertain mutation. Failed responses do
                         # not move the original monotonic kill deadline.
+                        stale_after_uncertain = (
+                            uncertain_renew
+                            and str(error) == _STALE_AFTER_UNCERTAIN
+                            and stale_retries < _STALE_RETRIES_AFTER_UNCERTAIN
+                        )
+                        if stale_after_uncertain:
+                            stale_retries += 1
+                        if renewal_left_uncertain_mutation(error):
+                            uncertain_renew = True
                         retry = (
-                            isinstance(error, AdmissionUnavailable)
-                            and str(error) in _TRANSIENT_RENEWAL_FAILURES
+                            (stale_after_uncertain
+                             or (isinstance(error, AdmissionUnavailable)
+                                 and str(error) in _TRANSIENT_RENEWAL_FAILURES))
                             and not self._shutdown_requested.is_set()
                         )
                         delay = 0.0
@@ -347,6 +382,8 @@ class AdmissionSupervisor:
                     return
                 with self._condition:
                     renewal_failures = 0
+                    uncertain_renew = False
+                    stale_retries = 0
                     self._renewal_failure = None
                     self.receipt = receipt
                     # The remote authority can only create this TTL after the

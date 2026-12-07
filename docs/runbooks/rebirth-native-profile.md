@@ -125,3 +125,21 @@ preserve rollback and coordinate singleton Telegram/VPN/shared writers separatel
 H8 readiness alone does not prove group delivery, application dispatch or
 independence from the old host. Verify those actual receiving effects before
 cutover, without replaying uncertain inputs.
+
+## Local operator profile renewal
+
+A native body's local operator profiles are finite, and the guest renewal in
+`onboarding_runtime.serve` never runs on this path. Start the same body through
+`python -m clusterctl.rebirth_renewal` with the same `--state-dir`,
+`--embodiment-id`, `--password-fd`, `--native-source-profile` (and, when used,
+`--admission-client-config`/`--recover-native-start`) arguments. Before
+admission it resolves the selected runtime root, code and SDK with the native
+start checks and runs the SDK's own `renew-due-profiles` while nothing serves
+the runtime; the password goes only through an inherited pipe. While the body
+serves, the shared monitor requests the ordinary graceful shutdown when its
+profiles enter their renewal window and the process exits 75, so a
+`Restart=on-failure` service starts it again and renews first. Failures keep
+the `profile_renewal` backoff state in `<state-dir>/profile-renewal/`; a body
+whose SDK lacks the renewal command starts unchanged and logs `unsupported`.
+The parent must also include `clusterctl/profile_renewal.py`, and the selected
+code must carry an SDK that provides `renew-due-profiles`.

@@ -1330,7 +1330,7 @@ def test_native_original_profile_renewal_keeps_historical_comparison(renewed_ori
     assert files(target.credential) == before
 
 
-@pytest.mark.parametrize('change', ['methods', 'client-id', 'key', 'unexpired', 'revoked', 'too-long', 'different-window'])
+@pytest.mark.parametrize('change', ['methods', 'client-id', 'key', 'before-window', 'revoked', 'too-long', 'different-window'])
 def test_original_profile_renewal_cannot_expand_or_replace_roles(renewed_original_profiles, change):
     from daimon_matrix.local_api import create_capability
     target, expected, current, store, signing_key, binding = renewed_original_profiles
@@ -1344,8 +1344,9 @@ def test_original_profile_renewal_cannot_expand_or_replace_roles(renewed_origina
             not_before_ms=descriptor['not_before_ms'], not_after_ms=descriptor['not_after_ms']).descriptor
     elif change == 'key':
         store.secrets[new['secret_slot']] = b'x' * 32
-    elif change == 'unexpired':
-        old['descriptor']['not_after_ms'] = new['descriptor']['not_before_ms'] + 1000
+    elif change == 'before-window':
+        # Still valid for ten days: outside its renewal lead (min(7 d, 25%)).
+        old['descriptor']['not_after_ms'] = new['descriptor']['not_before_ms'] + 10 * 86400000
     elif change == 'revoked':
         old['descriptor']['status'] = 'revoked'
     elif change == 'too-long':
@@ -1356,6 +1357,20 @@ def test_original_profile_renewal_cannot_expand_or_replace_roles(renewed_origina
     current['operator_capability_binding'] = binding(current['capabilities'])
     with pytest.raises(OnboardingError, match='^existing_onboarding_target_preserved$'):
         target._controller_comparison(expected, current, store, signing_key)
+
+
+def test_original_profile_renewal_inside_renewal_window_keeps_historical_comparison(renewed_original_profiles):
+    # The previous window was still valid but inside its renewal lead when the
+    # body renewed (min(7 d, 25% of its lifetime) before expiry).
+    target, expected, current, store, signing_key, _ = renewed_original_profiles
+    renewed_at = current['capabilities'][0]['descriptor']['not_before_ms']
+    for row in expected['capabilities']:
+        if row['descriptor']['not_after_ms'] <= renewed_at:
+            row['descriptor']['not_before_ms'] = renewed_at - 8 * 86400000
+            row['descriptor']['not_after_ms'] = renewed_at + 86400000
+    normalized, observed = target._controller_comparison(expected, current, store, signing_key)
+    assert normalized == expected
+    assert observed['counter'] == store.counter
 
 
 def test_original_profile_renewal_requires_matching_original_client(renewed_original_profiles):

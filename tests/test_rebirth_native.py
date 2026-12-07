@@ -551,7 +551,7 @@ def test_native_sdk_chain_uses_insertion_order_not_clock_or_uuid(tmp_path, monke
     assert journal.get(original['operation_id'])['intent'].get('native_start_predecessor') is None
 
 
-@pytest.mark.parametrize('change', ['identity', 'manifest', 'config', 'config-hash',
+@pytest.mark.parametrize('change', ['identity', 'manifest', 'config-moved-and-changed', 'config-hash',
                                   'home', 'pending', 'degraded', 'non-native'])
 def test_native_sdk_successor_refuses_other_changes_and_unfinished_start(tmp_path, change):
     from clusterctl.operation_journal import OperationJournal
@@ -568,8 +568,8 @@ def test_native_sdk_successor_refuses_other_changes_and_unfinished_start(tmp_pat
         candidate['origin']['incarnation_id'] = 'other'
     if change == 'manifest':
         candidate['successor_manifest_hash'] = 'other'
-    if change == 'config':
-        selected['config'] = '/other/config.json'
+    if change == 'config-moved-and-changed':
+        selected.update(config='/other/config.json', config_sha256='e' * 64)
     if change == 'config-hash':
         selected['config_sha256'] = 'e' * 64
     if change == 'home':
@@ -579,6 +579,30 @@ def test_native_sdk_successor_refuses_other_changes_and_unfinished_start(tmp_pat
     with pytest.raises(rebirth_host.RebirthHostError, match='journal_conflict'):
         rebirth_native.start_record(journal, 'target', candidate, actor='fixture', embodiment_id='body')
     assert journal.latest_for_target('target') == original
+
+
+@pytest.mark.parametrize('with_sdk', [False, True])
+def test_native_start_moves_config_path_only_with_the_same_digest(tmp_path, with_sdk):
+    from clusterctl.operation_journal import OperationJournal
+
+    journal = OperationJournal(tmp_path / 'state')
+    def plan(intent, repair=None):
+        return rebirth_native.start_record(journal, 'target', intent, actor='fixture',
+            embodiment_id='body', recover_operation_id=repair)
+    original = plan(_startup_intent())
+    moved = _next_sdk(_startup_intent()) if with_sdk else copy.deepcopy(_startup_intent())
+    moved['runtime_call']['selection']['config'] = '/release/source.json'
+    with pytest.raises(rebirth_host.RebirthHostError, match='journal_conflict'):
+        plan(moved)
+    original = journal.advance(original['operation_id'], 'completed', result={'fixture': 'planner-only'})
+    successor = plan(moved)
+    assert successor['intent']['native_start_predecessor'] == {
+        'operation_id': original['operation_id'], 'intent_hash': original['intent_hash']}
+    assert plan(moved) == successor
+    assert journal.get(original['operation_id']) == original
+    journal.advance(successor['operation_id'], 'completed', result={'fixture': 'planner-only'})
+    back = plan(_startup_intent())
+    assert back['intent']['native_start_predecessor']['operation_id'] == successor['operation_id']
 
 
 def test_native_start_can_select_sdk_and_verified_authority_together(tmp_path):
@@ -593,7 +617,8 @@ def test_native_start_can_select_sdk_and_verified_authority_together(tmp_path):
     known = frozenset({before['successor_manifest_hash']})
     changed_config = _next_sdk(before)
     changed_config['successor_manifest_hash'] = after['successor_manifest_hash']
-    changed_config['runtime_call']['selection']['config'] = '/another/config.json'
+    changed_config['runtime_call']['selection'].update(
+        config='/another/config.json', config_sha256='e' * 64)
     with pytest.raises(rebirth_host.RebirthHostError, match='journal_conflict'):
         rebirth_native.start_record(journal, 'target', changed_config, actor='fixture',
             embodiment_id='body', authority_predecessors=known)

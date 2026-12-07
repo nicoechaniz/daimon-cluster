@@ -100,6 +100,8 @@ def start_record(journal, target: str, intent: dict, *, actor: str, embodiment_i
     requires the ordinary singleton admission; this plans no physical effect.
     Original startup/audit records remain immutable and exact retries reuse the
     current planned or completed record instead of manufacturing another birth.
+    A completed native start may also move its source config to another path when
+    the config digest is unchanged (same content, same integrity).
     """
     from .matrix_host import MATRIX_CONTRACT_COMMIT
     from .rebirth_host import RebirthHostError
@@ -187,7 +189,10 @@ def start_record(journal, target: str, intent: dict, *, actor: str, embodiment_i
                         != {k: v for k, v in intent.items() if k not in changed}):
                 raise RebirthHostError('rebirth_host_journal_conflict')
             old, new = _start_source_selection(before), _start_source_selection(after)
-            if old['config'] != new['config'] or old['config_sha256'] != new['config_sha256']:
+            # The config path is placement, its content is the selection: a move to
+            # another owner-only file is accepted only with the same config digest,
+            # which prepare() recomputes from the file actually read at the new path.
+            if old['config_sha256'] != new['config_sha256']:
                 raise RebirthHostError('rebirth_host_journal_conflict')
             if Path(old['venv']).parent.parent != Path(new['venv']).parent.parent:
                 raise RebirthHostError('rebirth_host_journal_conflict')

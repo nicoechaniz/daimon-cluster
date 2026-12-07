@@ -210,8 +210,12 @@ def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, An
     if not sdk_supported(source):
         log({'state': 'unsupported'})
         return None
-    profile_renewal.maintain(source['runtime_root'], password_reader(source), state,
-                             renew=sdk_renewal(source))
+    outcome = profile_renewal.maintain(source['runtime_root'], password_reader(source), state,
+                                       renew=sdk_renewal(source))
+    # Visible schedule: the monitor restarts the body for renewal at next_due_ms.
+    log({'state': 'monitoring', 'start_outcome': outcome.get('state'),
+         **{key: outcome[key] for key in ('earliest_not_after_ms', 'next_due_ms')
+            if type(outcome.get(key)) is int}})
     return {'runtime_root': source['runtime_root'], 'state': state}
 
 

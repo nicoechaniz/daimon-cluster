@@ -79,10 +79,12 @@ def test_renewal_refuses_another_runtime(tmp_path):
         renew(source=source['runtime_root'], password=b'x', externally_quiesced=False)
 
 
-def test_sdk_support_requires_status_schema(tmp_path):
+def test_sdk_support_reads_only_the_renewal_usage(tmp_path):
     source = _source(tmp_path)
+
     def good(command, **_):
-        return subprocess.CompletedProcess(command, 0, b'{"schema":"dm.operator.profile-renewal-status/v1"}\n', b'')
+        assert command[10:] == ['renew-due-profiles', '--help']
+        return subprocess.CompletedProcess(command, 0, b'usage: --password-fd PASSWORD_FD --externally-quiesced\n', b'')
 
     def old(command, **_):
         return subprocess.CompletedProcess(command, 2, b'', b'invalid choice')

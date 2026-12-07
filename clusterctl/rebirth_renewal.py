@@ -136,12 +136,17 @@ def _result(stdout: bytes) -> dict[str, Any]:
 
 
 def sdk_supported(source: dict[str, Any], *, run: Callable[..., Any] = subprocess.run) -> bool:
-    """Read-only probe: the selected SDK offers the body-owned renewal."""
+    """The selected SDK offers the body-owned renewal command.
+
+    Only the command's usage is read: the runtime is not touched, because the
+    SDK snapshot refuses a tree that still holds a stopped runtime's sockets
+    (the renewal clears those first).
+    """
     try:
-        completed = run(sdk_command(source, ['profile-renewal-status', '--source', str(source['runtime_root'])]),
+        completed = run(sdk_command(source, ['renew-due-profiles', '--help']),
                         stdin=subprocess.DEVNULL, capture_output=True, timeout=STATUS_TIMEOUT_S, check=False)
-        return (completed.returncode == 0
-                and _result(completed.stdout).get('schema') == 'dm.operator.profile-renewal-status/v1')
+        return (completed.returncode == 0 and len(completed.stdout) <= MAX_OUTPUT
+                and b'--externally-quiesced' in completed.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 

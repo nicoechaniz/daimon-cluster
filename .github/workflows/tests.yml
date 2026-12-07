@@ -311,6 +311,8 @@ jobs:
           python -m ruff check
           clusterctl/admission.py
           clusterctl/admission_supervisor.py
+          clusterctl/profile_renewal.py
+          tests/test_profile_renewal.py
           clusterctl/audit.py
           clusterctl/adapters.py
           clusterctl/cli.py
@@ -622,7 +624,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: AlterMundi/daimon-matrix
-          ref: 3608167e8e97a002b1a1d7c2e58cf15c9844c753
+          ref: 6e51324b6b81baa14a6404cad6d058f6796281f6
           path: matrix-source
           fetch-depth: 0
           persist-credentials: false
@@ -638,7 +640,7 @@ jobs:
           done
           docker version
           test "$(git -C matrix-source rev-parse HEAD)" = \
-            3608167e8e97a002b1a1d7c2e58cf15c9844c753
+            6e51324b6b81baa14a6404cad6d058f6796281f6
       - name: Prove isolated recovery roles and read-only snapshot restore
         env:
           DAIMON_RUN_DOCKER_RECOVERY_TESTS: "1"

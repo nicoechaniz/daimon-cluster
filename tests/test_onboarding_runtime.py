@@ -668,12 +668,43 @@ def test_renewal_backoff_is_jittered_bounded_and_escalates_round_trip_budget():
     assert renewal_retry_delay(3, cap_s=1.5, draw=0.0) == pytest.approx(0.5)
     assert renewal_retry_delay(9, cap_s=1.5, draw=1.0) == pytest.approx(1.5)
     assert renewal_retry_delay(9, cap_s=1.5, draw=0.0) == pytest.approx(0.75)
-    # The first attempt keeps the client's ordinary bound; retries double it,
-    # but both round trips must still fit before the hard-kill fence.
+    # The first attempt keeps the client's ordinary bound; a retry gets the
+    # longest bound for both round trips that still fits before the fence.
     assert renewal_attempt_timeout(0, base_s=1.5, budget_s=7.0) is None
-    assert renewal_attempt_timeout(1, base_s=1.5, budget_s=7.0) == pytest.approx(3.0)
+    assert renewal_attempt_timeout(1, base_s=1.5, budget_s=7.0) == pytest.approx(3.375)
     assert renewal_attempt_timeout(2, base_s=1.5, budget_s=7.0) == pytest.approx(3.375)
+    assert renewal_attempt_timeout(1, base_s=1.5, budget_s=9.0) == pytest.approx(4.375)
     assert renewal_attempt_timeout(2, base_s=1.5, budget_s=2.0) == pytest.approx(1.5)
+    assert renewal_attempt_timeout(1, base_s=1.5, budget_s=200.0) == pytest.approx(30.0)
+
+
+def test_renewal_starts_early_leaving_most_of_the_lease_for_retries():
+    # A 15 s lease renews 1.5 s after confirmation and keeps until the fence
+    # at 11.25 s: 9.75 s for transient retries instead of 7.5 s.
+    from clusterctl import admission_supervisor
+    assert admission_supervisor._RENEW_AFTER_FRACTION == pytest.approx(0.1)
+
+
+def test_authority_stall_longer_than_ordinary_bound_keeps_body_serving():
+    # One stalled round trip far above the ordinary bound (cf. a 4-6 s stall
+    # against a 1.5 s bound on a 15 s lease) is absorbed by one longer retry.
+    client = _slow_authority_client(0.6, slow_requests=2)
+    process, supervisor = _supervised(client, 6, elapsed_s=0.0)
+    try:
+        supervisor.start()
+        with supervisor._condition:
+            assert supervisor._condition.wait_for(
+                lambda: client.renewed >= 1, timeout=6)
+        assert process.poll() is None
+        assert supervisor.termination_reason is None
+        assert client.bounds[0] == pytest.approx(0.1)
+        assert max(client.bounds) >= 0.6
+    finally:
+        supervisor.request_shutdown()
+        process.kill()
+        process.wait(timeout=3)
+        supervisor.thread.join(timeout=5)
+    assert client.released
 
 
 def _slow_authority_client(latency_s, *, slow_requests=None, base_s=0.1):

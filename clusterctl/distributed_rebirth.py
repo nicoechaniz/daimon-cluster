@@ -16,6 +16,7 @@ from . import audit
 from .embodiments import Registry
 from .locks import acquire
 from .matrix_host import (
+    _MATRIX_CONTRACT_COMPATIBLE_COMMITS,
     MATRIX_CONTRACT_COMMIT,
     _matrix_api,
     matrix_client,
@@ -82,8 +83,16 @@ def _without_rollout_id(value: Mapping[str, Any]) -> dict[str, Any]:
     return {key: item for key, item in value.items() if key != "rollout_id"}
 
 
-def validate_rollout(value: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate and return one closed, content-addressed public rollout."""
+def validate_rollout(
+    value: Mapping[str, Any], *, accept_compatible_contract: bool = False
+) -> dict[str, Any]:
+    """Validate and return one closed, content-addressed public rollout.
+
+    A new rollout must carry this release's Matrix contract commit. An already
+    recorded admission may be re-verified with `accept_compatible_contract`:
+    its rollout keeps the commit it was admitted under, which is accepted while
+    that commit stays in the compatible set.
+    """
 
     row = _closed(
         value,
@@ -203,7 +212,11 @@ def validate_rollout(value: Mapping[str, Any]) -> dict[str, Any]:
         raise DistributedRebirthError("distributed_rollout_rejected") from exception
     if (
         activation["schema"] != "dm.operator.embodiment-activation/v1"
-        or row["matrix_contract_commit"] != MATRIX_CONTRACT_COMMIT
+        or not (
+            row["matrix_contract_commit"] == MATRIX_CONTRACT_COMMIT
+            or accept_compatible_contract
+            and row["matrix_contract_commit"] in _MATRIX_CONTRACT_COMPATIBLE_COMMITS
+        )
         or row["activation_id"] != activation["activation_id"]
         or row["request_id"] != body["request_id"]
         or row["previous_manifest_hash"] != body["previous_manifest_hash"]
@@ -305,9 +318,12 @@ def create_rollout_bundle(
     return rollout
 
 
-def _load_rollout(value: Mapping[str, Any] | str | Path) -> dict[str, Any]:
+def _load_rollout(
+    value: Mapping[str, Any] | str | Path, *, accept_compatible_contract: bool = False
+) -> dict[str, Any]:
     return validate_rollout(
-        _read_json(Path(value)) if isinstance(value, (str, Path)) else value
+        _read_json(Path(value)) if isinstance(value, (str, Path)) else value,
+        accept_compatible_contract=accept_compatible_contract,
     )
 
 
@@ -790,11 +806,15 @@ def record_target_admission(
     state_dir: str | Path,
     rollout_value: Mapping[str, Any] | str | Path,
     acknowledgements: Sequence[Mapping[str, Any] | str | Path],
+    *,
+    accept_compatible_contract: bool = False,
 ) -> dict[str, Any]:
     """Persist the exact all-predecessor gate consumed by the H8 supervisor."""
 
     state = _owner_directory(Path(state_dir), create=True)
-    rollout = _load_rollout(rollout_value)
+    rollout = _load_rollout(
+        rollout_value, accept_compatible_contract=accept_compatible_contract
+    )
     unique: dict[str, dict[str, Any]] = {}
     for value in acknowledgements:
         acknowledgement = _validate_acknowledgement(
@@ -861,12 +881,16 @@ def require_target_admission(
         body = {key: value for key, value in row.items() if key != "admission_id"}
         if row["admission_id"] != _admission_id(body):
             raise DistributedRebirthError("distributed_admission_rejected")
-        rollout = validate_rollout(row["rollout"])
+        # The admission was recorded under the contract commit of its rollout;
+        # a later release still honours it while that commit stays compatible.
+        rollout = validate_rollout(row["rollout"], accept_compatible_contract=True)
         if (
             rollout["rollout_id"] != rollout_id
             or rollout["participant_embodiment_ids"] != list(participant_embodiment_ids)
             or rollout["successor_manifest_hash"] != successor_manifest_hash
-            or record_target_admission(state, rollout, row["acknowledgements"])
+            or record_target_admission(
+                state, rollout, row["acknowledgements"], accept_compatible_contract=True
+            )
             != admission
         ):
             raise DistributedRebirthError("distributed_admission_rejected")

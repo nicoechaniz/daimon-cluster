@@ -1774,6 +1774,72 @@ def test_native_peer_rollout_keeps_original_root_and_authenticates_exact_process
         _stop_rebirth_host(process)
 
 
+def test_recorded_admission_survives_a_compatible_contract_advance(
+    short_tmp_path, monkeypatch
+):
+    now_ms = time.time_ns() // 1_000_000
+    fixture = _ceremony(short_tmp_path, now_ms=now_ms, provision_visibility=False)
+    rollout = distributed_rebirth.create_rollout_bundle(fixture["package"])
+    state = short_tmp_path / "target-cluster-state"
+    state.mkdir(mode=0o700)
+    distributed_rebirth.install_distributed_target(
+        state, fixture["package"], rollout, idempotency_key=str(uuid.uuid4())
+    )
+    incarnations = {
+        item["embodiment_id"]: item["incarnation_id"]
+        for item in rollout["activation"]["body"]["successor_manifest"]["embodiments"]
+    }
+    acknowledgements = [
+        {
+            "schema": distributed_rebirth.ACK_SCHEMA,
+            "rollout_id": rollout["rollout_id"],
+            "embodiment_id": embodiment_id,
+            "incarnation_id": incarnations[embodiment_id],
+            "successor_manifest_hash": rollout["successor_manifest_hash"],
+            "runtime_sha256": hashlib.sha256(embodiment_id.encode()).hexdigest(),
+            "operation_id": str(uuid.uuid4()),
+            "audit_event_id": str(uuid.uuid4()),
+            "state": "completed",
+        }
+        for embodiment_id in rollout["participant_embodiment_ids"]
+    ]
+    admission = distributed_rebirth.record_target_admission(
+        state, rollout, acknowledgements
+    )
+    gate = (
+        rollout["rollout_id"],
+        rollout["participant_embodiment_ids"],
+        rollout["successor_manifest_hash"],
+    )
+    admitted_under = rollout["matrix_contract_commit"]
+    newer = "f" * 40
+    monkeypatch.setattr(distributed_rebirth, "MATRIX_CONTRACT_COMMIT", newer)
+    monkeypatch.setattr(
+        distributed_rebirth,
+        "_MATRIX_CONTRACT_COMPATIBLE_COMMITS",
+        frozenset((newer, admitted_under)),
+    )
+    # The recorded admission still opens the start gate on the newer release.
+    assert distributed_rebirth.require_target_admission(state, *gate) == admission
+    # A new rollout must still carry this release's contract commit.
+    with pytest.raises(
+        distributed_rebirth.DistributedRebirthError, match="rollout_rejected"
+    ):
+        distributed_rebirth.validate_rollout(rollout)
+    with pytest.raises(
+        distributed_rebirth.DistributedRebirthError, match="rollout_rejected"
+    ):
+        distributed_rebirth.record_target_admission(state, rollout, acknowledgements)
+    # Once the admitted commit leaves the compatible set the gate stays closed.
+    monkeypatch.setattr(
+        distributed_rebirth, "_MATRIX_CONTRACT_COMPATIBLE_COMMITS", frozenset((newer,))
+    )
+    with pytest.raises(
+        distributed_rebirth.DistributedRebirthError, match="rollout_rejected"
+    ):
+        distributed_rebirth.require_target_admission(state, *gate)
+
+
 def test_distributed_target_cannot_start_before_exact_all_peer_admission(
     short_tmp_path,
 ):

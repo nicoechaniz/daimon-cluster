@@ -70,6 +70,32 @@ revision checks refuse its prior authentication. Preserve the declaration UUIDs,
 passkeys and original sessions when changing the selected code. Deployment and a
 real person's device acceptance are separate from adapter tests.
 
+### Operator-assisted recovery
+
+When a paired human cannot reach their own daimon, the host operator may issue
+one grant naming an exact operator human and the exact current paired human of
+one home. The operator never uses that daimon's owner credential, gains no role
+and cannot choose another account:
+
+```sh
+python -m clusterctl.homes.operator_recovery --config CONFIG grant \
+  --home HOME_REF --operator OPERATOR_HUMAN_REF \
+  --reason "why their daimon is unreachable" --authorization "who decided this"
+```
+
+The grant lasts at most one hour, serves one request and is pinned to both
+identity revisions and to the pairing observed at issue. The human then opens
+`/access` in the browser they want to use and passes the fresh code to the
+operator. Codes created before the grant are refused, so an older code is never
+reused. The operator, signed in within the last 15 minutes with their own
+passkey or approved browser, approves it at `/access/operator-recovery`.
+Only the requesting browser, holding its HttpOnly proof, can then continue; the
+request still expires after 15 minutes and is claimed once. Pairings, passkeys,
+grants and audiences are unchanged. `report` shows each grant with its
+operator, beneficiary, reason, authorization, approval and whether that browser
+claimed it; `revoke` closes an unused grant. History keeps a digest of the
+code, not the code itself.
+
 Home sign-out revokes that home's session. Central sign-out revokes the shared
 session and its derived home sessions and private-content tickets. Sessions
 created independently before adoption are not descendants and retain their own

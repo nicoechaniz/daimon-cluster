@@ -103,7 +103,7 @@ def start_record(journal, target: str, intent: dict, *, actor: str, embodiment_i
     A completed native start may also move its source config to another path when
     the config digest is unchanged (same content, same integrity).
     """
-    from .matrix_host import MATRIX_CONTRACT_COMMIT
+    from .matrix_host import _MATRIX_CONTRACT_COMPATIBLE_COMMITS, MATRIX_CONTRACT_COMMIT
     from .rebirth_host import RebirthHostError
 
     previous = journal.latest_for_target(target)
@@ -167,6 +167,18 @@ def start_record(journal, target: str, intent: dict, *, actor: str, embodiment_i
             and {k: v for k, v in prior.items() if k != manifest_field}
             == {k: v for k, v in intent.items() if k != manifest_field})
         standalone_call = {'operation': 'matrix-host', 'matrix_contract_commit': MATRIX_CONTRACT_COMMIT}
+        # A completed matrix-host start whose journaled contract commit is still
+        # accepted may continue on this release's contract commit; nothing else in
+        # the intent may change except a verified authority successor.
+        contract_advance = (
+            previous['state'] == 'completed' and recover_operation_id is None
+            and isinstance(before, dict) and set(before) == {'operation', 'matrix_contract_commit'}
+            and before['operation'] == 'matrix-host'
+            and before['matrix_contract_commit'] != MATRIX_CONTRACT_COMMIT
+            and before['matrix_contract_commit'] in _MATRIX_CONTRACT_COMPATIBLE_COMMITS
+            and after == standalone_call
+            and {k: v for k, v in prior.items() if k not in changed}
+            == {k: v for k, v in intent.items() if k not in changed})
         same_body = {k: v for k, v in prior.items() if k != 'runtime_call'} == {
             k: v for k, v in intent.items() if k != 'runtime_call'}
         adopting_source = (
@@ -183,7 +195,7 @@ def start_record(journal, target: str, intent: dict, *, actor: str, embodiment_i
         )
         if adopting_source:
             _start_source_selection(after)
-        elif not standalone_advance and not restoring_standalone:
+        elif not standalone_advance and not restoring_standalone and not contract_advance:
             if (previous['state'] != 'completed' and not recovering
                     or {k: v for k, v in prior.items() if k not in changed}
                         != {k: v for k, v in intent.items() if k not in changed}):

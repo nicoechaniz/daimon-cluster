@@ -22,6 +22,20 @@ from . import being_seed, onboarding_release
 from .onboarding import OnboardingError, digest, private_directory
 
 
+def _runtime_retention() -> str:
+    """Stdlib-only program pruning /opt/daimon-onboarding-runtime on the body."""
+    from . import onboarding_sdk
+    return onboarding_sdk.retention_source() + '''
+import sys
+request = json.loads(sys.argv[1])
+home = Path(request['home'])
+roots = retention_roots(home)
+print(json.dumps(prune_runtime_copies(Path('/opt/daimon-onboarding-runtime'), request['current'],
+    references=lambda: retention_references(proc_root=Path('/proc'), units=roots['units'],
+        configs=roots['configs'], skip=roots['skip']))))
+'''
+
+
 # A remote monotonic clock and /proc namespace belong to the receiving kernel.
 # Rebase only the closed owner-control options, bounded by the original sender
 # wall expiry as well as its remaining duration. Never manufacture process proof.
@@ -200,7 +214,38 @@ if result!=0 and ctypes.get_errno()!=errno.EEXIST:raise OSError(ctypes.get_errno
             uid=0, gid=0, deadline_ns=deadline)
         if not self.code_available(code, fingerprint, deadline_ns=deadline):
             raise OnboardingError('native_receiving_code_unconfirmed')
+        self._retain_runtime_copies(fingerprint, state=state, deadline_ns=deadline)
         return code
+
+    def _retain_runtime_copies(self, fingerprint: str, *, state: Path, deadline_ns: int) -> dict | None:
+        """After a new copy is published, prune superseded local runtime copies.
+
+        Runs as root on the body with the stdlib retention section: it keeps
+        the new copy, every copy named by a running process, systemd unit or
+        drop-in (including retained predecessors) or config, and one rollback.
+        Never changes the preparation outcome; the record is appended to the
+        controller's preparation state.
+        """
+        from . import onboarding_sdk
+        remaining = (deadline_ns - time.monotonic_ns()) / 1e9
+        record: dict | None
+        if remaining < 120:
+            record = dict(schema=onboarding_sdk.RETENTION_SCHEMA, kind='runtime-copies',
+                          current=fingerprint, refused='retention_deadline_insufficient')
+        else:
+            request = json.dumps(dict(current=fingerprint, home=self.value['home']))
+            try:
+                output = self.execute([str(self.python), '-B', '-I', '-c', _runtime_retention(), request],
+                    uid=0, gid=0, timeout_seconds=min(60.0, remaining - 60))
+                record = json.loads(output)
+                if (not isinstance(record, dict) or record.get('schema') != onboarding_sdk.RETENTION_SCHEMA
+                        or record.get('current') != fingerprint):
+                    raise ValueError
+            except (OnboardingError, ValueError):
+                record = dict(schema=onboarding_sdk.RETENTION_SCHEMA, kind='runtime-copies',
+                              current=fingerprint, refused='retention_unconfirmed')
+        onboarding_sdk._retention_log(state / 'runtime-retention.jsonl', record)
+        return record
 
     def _transfer_code(self, source: Path, stage: Path, remaining: float) -> None:
         host = self.value['host']

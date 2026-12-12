@@ -42,6 +42,9 @@ MAX_CLOCK_SKEW_MS = 5_000
 EVENT_HISTORY_KEEP = 256
 EVENT_RETIREMENT_BATCH = 32
 EVENT_RETIREMENT_SCHEMA = "resource-fence-event-retirement/v1"
+STORAGE_COMPACTION_SCHEMA = "resource-fence-storage-compaction/v1"
+# Below this much reusable space SQLite's own page reuse is enough.
+STORAGE_COMPACTION_MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
 def _json(value: dict[str, Any]) -> str:
@@ -1654,6 +1657,71 @@ class ProductionFenceStore:
             self._verify_position(connection, row)
             return {"retired": self._retire_events(connection, row["resource_ref"], row["high_water"])}
         return int(self._mutate(mutation, deadline_ns=deadline_ns)["retired"])
+
+    def compact_storage(self, *, deadline_ns: int,
+                        min_free_bytes: int = STORAGE_COMPACTION_MIN_FREE_BYTES) -> dict[str, Any]:
+        """Return space freed by completed retirement to the filesystem.
+
+        Refuses while any resource still holds history older than the retained
+        window: compaction never substitutes for signed retirement and never
+        removes evidence. VACUUM rewrites only the live b-trees, so positions,
+        events, checkpoints, keys and the clock high-water are unchanged; this
+        is verified before returning. Lock waits are capped at 100ms and the
+        rewrite observes the deadline; an interrupted VACUUM rolls back and
+        leaves the original file in place.
+        """
+        def content(connection: sqlite3.Connection) -> str:
+            digest = hashlib.sha256()
+            for (table,) in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
+                digest.update(table.encode() + b"\0")
+                for row in connection.execute(f'SELECT * FROM "{table}" ORDER BY 1, 2'):
+                    digest.update(_json(dict(row)).encode() + b"\n")
+            return digest.hexdigest()
+
+        try:
+            connection = self._connect()
+            remaining_ms = (deadline_ns - time.monotonic_ns()) // 1_000_000
+            if remaining_ms <= 0:
+                raise FenceError("resource fence maintenance deadline expired")
+            connection.execute(f"PRAGMA busy_timeout = {min(100, remaining_ms)}")
+            connection.set_progress_handler(lambda: time.monotonic_ns() >= deadline_ns, 1000)
+            backlog = connection.execute(
+                "SELECT 1 FROM positions p WHERE EXISTS "
+                "(SELECT 1 FROM events e WHERE e.resource_ref=p.resource_ref "
+                "AND e.epoch<=p.high_water-?) LIMIT 1",
+                (EVENT_HISTORY_KEEP,),
+            ).fetchone()
+            if backlog is not None:
+                raise FenceError("resource fence history retirement incomplete")
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            before_pages = connection.execute("PRAGMA page_count").fetchone()[0]
+            free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
+            receipt = dict(schema=STORAGE_COMPACTION_SCHEMA, compacted=False,
+                           before_bytes=before_pages * page_size,
+                           after_bytes=before_pages * page_size,
+                           reusable_bytes=free_pages * page_size, rewrite_ms=0)
+            if free_pages * page_size < min_free_bytes:
+                return receipt
+            expected = content(connection)
+            started = time.monotonic_ns()
+            connection.execute("VACUUM")
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            receipt["rewrite_ms"] = (time.monotonic_ns() - started) // 1_000_000
+            connection.set_progress_handler(None, 0)
+            if content(connection) != expected:
+                raise FenceError("resource fence storage compaction changed evidence")
+            after_pages = connection.execute("PRAGMA page_count").fetchone()[0]
+            receipt.update(compacted=True, after_bytes=after_pages * page_size,
+                           reusable_bytes=connection.execute(
+                               "PRAGMA freelist_count").fetchone()[0] * page_size)
+            return receipt
+        except sqlite3.Error as exc:
+            raise FenceError("resource fence storage compaction failed") from exc
+        finally:
+            if "connection" in locals():
+                connection.close()
+            self._secure_database_files()
 
     def restore(self, resource_ref: str, value: dict[str, Any]) -> None:
         del resource_ref, value

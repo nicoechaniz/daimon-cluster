@@ -108,12 +108,29 @@ def retire_history(authority: AdmissionAuthority, seconds: int) -> dict:
                 retired_events=retired, complete=complete, error=error)
 
 
+def compact_storage(authority: AdmissionAuthority, seconds: int) -> dict:
+    """One bounded rewrite after retirement completes; never a retirement substitute."""
+    deadline = time.monotonic_ns() + seconds * 1_000_000_000
+    try:
+        return dict(authority._store.compact_storage(deadline_ns=deadline), error=None)
+    except FenceError as exception:
+        cause = exception.__cause__
+        interrupted = (isinstance(cause, sqlite3.OperationalError)
+                       and getattr(cause, 'sqlite_errorcode', None) == sqlite3.SQLITE_INTERRUPT)
+        error = ('retirement-incomplete' if str(exception) == 'resource fence history retirement incomplete'
+                 else 'deadline' if time.monotonic_ns() >= deadline and (
+                     interrupted or str(exception) == 'resource fence maintenance deadline expired')
+                 else 'compaction-unavailable')
+        return dict(schema='resource-fence-storage-compaction/v1', compacted=False, error=error)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     operation = parser.add_mutually_exclusive_group()
     operation.add_argument('--check', action='store_true')
     operation.add_argument('--retire-history', action='store_true')
+    operation.add_argument('--compact-storage', action='store_true')
     parser.add_argument('--retirement-seconds', type=int, default=30)
     args = parser.parse_args(argv)
     if not 1 <= args.retirement_seconds <= 60:
@@ -126,6 +143,10 @@ def main(argv=None) -> int:
             result = retire_history(owned_authority(value, signer), args.retirement_seconds)
             print(json.dumps(result))
             return 0 if result['complete'] else 1
+        elif args.compact_storage:
+            result = compact_storage(owned_authority(value, signer), args.retirement_seconds)
+            print(json.dumps(result))
+            return 0 if result['error'] is None else 1
         else:
             serve(value, signer)
         return 0

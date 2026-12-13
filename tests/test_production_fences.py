@@ -1143,3 +1143,92 @@ def test_retirement_checkpoint_tampering_rolls_back_next_renewal(tmp_path, keys,
     with pytest.raises(InvalidSignature, match='historical'):
         _renew_test_fence(store, holder)
     assert store.position(RESOURCE) == position
+
+
+def _legacy_history(store, holder, monkeypatch, renewals):
+    from clusterctl import production_fences as module
+    with monkeypatch.context() as legacy:
+        legacy.setattr(module.ProductionFenceStore, '_retire_events', lambda *args: 0)
+        for _ in range(renewals):
+            held = _renew_test_fence(store, holder)
+    return held
+
+
+def _tables(database):
+    with closing(sqlite3.connect(database)) as db:
+        return {name: db.execute(f'SELECT * FROM "{name}" ORDER BY 1, 2').fetchall()
+                for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def test_storage_compaction_waits_for_signed_retirement(tmp_path, keys, monkeypatch):
+    import time
+    from clusterctl import production_fences as module
+    monkeypatch.setattr(module, 'EVENT_HISTORY_KEEP', 8)
+    owner, holder = keys
+    store = _store(tmp_path, owner)
+    _acquire(store, owner, holder)
+    _legacy_history(store, holder, monkeypatch, 20)
+    database = tmp_path / 'state/resource-fences.sqlite3'
+    before = _tables(database)
+    with pytest.raises(FenceError, match='retirement incomplete'):
+        store.compact_storage(deadline_ns=time.monotonic_ns() + 10**10, min_free_bytes=0)
+    assert _tables(database) == before
+
+
+def test_storage_compaction_returns_space_and_keeps_every_record(tmp_path, keys, monkeypatch):
+    import time
+    from clusterctl import production_fences as module
+    monkeypatch.setattr(module, 'EVENT_HISTORY_KEEP', 8)
+    monkeypatch.setattr(module, 'EVENT_RETIREMENT_BATCH', 64)
+    owner, holder = keys
+    store = _store(tmp_path, owner)
+    _acquire(store, owner, holder)
+    _legacy_history(store, holder, monkeypatch, 400)
+    while store.collect_garbage():
+        pass
+    database = tmp_path / 'state/resource-fences.sqlite3'
+    retained = _tables(database)
+    position = store.position(RESOURCE)
+    skipped = store.compact_storage(deadline_ns=time.monotonic_ns() + 10**10)
+    assert skipped['compacted'] is False and _tables(database) == retained
+    receipt = store.compact_storage(deadline_ns=time.monotonic_ns() + 10**10, min_free_bytes=1)
+    assert receipt['compacted'] is True and receipt['after_bytes'] < receipt['before_bytes']
+    assert receipt['reusable_bytes'] == 0
+    assert database.stat().st_size == receipt['after_bytes']
+    assert _tables(database) == retained and store.position(RESOURCE) == position
+    held = _renew_test_fence(store, holder)
+    assert store.verify_current(RESOURCE, at_ms=NOW_MS) == held
+
+
+def test_storage_compaction_deadline_leaves_original_file(tmp_path, keys, monkeypatch):
+    import time
+    owner, holder = keys
+    store = _store(tmp_path, owner)
+    _acquire(store, owner, holder)
+    database = tmp_path / 'state/resource-fences.sqlite3'
+    before = _tables(database)
+    with pytest.raises(FenceError, match='deadline'):
+        store.compact_storage(deadline_ns=time.monotonic_ns() - 1, min_free_bytes=0)
+    assert _tables(database) == before
+
+
+@pytest.mark.parametrize('failure,error', [
+    (None, None), ('incomplete', 'retirement-incomplete'), ('broken', 'compaction-unavailable')])
+def test_compaction_cli_reports_bounded_receipt(tmp_path, monkeypatch, capsys, failure, error):
+    from types import SimpleNamespace
+    from clusterctl import onboarding_authority as operator
+    def compact_storage(**kwargs):
+        assert kwargs['deadline_ns'] > 0
+        if failure == 'incomplete':
+            raise FenceError('resource fence history retirement incomplete')
+        if failure == 'broken':
+            raise FenceError('resource fence storage compaction changed evidence')
+        return dict(schema='resource-fence-storage-compaction/v1', compacted=True,
+                    before_bytes=10, after_bytes=5, reusable_bytes=0, rewrite_ms=1)
+    monkeypatch.setattr(operator, 'preflight', lambda path: ({}, object()))
+    monkeypatch.setattr(operator, 'owned_authority', lambda value, signer: SimpleNamespace(
+        _store=SimpleNamespace(compact_storage=compact_storage)))
+    monkeypatch.setattr(operator, 'AdmissionTCPServer', lambda *a, **k: pytest.fail('server started'))
+    code = operator.main(['--config', str(tmp_path / 'c.json'), '--compact-storage'])
+    result = json.loads(capsys.readouterr().out)
+    assert result['error'] == error and code == (0 if error is None else 1)

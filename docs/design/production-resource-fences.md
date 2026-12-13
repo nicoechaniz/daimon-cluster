@@ -84,8 +84,25 @@ an unrelated failure. Initial authority/configuration validation precedes that b
 budget. Maintenance lock waits are capped at100ms, SQLite scans observe the
 batch deadline, and a10ms gap between batches yields to active renewals.
 No timer, lease extension, new holder or resource is created.
-SQLite reuses retired pages; the command does not VACUUM or promise a smaller
-database file. No raw SQL cleanup, history copy or new recurring process is needed.
+SQLite reuses retired pages; retirement itself does not VACUUM or promise a
+smaller database file. No raw SQL cleanup, history copy or new recurring process
+is needed.
+
+A database that grew before retirement keeps its size as reusable free pages.
+Once `--retire-history` reports `complete: true`, the same owning command with
+`--compact-storage` returns that space to the filesystem once. It refuses while
+any resource still holds history beyond the retained window, skips when less
+than 64 MiB is reusable, caps lock waits at 100ms and runs VACUUM plus a WAL
+truncate checkpoint within `--retirement-seconds`. An interrupted rewrite
+rolls back and leaves the original file. Renewals keep committing during the
+rewrite, so before returning it runs a quick integrity check and verifies that
+no position high-water, retirement count or signing key moved backwards or
+disappeared. The receipt reports bytes before and after,
+remaining reusable bytes and rewrite time; `error` is `retirement-incomplete`,
+`deadline` or `compaction-unavailable`, otherwise null. In steady state
+ordinary commits keep each resource at its retained window and SQLite reuses
+the freed pages, so compaction is a one-time step after draining a legacy
+backlog, not a recurring job.
 
 SQLite serializes the short commit section. Contenders for one resource see
 exactly one winner; operations on different resources do not conflict at the

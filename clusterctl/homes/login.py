@@ -306,8 +306,22 @@ def routes(handler, app, method, data=b''):
             handler.respond(303,b'',cookies=tuple(headers),headers=(('Location',destination),));return True
         if path=='/access':
             grant,proof=app.sessions.request(home=sso.context,origin=sso.origin)
-            body='<h1>Entrá con tu daimon</h1><p>Para identificarte por primera vez o recuperar el acceso, enviá este código a tu propio daimon:</p><p><strong>'+grant['code']+'</strong></p><form method="post" action="/access/claim"><input type="hidden" name="code" value="'+grant['code']+'"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Continuar después de aprobar</button></form>'
+            body='<h1>Entrá con tu daimon</h1><p>Para identificarte por primera vez o recuperar el acceso, enviá este código a tu propio daimon:</p><p><strong>'+grant['code']+'</strong></p><p>Si tu daimon no está disponible, pasale este código a la persona operadora que ya autorizamos para ayudarte. Mantené esta página abierta: solo este navegador puede completar el ingreso.</p><form method="post" action="/access/claim"><input type="hidden" name="code" value="'+grant['code']+'"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Continuar después de aprobar</button></form>'
             handler.respond(200,page('Recuperar acceso',body), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,900),));return True
+        if path=='/access/operator-recovery':
+            from . import operator_recovery
+            if not actor: raise ValueError('human_login_required')
+            grants=operator_recovery.pending(app,actor)
+            if not grants:
+                body='<h1>Sin recuperaciones pendientes</h1><p>No hay una recuperación autorizada a tu nombre en este momento.</p>'
+            else:
+                body='<h1>Aprobar un ingreso por otra persona</h1><p>Usá esto solo cuando la persona indicada te lo pida y te pase el código que ve ahora en su propio navegador. Si tu ingreso tiene más de 15 minutos, volvé a entrar con tu huella primero.</p>'
+                for grant in grants:
+                    beneficiary=app.authority.actor(grant['beneficiary'])
+                    body+=('<form method="post" action="/access/operator-recovery"><p>'+html.escape(beneficiary.name if beneficiary else grant['beneficiary'])+
+                        ' · '+html.escape(app.homes.get(grant['home'],{}).get('name',''))+'</p><input type="hidden" name="grant" value="'+html.escape(grant['id'],quote=True)+
+                        '"><label>Código de su navegador <input name="code" autocomplete="off" inputmode="text" maxlength="10" required></label><button>Aprobar este ingreso</button></form>')
+            handler.respond(200,page('Recuperación asistida',body), 'text/html; charset=utf-8');return True
         if path=='/access/keys':
             if not actor: raise ValueError('human_login_required')
             handler.respond(200,key_page(app,actor), 'text/html; charset=utf-8');return True
@@ -364,6 +378,13 @@ def routes(handler, app, method, data=b''):
         if path=='/google/unlink' and not values:
             sso.unlink_google(token,cookie('__Host-home-proof'))
             handler.respond(303,b'',headers=(('Location','/?google-unlinked=1'),));return True
+        if path=='/access/operator-recovery' and set(values)=={'grant','code'}:
+            from . import operator_recovery
+            result=operator_recovery.approve(app,token=token,browser_proof=cookie('__Host-home-proof'),
+                grant_id=values['grant'][0],code=values['code'][0])
+            handler.respond(200,page('Ingreso aprobado','<h1>Ingreso aprobado</h1><p>'+html.escape(result['beneficiary'])+
+                ' ya puede tocar «Continuar después de aprobar» en su navegador. El ingreso se completa solo ahí.</p>'),'text/html; charset=utf-8')
+            return True
         if path=='/access/claim' and set(values)=={'code','request'}:
             result,session=app.sessions.claim(home=sso.context,origin=sso.origin,code=values['code'][0],proof=cookie('__Host-home-proof'),current_actor=app.policy.current)
             destination='/signin?'+urlencode({'request':values['request'][0]}) if values['request'][0] else '/'

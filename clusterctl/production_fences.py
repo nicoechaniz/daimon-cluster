@@ -1670,14 +1670,28 @@ class ProductionFenceStore:
         rewrite observes the deadline; an interrupted VACUUM rolls back and
         leaves the original file in place.
         """
-        def content(connection: sqlite3.Connection) -> str:
-            digest = hashlib.sha256()
-            for (table,) in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall():
-                digest.update(table.encode() + b"\0")
-                for row in connection.execute(f'SELECT * FROM "{table}" ORDER BY 1, 2'):
-                    digest.update(_json(dict(row)).encode() + b"\n")
-            return digest.hexdigest()
+        def invariants(connection: sqlite3.Connection) -> dict[str, Any]:
+            # Renewals keep committing around the rewrite, so the check is
+            # monotonic: nothing that existed may disappear or move backwards.
+            return dict(
+                positions=dict(connection.execute(
+                    "SELECT resource_ref,high_water FROM positions").fetchall()),
+                retired=dict(connection.execute(
+                    "SELECT resource_ref,json_extract(checkpoint_json,'$.retired_events') "
+                    "FROM event_retirement").fetchall()),
+                signing=connection.execute(
+                    "SELECT key_id,public_key FROM signing_keys ORDER BY key_id").fetchall(),
+                holders=connection.execute("SELECT count(*) FROM holder_keys").fetchone()[0],
+            )
+
+        def preserved(before: dict[str, Any], after: dict[str, Any]) -> bool:
+            return (all(after["positions"].get(ref, -1) >= high
+                        for ref, high in before["positions"].items())
+                    and all(after["retired"].get(ref, -1) >= count
+                            for ref, count in before["retired"].items())
+                    and [tuple(row) for row in before["signing"]]
+                    == [tuple(row) for row in after["signing"]][:len(before["signing"])]
+                    and after["holders"] >= before["holders"])
 
         try:
             connection = self._connect()
@@ -1703,13 +1717,14 @@ class ProductionFenceStore:
                            reusable_bytes=free_pages * page_size, rewrite_ms=0)
             if free_pages * page_size < min_free_bytes:
                 return receipt
-            expected = content(connection)
+            expected = invariants(connection)
             started = time.monotonic_ns()
             connection.execute("VACUUM")
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             receipt["rewrite_ms"] = (time.monotonic_ns() - started) // 1_000_000
             connection.set_progress_handler(None, 0)
-            if content(connection) != expected:
+            if (connection.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+                    or not preserved(expected, invariants(connection))):
                 raise FenceError("resource fence storage compaction changed evidence")
             after_pages = connection.execute("PRAGMA page_count").fetchone()[0]
             receipt.update(compacted=True, after_bytes=after_pages * page_size,

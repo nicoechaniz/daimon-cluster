@@ -94,8 +94,10 @@ Once `--retire-history` reports `complete: true`, the same owning command with
 any resource still holds history beyond the retained window, skips when less
 than 64 MiB is reusable, caps lock waits at 100ms and runs VACUUM plus a WAL
 truncate checkpoint within `--retirement-seconds`. An interrupted rewrite
-rolls back and leaves the original file. Before returning, it verifies that
-every table's content is unchanged. The receipt reports bytes before and after,
+rolls back and leaves the original file. Renewals keep committing during the
+rewrite, so before returning it runs a quick integrity check and verifies that
+no position high-water, retirement count or signing key moved backwards or
+disappeared. The receipt reports bytes before and after,
 remaining reusable bytes and rewrite time; `error` is `retirement-incomplete`,
 `deadline` or `compaction-unavailable`, otherwise null. In steady state
 ordinary commits keep each resource at its retained window and SQLite reuses

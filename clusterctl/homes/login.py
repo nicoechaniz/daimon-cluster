@@ -13,6 +13,8 @@ from urllib.parse import urlencode, urlsplit
 
 from clusterd.auth import hash_token
 
+from .sessions import COOKIE_MAX_AGE, IDLE_SECONDS
+
 
 class Login:
     context = 'dm.home-login/v1'
@@ -119,7 +121,7 @@ class Login:
                     link=db.execute('SELECT * FROM google_links WHERE subject=?',(google['subject'],)).fetchone()
                     if not link or link['revoked'] or (link['actor'],link['revision']) != (subject.ref,subject.revision):
                         raise ValueError('login_identity_changed')
-                token=self.sessions._issue(db,home,origin,subject,min(7*86400,parent['expires']-now))
+                token=self.sessions._issue(db,home,origin,subject,min(IDLE_SECONDS,parent['expires']-now))
                 child=hash_token(token)
                 db.execute('INSERT INTO session_parents VALUES(?,?)',(child,parent['digest']))
                 # Credential revocation also invalidates ordinary home checks.
@@ -185,7 +187,7 @@ class Login:
                 link=db.execute('SELECT * FROM google_links WHERE subject=? AND revoked=0',(subject,)).fetchone()
                 actor=self.app.policy.current(link['actor'],link['revision']) if link else None
                 if not actor or actor.kind!='human': raise ValueError('google_account_not_linked')
-                session=self.sessions._issue(db,self.context,self.origin,actor,7*86400)
+                session=self.sessions._issue(db,self.context,self.origin,actor,IDLE_SECONDS)
                 db.execute('INSERT INTO google_sessions VALUES(?,?)',(hash_token(session),subject))
                 db.commit();return session,row['request']
             except BaseException:db.rollback();raise
@@ -253,6 +255,15 @@ class Google:
 
 
 # Plain reasons for the operator; every other refusal stays the generic denial.
+def passkey_offer(app,actor,token):
+    """Offer saving a passkey to a signed-in human who has none, while the
+    sign-in is still fresh enough for registration (15 minutes)."""
+    if not actor or actor.kind!='human' or not getattr(app,'passkeys',None):return False
+    with closing(app.sessions.connect()) as db:
+        if db.execute('SELECT 1 FROM passkeys WHERE actor=? AND revoked=0',(actor.ref,)).fetchone():return False
+        row=db.execute('SELECT created FROM sessions WHERE digest=?',(hash_token(token),)).fetchone() if token else None
+        return bool(row) and app.sessions.now(db)-row['created']<=900
+
 OPERATOR_RECOVERY_REFUSALS={
     'fresh_browser_sign_in_required':'No se pudo confirmar tu huella. Volvé a intentar y confirmá con tu huella cuando te lo pida.',
     'operator_recovery_request_unavailable':'Ese código ya no sirve: venció, ya se usó o se pidió antes de que se habilitara esta recuperación. Pedile a la persona que recargue su página y te pase el código nuevo.',
@@ -309,7 +320,7 @@ def routes(handler, app, method, data=b''):
                     '</p><p><a href="/">Volver al ingreso</a></p>'), 'text/html; charset=utf-8',
                     cookies=(set_cookie('__Host-google-flow','',0),));return True
             headers=[set_cookie('__Host-google-flow','',0)]
-            if session:headers.append(set_cookie('__Host-home',session,604800))
+            if session:headers.append(set_cookie('__Host-home',session,COOKIE_MAX_AGE))
             destination='/signin?'+urlencode({'request':continued}) if continued else '/?google-linked=1'
             handler.respond(303,b'',cookies=tuple(headers),headers=(('Location',destination),));return True
         if path=='/access':
@@ -336,6 +347,15 @@ def routes(handler, app, method, data=b''):
         if path in ('/','/signin'):
             if request and actor:
                 action,secret=sso.response(request,token)
+                if passkey_offer(app,actor,token):
+                    body=('<h1>Guardá tu huella</h1><p>Así la próxima vez entrás solo, sin códigos ni aprobaciones. '
+                        'Sirve la huella, la cara, el patrón o el PIN con que desbloqueás este teléfono.</p>'
+                        '<button id="passkey-action" data-mode="register">Guardar mi huella</button>'
+                        '<p id="passkey-status" role="status" aria-live="polite"></p>'
+                        '<form id="login-continue" method="post" action="'+html.escape(action,quote=True)+'"><input type="hidden" name="request" value="'+
+                        html.escape(request,quote=True)+'"><input type="hidden" name="response" value="'+secret+'"><button>Ahora no, seguir</button></form>')
+                    handler.respond(200,page('Guardá tu huella',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'),
+                                    'text/html; charset=utf-8',form_action=action);return True
                 body='<h1>Volviendo a tu espacio…</h1><form id="login-return" method="post" action="'+html.escape(action,quote=True)+'"><input type="hidden" name="request" value="'+html.escape(request,quote=True)+'"><input type="hidden" name="response" value="'+secret+'"><button>Continuar</button></form>'
                 handler.respond(200,page('Continuar',body,'<script src="/login.js" defer></script>'), 'text/html; charset=utf-8',form_action=action);return True
             continuation='/signin?'+urlencode({'request':request}) if request else '/'
@@ -344,7 +364,13 @@ def routes(handler, app, method, data=b''):
                       '<p role="status">Google quedó vinculado a tu identidad.</p>' if one('google-linked')=='1' else
                       '<p role="status">Google quedó desvinculado. Podés seguir usando tu huella.</p>' if one('google-unlinked')=='1' else '')
             if actor:
-                body='<h1>Hola, '+html.escape(actor.name)+'</h1><p>Tu identidad está disponible para nuestras homes. Cada espacio conserva sus permisos.</p><p><a href="/access/keys">Administrar huella y llaves</a></p>'
+                offer=passkey_offer(app,actor,token)
+                body='<h1>Hola, '+html.escape(actor.name)+'</h1>'
+                if offer:
+                    body+=('<p><strong>Todavía no guardaste tu huella.</strong> Guardala ahora y la próxima vez entrás solo, sin códigos. '
+                        'Sirve la huella, la cara, el patrón o el PIN de este teléfono.</p><button id="passkey-action" data-mode="register">Guardar mi huella</button>'
+                        '<p id="passkey-status" role="status" aria-live="polite"></p>')
+                body+='<p>Tu identidad está disponible para nuestras homes. Cada espacio conserva sus permisos.</p><p><a href="/access/keys">Administrar huella y llaves</a></p>'
                 if sso.google:
                     body+= ('<p>Google está vinculado a tu identidad.</p><form method="post" action="/google/unlink"><button>Desvincular Google</button></form>'
                         if sso.linked(actor) else '<form method="post" action="/google/link"><button>Vincular mi cuenta de Google</button></form>')
@@ -371,7 +397,7 @@ def routes(handler, app, method, data=b''):
                 if set(payload)!={'nonce','credential'}:raise ValueError('unexpected_passkey_fields')
                 result,session=app.passkeys.finish(home=sso.context,origin=sso.origin,mode=operation.split('-')[0],nonce=payload['nonce'],proof=cookie('__Host-home-passkey'),credential=payload['credential'],token=token,browser_proof=proof)
                 headers=[set_cookie('__Host-home-passkey','',0,True)]
-                if session:headers.append(set_cookie('__Host-home',session,604800))
+                if session:headers.append(set_cookie('__Host-home',session,COOKIE_MAX_AGE))
                 handler.respond(200,result,cookies=tuple(headers));return True
             if operation=='revoke' and set(payload)=={'id'}:
                 app.passkeys.revoke(home=sso.context,origin=sso.origin,token=token,browser_proof=proof,identifier=payload['id'])
@@ -403,7 +429,7 @@ def routes(handler, app, method, data=b''):
         if path=='/access/claim' and set(values)=={'code','request'}:
             result,session=app.sessions.claim(home=sso.context,origin=sso.origin,code=values['code'][0],proof=cookie('__Host-home-proof'),current_actor=app.policy.current)
             destination='/signin?'+urlencode({'request':values['request'][0]}) if values['request'][0] else '/'
-            if session:handler.respond(303,b'',cookies=(set_cookie('__Host-home',session,604800),),headers=(('Location',destination),))
+            if session:handler.respond(303,b'',cookies=(set_cookie('__Host-home',session,COOKIE_MAX_AGE),),headers=(('Location',destination),))
             else:handler.respond(200,page('Esperando aprobación','<h1>Todavía falta la aprobación</h1><p>Volvé atrás y continuá cuando tu daimon haya aprobado el código.</p>'),'text/html; charset=utf-8')
             return True
         if path in ('/google/link','/google/login') and set(values)<= {'request'}:

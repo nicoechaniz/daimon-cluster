@@ -7,8 +7,12 @@ approves one fresh browser request after a fresh sign-in of their own. The
 beneficiary still redeems it only in the browser holding the request proof.
 
 Nothing here creates identities, pairings, passkeys, audiences or roles, and
-nobody uses the home owner's credential. Grants are single-use and short-lived;
-codes that existed before the grant are refused. Grant and outcome history is
+nobody uses the home owner's credential. Ordinary grants are single-use and
+short-lived. A standing grant, issued only on the host operator's explicit
+decision, names the same exact operator and paired human but stays open until
+revoked: each approval still needs a fresh code from the beneficiary's own
+browser and a fresh passkey confirmation by the operator, and every approval
+is recorded. Codes that existed before the grant are refused. Grant and outcome history is
 private operational state.
 """
 from contextlib import closing
@@ -43,6 +47,9 @@ def ensure(db):
         operator TEXT NOT NULL, beneficiary TEXT NOT NULL, home TEXT NOT NULL,
         observed INTEGER NOT NULL, request TEXT);
     ''')
+    columns = {row[1] for row in db.execute('PRAGMA table_info(operator_recovery_grants)')}
+    if 'standing' not in columns:
+        db.execute('ALTER TABLE operator_recovery_grants ADD COLUMN standing INTEGER NOT NULL DEFAULT 0')
 
 
 def _history(db, grant, event, now, request=None):
@@ -57,11 +64,17 @@ def _text(value, name, limit=500):
     return value.strip()
 
 
-def issue(app, *, home, operator, reason, authorization, ttl=MAX_TTL):
-    """Host-operator selection: one operator, one current paired human, one use."""
+STANDING_EXPIRES = 2 ** 62  # sorts after any clock value; revocation ends it
+
+
+def issue(app, *, home, operator, reason, authorization, ttl=MAX_TTL, standing=False):
+    """Host-operator selection: one operator, one current paired human; one use
+    unless the host operator explicitly made it standing."""
     if home not in app.homes:
         raise ValueError('unknown_operator_recovery_home')
-    if type(ttl) is not int or not 60 <= ttl <= MAX_TTL:
+    if type(standing) is not bool:
+        raise ValueError('invalid_operator_recovery_standing')
+    if not standing and (type(ttl) is not int or not 60 <= ttl <= MAX_TTL):
         raise ValueError('invalid_operator_recovery_lifetime')
     reason, authorization = _text(reason, 'reason'), _text(authorization, 'authorization')
     beneficiary = app.authority.actor(app.authority.paired_human(home) or '')
@@ -78,13 +91,18 @@ def issue(app, *, home, operator, reason, authorization, ttl=MAX_TTL):
         try:
             ensure(db)
             now = app.sessions.now(db)
+            if standing and db.execute(
+                    'SELECT 1 FROM operator_recovery_grants WHERE standing=1 AND revoked=0 AND home=? AND '
+                    'beneficiary=? AND operator=?', (home, beneficiary.ref, actor.ref)).fetchone():
+                raise ValueError('operator_recovery_standing_grant_exists')
             grant = dict(id=identifier, home=home, beneficiary=beneficiary.ref,
                          beneficiary_revision=beneficiary.revision, operator=actor.ref,
                          operator_revision=actor.revision, reason=reason, authorization=authorization,
-                         created=now, expires=now + ttl)
+                         created=now, expires=STANDING_EXPIRES if standing else now + ttl,
+                         standing=int(standing))
             db.execute('INSERT INTO operator_recovery_grants(id,home,beneficiary,beneficiary_revision,operator,'
-                       'operator_revision,reason,authorization,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       tuple(grant.values()))
+                       'operator_revision,reason,authorization,created,expires,standing)'
+                       ' VALUES(?,?,?,?,?,?,?,?,?,?,?)', tuple(grant.values()))
             _history(db, grant, 'granted', now)
             db.commit()
         except BaseException:
@@ -92,7 +110,8 @@ def issue(app, *, home, operator, reason, authorization, ttl=MAX_TTL):
             raise
     return {'schema': SCHEMA, 'grant': identifier, 'home': home, 'home_name': app.homes[home]['name'],
             'beneficiary': {'ref': beneficiary.ref, 'name': beneficiary.name},
-            'operator': {'ref': actor.ref, 'name': actor.name}, 'expires_at': now + ttl,
+            'operator': {'ref': actor.ref, 'name': actor.name},
+            'expires_at': None if standing else now + ttl, 'standing': standing,
             'approval': 'pending-fresh-browser-request', 'device_sign_in': 'not-observed'}
 
 
@@ -104,7 +123,7 @@ def revoke(app, grant_id):
             row = db.execute('SELECT * FROM operator_recovery_grants WHERE id=?', (grant_id,)).fetchone()
             if not row:
                 raise ValueError('operator_recovery_grant_unavailable')
-            if not row['revoked'] and row['used'] is None:
+            if not row['revoked'] and (row['used'] is None or row['standing']):
                 db.execute('UPDATE operator_recovery_grants SET revoked=1 WHERE id=?', (grant_id,))
                 _history(db, row, 'revoked', app.sessions.now(db))
             db.commit()
@@ -131,8 +150,10 @@ def report(app, grant_id=None):
             result.append({'grant': row['id'], 'home': row['home'], 'beneficiary': row['beneficiary'],
                            'operator': row['operator'], 'reason': row['reason'],
                            'authorization': row['authorization'], 'created': row['created'],
-                           'expires_at': row['expires'],
-                           'state': ('revoked' if row['revoked'] else 'approved' if row['used'] is not None
+                           'expires_at': None if row['standing'] else row['expires'],
+                           'standing': bool(row['standing']),
+                           'state': ('revoked' if row['revoked'] else 'standing' if row['standing']
+                                     else 'approved' if row['used'] is not None
                                      else 'expired' if row['expires'] <= now else 'open'),
                            'device_sign_in': ('claimed-by-requesting-browser' if claimed else
                                               'not-claimed' if claimed is False else 'not-applicable'),
@@ -141,14 +162,14 @@ def report(app, grant_id=None):
 
 
 def pending(app, operator):
-    """Open grants naming this exact signed-in operator revision."""
+    """Open grants naming this signed-in operator (standing ones follow its current revision)."""
     with closing(app.sessions.connect()) as db:
         ensure(db)
         now = app.sessions.now(db)
         return [dict(row) for row in db.execute(
-            'SELECT id,home,beneficiary,expires FROM operator_recovery_grants WHERE operator=? AND '
-            'operator_revision=? AND used IS NULL AND revoked=0 AND expires>? ORDER BY created',
-            (operator.ref, operator.revision, now))]
+            'SELECT id,home,beneficiary,expires,standing FROM operator_recovery_grants WHERE operator=? AND '
+            'revoked=0 AND ((standing=0 AND operator_revision=? AND used IS NULL AND expires>?) OR standing=1)'
+            ' ORDER BY standing, created', (operator.ref, operator.revision, now))]
 
 
 def approve(app, *, token, browser_proof, grant_id, code):
@@ -167,12 +188,16 @@ def approve(app, *, token, browser_proof, grant_id, code):
             operator = app.passkeys.elevated(db, sso.context, sso.origin, token, browser_proof)
             now = app.sessions.now(db)
             grant = db.execute('SELECT * FROM operator_recovery_grants WHERE id=?', (grant_id,)).fetchone()
-            if (not grant or grant['revoked'] or grant['used'] is not None or grant['expires'] <= now
-                    or grant['home'] not in app.homes):
+            standing = bool(grant and grant['standing'])
+            if (not grant or grant['revoked'] or (not standing and (grant['used'] is not None
+                    or grant['expires'] <= now)) or grant['home'] not in app.homes):
                 raise ValueError('operator_recovery_grant_unavailable')
-            if (operator.ref, operator.revision) != (grant['operator'], grant['operator_revision']):
+            if operator.ref != grant['operator'] or (not standing and operator.revision != grant['operator_revision']):
                 raise ValueError('operator_recovery_wrong_operator')
-            beneficiary = app.policy.current(grant['beneficiary'], grant['beneficiary_revision'])
+            # A standing grant follows the same person's current revision while
+            # they remain the home's paired human; an ordinary one is exact.
+            beneficiary = (app.authority.actor(grant['beneficiary']) if standing else
+                           app.policy.current(grant['beneficiary'], grant['beneficiary_revision']))
             if (not beneficiary or beneficiary.kind != 'human' or not beneficiary.enabled
                     or app.authority.paired_human(grant['home']) != beneficiary.ref):
                 raise ValueError('operator_recovery_beneficiary_changed')
@@ -183,8 +208,8 @@ def approve(app, *, token, browser_proof, grant_id, code):
                 raise ValueError('operator_recovery_request_unavailable')
             db.execute('UPDATE requests SET actor=?,revision=? WHERE code=? AND actor IS NULL AND claimed=0',
                        (beneficiary.ref, beneficiary.revision, code))
-            if db.execute('UPDATE operator_recovery_grants SET used=?,request=? WHERE id=? AND used IS NULL',
-                          (now, code, grant_id)).rowcount != 1:
+            if db.execute('UPDATE operator_recovery_grants SET used=?,request=? WHERE id=? AND '
+                          '(used IS NULL OR standing=1)', (now, code, grant_id)).rowcount != 1:
                 raise ValueError('operator_recovery_grant_unavailable')
             _history(db, grant, 'approved', now, _digest(code))
             db.commit()
@@ -212,6 +237,8 @@ def main(argv=None):
     grant.add_argument('--reason', required=True)
     grant.add_argument('--authorization', required=True)
     grant.add_argument('--ttl', type=int, default=MAX_TTL)
+    grant.add_argument('--standing', action='store_true',
+                       help='stay open until revoked (explicit host-operator decision)')
     sub.add_parser('report').add_argument('--grant')
     sub.add_parser('revoke').add_argument('--grant', required=True)
     args = parser.parse_args(argv)
@@ -229,7 +256,7 @@ def main(argv=None):
     app = SimpleNamespace(homes=config['homes'], authority=authority, sessions=sessions)
     if args.command == 'grant':
         result = issue(app, home=args.home, operator=args.operator, reason=args.reason,
-                       authorization=args.authorization, ttl=args.ttl)
+                       authorization=args.authorization, ttl=args.ttl, standing=args.standing)
     elif args.command == 'revoke':
         revoke(app, args.grant)
         result = report(app, args.grant)

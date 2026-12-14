@@ -251,6 +251,14 @@ class Google:
         return claims
 
 
+
+# Plain reasons for the operator; every other refusal stays the generic denial.
+OPERATOR_RECOVERY_REFUSALS={
+    'fresh_browser_sign_in_required':'No se pudo confirmar tu huella. Volvé a intentar y confirmá con tu huella cuando te lo pida.',
+    'operator_recovery_request_unavailable':'Ese código ya no sirve: venció, ya se usó o se pidió antes de que se habilitara esta recuperación. Pedile a la persona que recargue su página y te pase el código nuevo.',
+    'operator_recovery_grant_unavailable':'Esta recuperación ya no está habilitada: venció o ya se usó. Pedile a tu daimon que la habilite de nuevo.',
+}
+
 def routes(handler, app, method, data=b''):
     """Explicit trusted origin; isolated content and home handlers stay separate."""
     import html
@@ -315,13 +323,13 @@ def routes(handler, app, method, data=b''):
             if not grants:
                 body='<h1>Sin recuperaciones pendientes</h1><p>No hay una recuperación autorizada a tu nombre en este momento.</p>'
             else:
-                body='<h1>Aprobar un ingreso por otra persona</h1><p>Usá esto solo cuando la persona indicada te lo pida y te pase el código que ve ahora en su propio navegador. Si tu ingreso tiene más de 15 minutos, volvé a entrar con tu huella primero.</p>'
+                body='<h1>Aprobar un ingreso por otra persona</h1><p>Usá esto solo cuando la persona indicada te lo pida y te pase el código que ve ahora en su propio navegador. Al aprobar, confirmás con tu huella ahí mismo.</p><p id="passkey-status" role="status" aria-live="polite"></p>'
                 for grant in grants:
                     beneficiary=app.authority.actor(grant['beneficiary'])
                     body+=('<form method="post" action="/access/operator-recovery"><p>'+html.escape(beneficiary.name if beneficiary else grant['beneficiary'])+
                         ' · '+html.escape(app.homes.get(grant['home'],{}).get('name',''))+'</p><input type="hidden" name="grant" value="'+html.escape(grant['id'],quote=True)+
                         '"><label>Código de su navegador <input name="code" autocomplete="off" inputmode="text" maxlength="10" required></label><button>Aprobar este ingreso</button></form>')
-            handler.respond(200,page('Recuperación asistida',body), 'text/html; charset=utf-8');return True
+            handler.respond(200,page('Recuperación asistida',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8');return True
         if path=='/access/keys':
             if not actor: raise ValueError('human_login_required')
             handler.respond(200,key_page(app,actor), 'text/html; charset=utf-8');return True
@@ -380,8 +388,15 @@ def routes(handler, app, method, data=b''):
             handler.respond(303,b'',headers=(('Location','/?google-unlinked=1'),));return True
         if path=='/access/operator-recovery' and set(values)=={'grant','code'}:
             from . import operator_recovery
-            result=operator_recovery.approve(app,token=token,browser_proof=cookie('__Host-home-proof'),
-                grant_id=values['grant'][0],code=values['code'][0])
+            try:
+                result=operator_recovery.approve(app,token=token,browser_proof=cookie('__Host-home-proof'),
+                    grant_id=values['grant'][0],code=values['code'][0])
+            except ValueError as exc:
+                reason=OPERATOR_RECOVERY_REFUSALS.get(str(exc))
+                if reason is None:raise
+                handler.respond(403,page('Ingreso no aprobado','<h1>Todavía no se aprobó</h1><p>'+reason+
+                    '</p><p><a href="/access/operator-recovery">Volver a intentar</a></p>'),'text/html; charset=utf-8')
+                return True
             handler.respond(200,page('Ingreso aprobado','<h1>Ingreso aprobado</h1><p>'+html.escape(result['beneficiary'])+
                 ' ya puede tocar «Continuar después de aprobar» en su navegador. El ingreso se completa solo ahí.</p>'),'text/html; charset=utf-8')
             return True

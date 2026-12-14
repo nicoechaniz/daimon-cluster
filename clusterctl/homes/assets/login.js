@@ -13,6 +13,15 @@
     try {await client.login();unlink.submit();}
     catch {status.textContent="No se completó la confirmación. Google sigue vinculado.";button.disabled=false;}
   });
+  for(const form of document.querySelectorAll('form[action="/access/operator-recovery"]')) if(status)
+    form.addEventListener("submit",async event => {
+      if(!client.supported()) return; // A sign-in under 15 minutes still approves without a new ceremony.
+      event.preventDefault();
+      const button=form.querySelector("button");button.disabled=true;
+      status.textContent="Confirmá con tu huella para aprobar…";
+      try {await client.login();form.submit();}
+      catch {status.textContent="No se completó la confirmación. El ingreso todavía no se aprobó.";button.disabled=false;}
+    });
   if(!action || !status) return;
   async function login(){
     action.disabled=true;status.textContent="Seguí la indicación de tu teléfono…";

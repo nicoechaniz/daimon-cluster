@@ -192,6 +192,7 @@ def test_http_operator_page_requires_login_origin_and_exact_form(login_system):
         assert status in (401, 403, 404)  # same as /access/keys without a session
         status, page = call('GET', '/access/operator-recovery', {'Host': 'auth.example.test', 'Cookie': '__Host-home=' + token})
         assert status == 200 and identifier.encode() in page and b'Other' in page
+        assert b'/login.js' in page and b'passkey-status' in page  # approval asks for the passkey in place
         form = urlencode({'grant': identifier, 'code': code})
         for origin in ('https://two.example.test', 'null'):
             status, _ = call('POST', '/access/operator-recovery',
@@ -200,6 +201,10 @@ def test_http_operator_page_requires_login_origin_and_exact_form(login_system):
         status, _ = call('POST', '/access/operator-recovery', {'Host': 'auth.example.test',
             'Origin': app.sso.origin, 'Cookie': '__Host-home=' + token}, urlencode({'grant': identifier, 'code': code, 'actor': 'human'}))
         assert status >= 400
+        stale = urlencode({'grant': identifier, 'code': 'AAAAAAAAAA'})
+        status, body = call('POST', '/access/operator-recovery', {'Host': 'auth.example.test',
+            'Origin': app.sso.origin, 'Cookie': '__Host-home=' + token}, stale)
+        assert status == 403 and 'recargue su página'.encode() in body  # plain reason, grant kept
         status, body = call('POST', '/access/operator-recovery', {'Host': 'auth.example.test',
             'Origin': app.sso.origin, 'Cookie': '__Host-home=' + token}, form)
         assert status == 200 and b'Other' in body

@@ -15,6 +15,8 @@ import re
 from urllib.parse import urlsplit
 
 from clusterd.auth import hash_token
+
+from .sessions import IDLE_SECONDS
 from webauthn import (
     generate_registration_options,
     generate_authentication_options,
@@ -348,7 +350,7 @@ class Passkeys:
                     "UPDATE passkeys SET counter=? WHERE id=?",
                     (verified.new_sign_count, identifier),
                 )
-                session = self.sessions._issue(db, home, origin, subject, 7 * 86400)
+                session = self.sessions._issue(db, home, origin, subject, IDLE_SECONDS)
                 db.execute(
                     "INSERT INTO passkey_sessions VALUES(?,?)",
                     (hash_token(session), identifier),

@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit, urlencode
 from .authority import NativeAuthority
 from .policy import Policy, validate_audience
 from .registry import Registry, projection_digest
-from .sessions import Sessions
+from .sessions import COOKIE_MAX_AGE, Sessions
 from .styles import StyleConsumer
 
 MAX_MANIFEST = 8 * 1024 * 1024
@@ -1525,7 +1525,7 @@ def handler(app, *, owner=False):
                     proof=cookies['__Host-home-sso'].value if cookies.get('__Host-home-sso') else ''
                     session,destination=app.sso.redeem(home,origin,payload['request'][0],payload['response'][0],proof)
                     self.respond(303,b'',cookies=(
-                        f'__Host-home={session}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800',
+                        f'__Host-home={session}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE}',
                         '__Host-home-sso=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'),
                         headers=(('Location',destination),))
                     return
@@ -1544,7 +1544,7 @@ def handler(app, *, owner=False):
                     if not credential:
                         raise ValueError("entry_link_not_approved")
                     self.respond(200, {"status": "approved", "return": destination}, cookies=(
-                        f"__Host-home={credential}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800",
+                        f"__Host-home={credential}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE}",
                         f"__Host-home-proof={payload['proof']}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=900"))
                     return
                 if path.startswith('/access/passkeys/') and app.passkeys:
@@ -1570,7 +1570,7 @@ def handler(app, *, owner=False):
                             credential=payload['credential'], token=token, browser_proof=browser_proof)
                         headers = ['__Host-home-passkey=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0']
                         if session:
-                            headers.append(f'__Host-home={session}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800')
+                            headers.append(f'__Host-home={session}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE}')
                         self.respond(200, result, cookies=tuple(headers))
                     elif operation == 'revoke':
                         if set(payload) != {'id'}:
@@ -1616,14 +1616,14 @@ def handler(app, *, owner=False):
                     if credential:
                         if 'text/html' in self.headers.get('Accept', ''):
                             self.respond(303, b'', headers=(('Location', destination),), cookies=(
-                                f'__Host-home={credential}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800',))
+                                f'__Host-home={credential}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE}',))
                             return
                         self.respond(
                             200,
                             b'<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/home.css"><main><h1>Signed in</h1><a href="/">Open home</a></main></html>',
                             "text/html",
                             cookies=(
-                                f"__Host-home={credential}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800",
+                                f"__Host-home={credential}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE}",
                             ),
                         )
                     else:

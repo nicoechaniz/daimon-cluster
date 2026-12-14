@@ -163,6 +163,56 @@ def test_grant_and_code_are_single_use(login_system):
         recovery.approve(app, token=token, browser_proof='', grant_id=another, code=second)
 
 
+def test_standing_grant_approves_each_fresh_code_until_revoked(login_system, monkeypatch):
+    app, clock = login_system
+    token, _ = master(app)
+    identifier = grant(app, standing=True)
+    with pytest.raises(ValueError, match='standing_grant_exists'):
+        grant(app, standing=True)
+    stale, _ = browser(app)  # codes are still never older than the grant... nor reused
+    for _ in range(2):
+        code, proof = browser(app)
+        recovery.approve(app, token=token, browser_proof='', grant_id=identifier, code=code)
+        assert claim(app, code, proof)[0]['status'] == 'approved'
+        with pytest.raises(ValueError, match='request_unavailable'):
+            recovery.approve(app, token=token, browser_proof='', grant_id=identifier, code=code)
+    receipt = recovery.report(app, identifier)['grants'][0]
+    assert (receipt['state'], receipt['standing'], receipt['expires_at']) == ('standing', True, None)
+    assert [h['event'] for h in receipt['history']] == ['granted', 'approved', 'approved']
+    operator = app.sso.identity(token)
+    assert [g['id'] for g in recovery.pending(app, operator)] == [identifier]
+    recovery.revoke(app, identifier)
+    code, _ = browser(app)
+    with pytest.raises(ValueError, match='grant_unavailable'):
+        recovery.approve(app, token=token, browser_proof='', grant_id=identifier, code=code)
+    assert recovery.pending(app, operator) == []
+
+
+def test_used_sessions_slide_and_unused_ones_end_after_idle(login_system):
+    from clusterctl.homes.sessions import IDLE_SECONDS
+    app, clock = login_system
+    token, _ = master(app)
+    for _ in range(4):  # a year of use, one visit every 80 days
+        clock[0] += 80 * 86400
+        assert app.sso.identity(token) is not None
+    clock[0] += IDLE_SECONDS + 1  # then 90 days without use
+    assert app.sso.identity(token) is None
+
+
+def test_signed_in_human_without_passkey_is_offered_one_while_fresh(login_system):
+    from clusterctl.homes.login import passkey_offer
+    app, clock = login_system
+    token, _ = master(app)
+    actor = app.sso.identity(token)
+    assert not passkey_offer(app, actor, token)  # already has one
+    with closing(app.sessions.connect()) as db:
+        db.execute('UPDATE passkeys SET revoked=1')
+        db.commit()
+    assert passkey_offer(app, actor, token)
+    clock[0] += 901  # registration needs a sign-in under 15 minutes
+    assert not passkey_offer(app, actor, token)
+
+
 def test_grant_issue_is_narrow(login_system):
     app, _ = login_system
     with pytest.raises(ValueError, match='another_human'):
@@ -192,6 +242,7 @@ def test_http_operator_page_requires_login_origin_and_exact_form(login_system):
         assert status in (401, 403, 404)  # same as /access/keys without a session
         status, page = call('GET', '/access/operator-recovery', {'Host': 'auth.example.test', 'Cookie': '__Host-home=' + token})
         assert status == 200 and identifier.encode() in page and b'Other' in page
+        assert b'/login.js' in page and b'passkey-status' in page  # approval asks for the passkey in place
         form = urlencode({'grant': identifier, 'code': code})
         for origin in ('https://two.example.test', 'null'):
             status, _ = call('POST', '/access/operator-recovery',
@@ -200,6 +251,10 @@ def test_http_operator_page_requires_login_origin_and_exact_form(login_system):
         status, _ = call('POST', '/access/operator-recovery', {'Host': 'auth.example.test',
             'Origin': app.sso.origin, 'Cookie': '__Host-home=' + token}, urlencode({'grant': identifier, 'code': code, 'actor': 'human'}))
         assert status >= 400
+        stale = urlencode({'grant': identifier, 'code': 'AAAAAAAAAA'})
+        status, body = call('POST', '/access/operator-recovery', {'Host': 'auth.example.test',
+            'Origin': app.sso.origin, 'Cookie': '__Host-home=' + token}, stale)
+        assert status == 403 and 'recargue su página'.encode() in body  # plain reason, grant kept
         status, body = call('POST', '/access/operator-recovery', {'Host': 'auth.example.test',
             'Origin': app.sso.origin, 'Cookie': '__Host-home=' + token}, form)
         assert status == 200 and b'Other' in body

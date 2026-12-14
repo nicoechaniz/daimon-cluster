@@ -22,6 +22,13 @@ from clusterd.auth import hash_token
 
 from .policy import Actor
 
+# A browser session stays signed in while it is used: each use renews it (at
+# most once a day) and it ends after this long without use. The cookie only
+# carries the token; server-side expiry and revocation decide.
+IDLE_SECONDS = 90 * 86400
+RENEW_INTERVAL = 86400
+COOKIE_MAX_AGE = 400 * 86400  # browsers cap cookie lifetime near 400 days
+
 
 class Sessions:
     def __init__(self, directory: Path, *, clock=lambda: int(time.time())):
@@ -104,7 +111,7 @@ class Sessions:
         )
         return token
 
-    def issue(self, *, home: str, origin: str, subject: Actor, ttl=7 * 86400):
+    def issue(self, *, home: str, origin: str, subject: Actor, ttl=IDLE_SECONDS):
         if not subject.enabled or not 1 <= ttl <= 366 * 86400:
             raise ValueError("invalid_home_session_grant")
         with closing(self.connect()) as db:
@@ -136,6 +143,19 @@ class Sessions:
             row = source
         return False
 
+    def renew(self, db, row, now):
+        """Slide a used session and its sign-in ancestry to now + IDLE_SECONDS."""
+        until = now + IDLE_SECONDS
+        for _ in range(8):
+            if row['expires'] < until - RENEW_INTERVAL:
+                db.execute('UPDATE sessions SET expires=? WHERE digest=? AND revoked=0 AND expires<?',
+                           (until, row['digest'], until))
+            parent = db.execute('SELECT parent FROM session_parents WHERE child=?',
+                                (row['digest'],)).fetchone()
+            row = parent and db.execute('SELECT * FROM sessions WHERE digest=?', (parent['parent'],)).fetchone()
+            if not row:
+                return
+
     def resolve(self, token, *, home, origin):
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
             return None
@@ -152,6 +172,8 @@ class Sessions:
                     and row["origin"] == origin
                     and self.active(db, row, now)
                 )
+                if valid:
+                    self.renew(db, row, now)
                 db.commit()
                 return dict(row) if valid else None
             except BaseException:
@@ -348,7 +370,7 @@ class Sessions:
                         raise ValueError("home_pairing_unavailable")
                     db.commit()
                     return {"status": "approved"}, token
-                token = self._issue(db, home, origin, subject, 7 * 86400, token)
+                token = self._issue(db, home, origin, subject, IDLE_SECONDS, token)
                 db.execute("UPDATE requests SET claimed=1 WHERE code=?", (code,))
                 db.commit()
                 return {"status": "approved"}, token

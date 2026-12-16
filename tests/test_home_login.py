@@ -332,3 +332,26 @@ def test_official_google_verifier_checks_real_signed_claims(tmp_path, monkeypatc
         with pytest.raises(ValueError):google.exchange('code','verifier','expected-nonce','https://auth.example.test/google/callback')
     else:
         assert google.exchange('code','verifier','expected-nonce','https://auth.example.test/google/callback')['sub']=='stable-google-sub'
+
+
+def test_slow_sign_in_starts_again_at_its_destination(login_system):
+    app, clock = login_system
+    token, _ = master(app)
+    origin = app.homes['two']['public_url']
+    request, _ = app.sso.begin('two', origin, '/view/' + 'a' * 32 + '?display=work')
+    assert app.sso.restart(request) is None
+    with closing(app.sessions.connect()) as db:
+        db.execute('UPDATE login_requests SET expires=1 WHERE id=?', (request,)); db.commit()
+    with pytest.raises(ValueError, match='login_request_unavailable'):
+        app.sso.response(request, token)
+    again = app.sso.restart(request)
+    assert again == origin + '/access/sso/start?return=%2Fview%2F' + 'a' * 32 + '%3Fdisplay%3Dwork'
+    assert app.sso.restart('unknown') == '/'
+    with serving(handler(app)) as base:
+        def signin(value):
+            connection = HTTPConnection(urlsplit(base).netloc)
+            connection.request('GET', '/signin?request=' + value, headers={
+                'Host': 'auth.example.test', 'Cookie': '__Host-home=' + token})
+            response = connection.getresponse(); response.read()
+            return response.status, response.getheader('Location')
+        assert signin(request) == (303, again) and signin('used') == (303, '/')

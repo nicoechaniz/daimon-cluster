@@ -69,22 +69,47 @@ def test_readable_link_follows_current_work_without_widening_access(tmp_path):
         assert "Informe dos" in get("/view/" + "a" * 32, "human-one")[1]
 
 
-def test_signed_out_reader_gets_the_same_sign_in_for_private_and_unknown_names():
-    class Request(handler(SimpleNamespace(
-            sso=SimpleNamespace(origin="https://auth.test"), designs=None, narrator_socket=None, passkeys=None,
-            authority=None, service_deployments=None, client_example=False, launcher=None,
-            homes={"one": {}}, config={}, named=lambda *_: None))):
-        def __init__(self, path):
-            self.path, self.command, self.headers, self.answer = path, "GET", {}, None
+def request(path, subject=None, **headers):
+    application = SimpleNamespace(
+        sso=SimpleNamespace(origin="https://auth.test"), designs=None, narrator_socket=None, passkeys=None,
+        authority=None, service_deployments=None, client_example=False, homes={"one": {}}, config={},
+        named=lambda *_: None, selected=lambda *_: None)
+
+    class Request(handler(application)):
+        def __init__(self):
+            self.path, self.command, self.headers, self.answer = path, "GET", headers, None
 
         def context(self, **_):
-            return "one", "https://one.test", None, False, {}, ""
+            return "one", "https://one.test", subject, False, {}, ""
 
         def respond(self, status, body, *_, headers=(), **__):
-            self.answer = status, dict(headers).get("Location")
+            self.answer = status, dict(headers).get("Location"), body
 
-    for path, expected in (("/doc/privado", "%2Fdoc%2Fprivado"),
-                           ("/doc/nada?version=" + "1" * 64, "%2Fdoc%2Fnada%3Fversion%3D" + "1" * 64)):
-        request = Request(path)
-        request.do_GET()
-        assert request.answer == (303, "/access/sso/start?return=" + expected)
+    value = Request()
+    value.do_GET()
+    return value.answer
+
+
+BROWSER = {"Accept": "text/html,*/*"}
+
+
+def test_signed_out_person_is_led_to_sign_in_and_back():
+    view = "/view/" + "a" * 32 + "?display=work"
+    for path, headers, back in (
+            ("/doc/privado", {}, "%2Fdoc%2Fprivado"),
+            ("/doc/nada?version=" + "1" * 64, {}, "%2Fdoc%2Fnada%3Fversion%3D" + "1" * 64),
+            (view, BROWSER, "%2Fview%2F" + "a" * 32 + "%3Fdisplay%3Dwork"),
+            (view, {"Sec-Fetch-Dest": "document"}, "%2Fview%2F" + "a" * 32 + "%3Fdisplay%3Dwork")):
+        assert request(path, **headers)[:2] == (303, "/access/sso/start?return=" + back)
+    assert request(view)[0] == request(view, **{"Sec-Fetch-Dest": "iframe"}, **BROWSER)[0] == 404
+
+
+def test_signed_in_person_sees_which_account_lacks_access():
+    ani = SimpleNamespace(name="Ani <x>", kind="human")
+    for path in ("/view/" + "a" * 32, "/doc/nada"):
+        status, location, body = request(path, ani, **BROWSER)
+        assert (status, location) == (404, None)
+        assert b"Ani &lt;x&gt;" in body and b"https://auth.test/" in body
+        assert "No podés ver este trabajo".encode() in body
+        assert b"not available to you" in request(path, ani, **BROWSER, **{"Accept-Language": "en-US"})[2]
+    assert request("/doc/nada", ani)[2] == {}

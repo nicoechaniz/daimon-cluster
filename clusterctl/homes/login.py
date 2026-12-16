@@ -80,12 +80,23 @@ class Login:
         with closing(self.sessions.connect()) as db:
             now=self.sessions.now(db)
             db.execute('DELETE FROM login_responses WHERE expires<?',(now,))
-            db.execute('DELETE FROM login_requests WHERE expires<?',(now,))
-            if db.execute('SELECT count(*) FROM login_requests WHERE home=?',(home,)).fetchone()[0] >= 1000:
+            # An expired request authorizes nothing. Its destination stays for an
+            # hour so that a slow sign-in can start again instead of dying.
+            db.execute('DELETE FROM login_requests WHERE expires<?',(now-3600,))
+            if db.execute('SELECT count(*) FROM login_requests WHERE home=? AND expires>=?',(home,now)).fetchone()[0] >= 1000:
                 raise ValueError('login_busy')
             db.execute('INSERT INTO login_requests VALUES(?,?,?,?,?,?)',
                        (identifier,home,origin,destination,hash_token(proof),now+300))
         return identifier,proof
+
+    def restart(self, request):
+        """Where to begin again when a request can no longer be answered, or None."""
+        with closing(self.sessions.connect()) as db:
+            row = db.execute('SELECT * FROM login_requests WHERE id=?',(request,)).fetchone()
+            if row and row['expires']>self.sessions.now(db): return None
+        home = self.app.homes.get(row['home']) if row else None
+        if not home or row['origin']!=home['public_url']: return '/'
+        return row['origin']+'/access/sso/start?'+urlencode({'return':row['destination']})
 
     def response(self, request, parent_token):
         if not self.identity(parent_token): raise ValueError('human_login_required')
@@ -345,6 +356,8 @@ def routes(handler, app, method, data=b''):
             if not actor: raise ValueError('human_login_required')
             handler.respond(200,key_page(app,actor), 'text/html; charset=utf-8');return True
         if path in ('/','/signin'):
+            if request and actor and (again:=sso.restart(request)):
+                handler.respond(303,b'',headers=(('Location',again),));return True
             if request and actor:
                 action,secret=sso.response(request,token)
                 if passkey_offer(app,actor,token):

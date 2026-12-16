@@ -976,6 +976,29 @@ def handler(app, *, owner=False):
             subject = app.identity(token, home, origin)
             return home, origin, subject, network == "1", cookies, token
 
+        def work_unavailable(self, subject, vpn):
+            """A person gets a way forward; private and unknown works look alike."""
+            destination = self.headers.get("Sec-Fetch-Dest")
+            person = destination == "document" or (
+                not destination and "text/html" in self.headers.get("Accept", ""))
+            if not subject and not vpn and app.sso and (person or self.path.startswith("/doc/")):
+                self.respond(303, b"", headers=(
+                    ("Location", "/access/sso/start?return=" + quote(return_target(self.path), safe="")),))
+                return
+            if not subject or not person:
+                raise ValueError("preview_denied")
+            english = self.headers.get("Accept-Language", "es").lower().startswith("en")
+            title, who, hint, change, back = (
+                ("This work is not available to you", "You are signed in as", "It may not be shared with this "
+                 "account, or it may no longer exist. Ask whoever sent you the link to share it with you.",
+                 "Use another account", "Home") if english else
+                ("No podés ver este trabajo", "Entraste como", "Puede que no esté compartido con esta cuenta o que "
+                 "ya no exista. Pedile a quien te pasó el enlace que lo comparta con vos.",
+                 "Usar otra cuenta", "Inicio"))
+            account = (f'<p><a href="{html.escape(app.sso.origin, quote=True)}/">{change}</a></p>' if app.sso and not vpn else "")
+            self.respond(404, f"""<!doctype html><html lang="{'en' if english else 'es'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script></head><body><main><h1>{title}</h1><p>{who} <strong>{html.escape(subject.name)}</strong>. {hint}</p>{account}<p><a href="/">← {back}</a></p></main></body></html>""".encode(),
+                         "text/html; charset=utf-8")
+
         def do_HEAD(self):
             self.do_GET()
 
@@ -1171,13 +1194,7 @@ def handler(app, *, owner=False):
                     if readable:
                         reference = app.named(home, path.removeprefix("/doc/"), subject, vpn)
                         if reference is None:
-                            # The same answer for private and unknown names.
-                            if subject or vpn or not app.sso:
-                                raise ValueError("preview_denied")
-                            target = urlsplit(self.path)
-                            destination = return_target(path + ("?" + target.query if target.query else ""))
-                            self.respond(303, b"", headers=(
-                                ("Location", "/access/sso/start?return=" + quote(destination, safe="")),))
+                            self.work_unavailable(subject, vpn)
                             return
                     else:
                         reference = path.removeprefix("/view/")
@@ -1198,7 +1215,8 @@ def handler(app, *, owner=False):
                         raise ValueError("invalid_display_mode")
                     selected = app.selected(home, reference, version, subject, vpn)
                     if not selected:
-                        raise ValueError("preview_denied")
+                        self.work_unavailable(subject, vpn)
+                        return
                     if selected["kind"] == "link":
                         # Resolve only after the same current and historical
                         # audience checks as artifact reads. Never fetch the

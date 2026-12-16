@@ -144,10 +144,13 @@ class Narrator:
         chars = sum(len(p["text"]) for p in value["pieces"])
         if chars < MIN_CHARS or value["own_player"]:
             return {"state": "none"}
+        # Observe running work before files: a piece finishing in between then
+        # reads as generating once more, never as abandoned.
+        running = any(p["digest"] in self.running for p in value["pieces"])
         sizes = [self.size(p["digest"]) for p in value["pieces"]]
         if all(sizes):
             state = "ready"
-        elif any(p["digest"] in self.running for p in value["pieces"]):
+        elif running:
             state = "generating"
         elif identity in self.failed:
             state = "failed"

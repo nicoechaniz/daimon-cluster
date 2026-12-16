@@ -100,3 +100,53 @@ model inputs. A successful provider metadata request is not a human response.
 Keep one small result per receiver and the original unresolved operation. Remove
 only consumed task-owned credential staging after exact receiving verification;
 never publish credential bytes or put them in command arguments/diagnostics.
+
+## Shared-login renewal across bodies
+
+Several bodies can hold copies of one account's Codex login. Every copy carries
+the same refresh token, and the provider rotates it on each refresh. The first
+client that refreshes keeps working. The other copies stop when their access
+token expires, about ten days after the last refresh. On 2026-12-15 five
+holders' copies expired together: their bodies had moved to another harness,
+nothing refreshed them, and their daily memory workers and native daemons got
+`unauthorized`.
+
+`tools/renew_shared_codex_login.py` keeps every copy current from one renewer
+body. Its owner-private config (`cluster.shared-codex-login/v1`) names the
+holders as existing preventive-sysops targets with their homes. It also names
+the SHA256 of the selected account ID, the renewer's Codex binary, a private
+runtime directory and a state directory. Each finite pass does the following:
+
+1. It observes each holder and reads bounded metadata only: file and account
+   digests, last refresh, access expiry and a provider catalog check.
+2. It selects the valid same-account copy with the newest refresh as the source.
+3. If the source is older than `refresh_after_seconds` (default six days, before
+   Codex's own proactive refresh), it refreshes the source once. The refresh
+   runs on the renewer in a private temporary Codex home, through the native
+   app-server `account/read(refreshToken:true)`, and its result is verified.
+4. It installs the source on each holder whose copy differs. The install uses a
+   compare-and-swap on the previous digest and keeps the exact preimage under
+   `~/.codex/provider-login-history/<sha256>/auth.json`. It never touches a
+   different account.
+5. It asks each changed holder's running native daemon for a guarded reload,
+   through the body's own maintained activity client. The helper is found in
+   the working directory of one of the owner's running services. A second
+   success on account and rate limits is the proof.
+
+Credential bytes travel only on the transport's stdin. Argv, output, logs and
+`status.json` carry metadata only. A pass starts no model turn and replays no
+input.
+
+`--force-refresh` performs a renewal now. `--reload-all` also reloads unchanged
+holders. Use it only once after the helper discovery changes: a daemon that
+already holds the current file treats `refreshToken:true` as a real refresh.
+The next ordinary pass then redistributes that newer copy.
+
+Receiving record, 2026-12-16: the renewer host runs
+`shared-codex-login-renewal.timer` (user, every six hours with Persistent) for
+six holders. A forced renewal installed the new copy on all six and kept each
+previous file. Every native daemon reloaded with account and
+rate-limit confirmation. A following pass found six identical copies and no
+change. The renewer's critical-services monitor observes the job as the
+`scheduled_job` target for that timer. The target was added with
+`--extend-to`, which preserves the monitor's existing observations.

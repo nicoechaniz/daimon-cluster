@@ -1,0 +1,19 @@
+.narration{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px max(10px,env(safe-area-inset-right)) 5px max(10px,env(safe-area-inset-left));font:15px/1.3 var(--dm-body-font,system-ui);color:var(--dm-text,#e8edf6);background:var(--dm-surface,#111925);border-bottom:1px solid var(--dm-line,#314156)}
+.narration[hidden],.narration [hidden]{display:none!important}
+.narration button,.narration select{box-sizing:border-box;min-width:44px;min-height:44px;margin:0;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font:inherit;color:inherit;background:transparent;border:1px solid transparent;border-radius:var(--dm-radius,10px);cursor:pointer;-webkit-tap-highlight-color:transparent}
+.narration button:hover,.narration select:hover{border-color:var(--dm-line,#314156)}
+.narration button:focus-visible,.narration select:focus-visible{outline:2px solid var(--dm-accent,#69dcca);outline-offset:-2px}
+.narration svg{width:18px;height:18px;fill:currentColor;flex:none}
+.narration .narration-play{color:var(--dm-accent,#69dcca)}
+.narration select{appearance:none;-webkit-appearance:none;font-size:16px}
+.narration option{color:#111;background:#fff}
+.narration .narration-section{flex:1 1 120px;min-width:0;justify-content:flex-start;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;text-align:left}
+.narration .narration-status{font-size:14px;opacity:.8;font-variant-numeric:tabular-nums}
+.narration .narration-track{flex:1 0 100%;height:3px;border-radius:2px;background:var(--dm-line,#314156);overflow:hidden}
+.narration .narration-track i{display:block;height:100%;width:0;background:var(--dm-accent,#69dcca)}
+.work-view.has-narration{display:flex;flex-direction:column}
+.work-view.has-narration>.preview{flex:1;height:0}
+main>.narration{position:sticky;top:0;z-index:4;margin:0 0 12px;border:1px solid var(--dm-line,#314156);border-radius:var(--dm-radius,12px)}
+@media(max-width:520px){.narration{gap:0}.narration button,.narration select{padding:0 6px}.narration .narration-section{flex-basis:56px}.narration .narration-status{font-size:13px}}
+/* The build label otherwise sits on top of the play button. */
+.has-narration .app-build--overlay{inset:auto auto max(4px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}

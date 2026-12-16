@@ -278,7 +278,7 @@ class ArtifactCopy:
 
 
 class Application:
-    def __init__(self, config, authority, sessions, *, backends=None, passkey_rp_id=None, client_example=False, style_provider=None, auth_origin=None, google_client=None, homemaker_source=None, homemaker_state=None, homemaker_home=None, homemaker_returns=(), miniapp_routes=None, miniapp_receivers=None, cluster_dashboard=None, service_deployments=None):
+    def __init__(self, config, authority, sessions, *, backends=None, passkey_rp_id=None, client_example=False, style_provider=None, auth_origin=None, google_client=None, homemaker_source=None, homemaker_state=None, homemaker_home=None, homemaker_returns=(), miniapp_routes=None, miniapp_receivers=None, cluster_dashboard=None, service_deployments=None, narrator_socket=None):
         self.styles = StyleConsumer(style_provider, authority, config["homes"]) if style_provider else None
         from .launcher import validate_launch_routes
         self.miniapp_routes=validate_launch_routes(miniapp_routes)
@@ -287,6 +287,7 @@ class Application:
         self.sso = None
         self.designs = None
         self.client_example = client_example
+        self.narrator_socket = narrator_socket
         self.config, self.homes, self.authority, self.sessions = (
             config,
             config["homes"],
@@ -391,6 +392,17 @@ class Application:
             for e in self.publication(home, timeout=timeout)["entries"]
             if self.policy.allows(e, home=home, subject=subject, dedicated_vpn=vpn)
         ]
+
+    def named(self, home, name, subject, vpn=False):
+        """Reference of the newest readable work published under one id."""
+        if not re.fullmatch("[a-z0-9][a-z0-9-]{0,63}", name):
+            raise ValueError("invalid_work_name")
+        readable = [
+            e for e in self.publication(home)["entries"]
+            if e["id"] == name
+            and self.policy.allows(e, home=home, subject=subject, dedicated_vpn=vpn)
+        ]
+        return max(readable, key=lambda e: e.get("updated_at", ""))["artifact_ref"] if readable else None
 
     def selected(self, home, reference, version, subject, vpn=False):
         # Select the requested resource before evaluating policy. Evaluating
@@ -754,12 +766,14 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
         raise ValueError("invalid_display_mode")
     from .build_label import digest, stamp
     assets = Path(__file__).parent / 'assets'
-    build = digest([Path(__file__)] + [assets / n for n in ('work-view.js','work-live-review.js','work-annotations.js','work-annotations.css','home.css')])
+    build = digest([Path(__file__)] + [assets / n for n in ('work-view.js','work-live-review.js','work-annotations.js','work-annotations.css','work-narration.js','work-narration.css','home.css')])
     selected, content_origin, prefix, source = artifact_context(
         app, home, reference, version, subject, vpn, origin=origin, parent_token=parent_token, selection=selection)
     current = next(
         e for e in app.entries(home, subject, vpn) if e["artifact_ref"] == reference
     )
+    from .narration import markup
+    narration_head, narration_bar = markup(app, selected)
     esc = html.escape
     mime = mimetypes.guess_type(selected["entrypoint"])[0] or "application/octet-stream"
     if mime.startswith("image/") and mime != "image/svg+xml":
@@ -796,7 +810,7 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
             download_root = "/works/" + reference + "/" + selected["version_ref"] + "/"
             display = display.replace('<iframe ', '<iframe data-live-review="' + ('current' if version == 'current' else 'pinned') + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-download-root="' + esc(download_root, quote=True) + '" data-download-files="' + esc(json.dumps(media_files), quote=True) + '" ', 1)
-        return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script><script src="/work-live-review.js" defer></script><script src="/work-view.js" defer></script><script src="/work-annotations.js" defer></script></head><body class="work-view">{display}</body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
+        return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script><script src="/work-live-review.js" defer></script><script src="/work-view.js" defer></script><script src="/work-annotations.js" defer></script>{narration_head}</head><body class="work-view">{narration_bar}{display}</body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
     versions = ['<li><a href="/view/' + reference + '">Current version</a></li>']
     for previous in reversed(current.get("versions", [])):
         if app.policy.allows(previous, home=home, subject=subject, dedicated_vpn=vpn):
@@ -819,7 +833,7 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
         for filename in selected["files"]
     )
     auth, script = auth_controls(subject, vpn, bool(app.passkeys), '/view/' + reference, bool(app.sso))
-    return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script>{script}</head><body><main><nav><a href="/">← Home</a>{auth}</nav><p id="passkey-status" role="status" aria-live="polite"></p><header><small>{esc(selected["visibility"])} · {"Current version" if version == "current" else "Earlier version"}</small><h1>{esc(selected["title"])}</h1><p>{esc(selected["summary"])}</p><a href="{esc(source, quote=True)}">Open selected work ↗</a></header>{display}<details><summary>Selected files</summary><ul>{files}</ul></details><details><summary>Versions available to you</summary><ul>{"".join(versions)}</ul></details></main></body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
+    return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script>{script}{narration_head}</head><body><main><nav><a href="/">← Home</a>{auth}</nav><p id="passkey-status" role="status" aria-live="polite"></p><header><small>{esc(selected["visibility"])} · {"Current version" if version == "current" else "Earlier version"}</small><h1>{esc(selected["title"])}</h1><p>{esc(selected["summary"])}</p><a href="{esc(source, quote=True)}">Open selected work ↗</a></header>{narration_bar}{display}<details><summary>Selected files</summary><ul>{files}</ul></details><details><summary>Versions available to you</summary><ul>{"".join(versions)}</ul></details></main></body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
 
 
 def key_page(app, subject=None, *, registered=False):
@@ -903,7 +917,7 @@ def handler(app, *, owner=False):
                 + frames
                 + "; img-src 'self' " + ("data: " if image_data else "")
                 + frames
-                + "; media-src "
+                + "; media-src 'self' "
                 + frames
                 + ("; style-src 'self' 'unsafe-inline'" if style_inline else "")
                 + "; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action " + form_action,
@@ -962,6 +976,29 @@ def handler(app, *, owner=False):
             subject = app.identity(token, home, origin)
             return home, origin, subject, network == "1", cookies, token
 
+        def work_unavailable(self, subject, vpn):
+            """A person gets a way forward; private and unknown works look alike."""
+            destination = self.headers.get("Sec-Fetch-Dest")
+            person = destination == "document" or (
+                not destination and "text/html" in self.headers.get("Accept", ""))
+            if not subject and not vpn and app.sso and (person or self.path.startswith("/doc/")):
+                self.respond(303, b"", headers=(
+                    ("Location", "/access/sso/start?return=" + quote(return_target(self.path), safe="")),))
+                return
+            if not subject or not person:
+                raise ValueError("preview_denied")
+            english = self.headers.get("Accept-Language", "es").lower().startswith("en")
+            title, who, hint, change, back = (
+                ("This work is not available to you", "You are signed in as", "It may not be shared with this "
+                 "account, or it may no longer exist. Ask whoever sent you the link to share it with you.",
+                 "Use another account", "Home") if english else
+                ("No podés ver este trabajo", "Entraste como", "Puede que no esté compartido con esta cuenta o que "
+                 "ya no exista. Pedile a quien te pasó el enlace que lo comparta con vos.",
+                 "Usar otra cuenta", "Inicio"))
+            account = (f'<p><a href="{html.escape(app.sso.origin, quote=True)}/">{change}</a></p>' if app.sso and not vpn else "")
+            self.respond(404, f"""<!doctype html><html lang="{'en' if english else 'es'}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script></head><body><main><h1>{title}</h1><p>{who} <strong>{html.escape(subject.name)}</strong>. {hint}</p>{account}<p><a href="/">← {back}</a></p></main></body></html>""".encode(),
+                         "text/html; charset=utf-8")
+
         def do_HEAD(self):
             self.do_GET()
 
@@ -980,6 +1017,8 @@ def handler(app, *, owner=False):
                 proofs.enter_context(read_snapshot())
                 from .review_notes import routes as note_routes
                 if note_routes(self, app, 'GET'): return
+                from .narration import routes as narration_routes
+                if narration_routes(self, app, 'GET'): return
                 if app.designs:
                     from .homemaker import routes
                     if routes(self, app, 'GET'): return
@@ -1013,6 +1052,7 @@ def handler(app, *, owner=False):
                 path = urlsplit(self.path).path
                 public_asset = path in (
                     '/home.css', '/app-build.css', '/work-live-review.js', '/work-view.js', '/work-annotations.js', '/work-annotations.css',
+                    '/work-narration.js', '/work-narration.css', '/work-narration-silence.mp3',
                     '/home-style.js', '/artifact-style.js', '/home-miniapp-login.js',
                     '/cluster/', '/cluster/app.js', '/cluster/app.css',
                     '/access-client.js', '/fonts/space-grotesk-latin.woff2',
@@ -1147,8 +1187,17 @@ def handler(app, *, owner=False):
                     self.respond(200, review_source(
                         app, home, parts[0], parts[1], subject, vpn,
                         origin=origin, parent_token=parent_token))
-                elif path.startswith("/view/"):
-                    reference = path.removeprefix("/view/")
+                elif path.startswith(("/view/", "/doc/")):
+                    # A readable link follows the current work of that id. The
+                    # ordinary policy and version checks below still decide.
+                    readable = path.startswith("/doc/")
+                    if readable:
+                        reference = app.named(home, path.removeprefix("/doc/"), subject, vpn)
+                        if reference is None:
+                            self.work_unavailable(subject, vpn)
+                            return
+                    else:
+                        reference = path.removeprefix("/view/")
                     if not re.fullmatch("[a-f0-9]{32}", reference):
                         raise ValueError("invalid_resource_reference")
                     query = parse_qs(urlsplit(self.path).query, strict_parsing=True)
@@ -1161,12 +1210,13 @@ def handler(app, *, owner=False):
                     ):
                         raise ValueError("invalid_version_query")
                     version = query.get("version", ["current"])[0]
-                    display_mode = query.get("display", ["details"])[0]
+                    display_mode = query.get("display", ["work" if readable else "details"])[0]
                     if display_mode not in ("details", "work"):
                         raise ValueError("invalid_display_mode")
                     selected = app.selected(home, reference, version, subject, vpn)
                     if not selected:
-                        raise ValueError("preview_denied")
+                        self.work_unavailable(subject, vpn)
+                        return
                     if selected["kind"] == "link":
                         # Resolve only after the same current and historical
                         # audience checks as artifact reads. Never fetch the
@@ -1198,6 +1248,10 @@ def handler(app, *, owner=False):
                         "text/html; charset=utf-8",
                         image_data=(display_mode == "work"),
                     )
+                elif path.startswith('/work-narration') and public_asset:
+                    self.respond(200, (Path(__file__).parent / 'assets' / path[1:]).read_bytes(), {
+                        'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',
+                        'mp3': 'audio/mpeg'}[path.rsplit('.', 1)[1]])
                 elif path == '/work-annotations.css':
                     self.respond(200, (Path(__file__).parent / 'assets' / 'work-annotations.css').read_bytes(), 'text/css; charset=utf-8')
                 elif path == '/work-annotations.js':
@@ -1511,6 +1565,8 @@ def handler(app, *, owner=False):
                     if routes(self, app, 'POST', data): return
                 from .review_notes import routes as note_routes
                 if note_routes(self, app, 'POST', data): return
+                from .narration import routes as narration_routes
+                if narration_routes(self, app, 'POST', data): return
                 if app.designs:
                     from .homemaker import routes
                     if routes(self, app, 'POST', data): return
@@ -1656,6 +1712,7 @@ def main():
     parser.add_argument('--miniapp-receivers', help='Verified same-origin per-pair application routes JSON')
     parser.add_argument('--cluster-dashboard', help='Protected owner-selected read-only Cluster dashboard configuration')
     parser.add_argument('--service-deployments', help='Protected explicit per-owner service capabilities; disabled when absent')
+    parser.add_argument('--narrator-socket', help='Private read-aloud worker socket; the viewer offers no narration when absent')
     args = parser.parse_args()
     from daimon_matrix.messaging_config import protected_read
 
@@ -1676,7 +1733,8 @@ def main():
                       miniapp_routes=json.loads(protected_read(Path(args.miniapp_routes))) if args.miniapp_routes else None,
                       miniapp_receivers=json.loads(protected_read(Path(args.miniapp_receivers))) if args.miniapp_receivers else None,
                       cluster_dashboard=json.loads(protected_read(Path(args.cluster_dashboard))) if args.cluster_dashboard else None,
-                      service_deployments=json.loads(protected_read(Path(args.service_deployments))) if args.service_deployments else None)
+                      service_deployments=json.loads(protected_read(Path(args.service_deployments))) if args.service_deployments else None,
+                      narrator_socket=args.narrator_socket)
     if args.http_transport == 'cheroot':
         from .wsgi import run
         run(app, config)

@@ -129,12 +129,14 @@ def test_live_microphone_channel_end_to_end(tmp_path):
             osc.connect(merge, 0, 1); merge.connect(out); osc.start(); return out.stream;
           };
         }""")
-        w3 = pg3.frames[1]; w3.evaluate("void run('record', 1)"); pg3.wait_for_timeout(300)
-        pg3.click('.work-mic-allow'); pg3.wait_for_timeout(2500)
+        w3 = pg3.frames[1]; w3.evaluate("void run('record', 2)"); pg3.wait_for_timeout(300)
+        pg3.click('.work-mic-allow'); pg3.wait_for_timeout(1000)
+        check('channel choice visible while capturing', pg3.is_visible('.work-mic-channel'))
+        pg3.wait_for_timeout(2000)
         s3 = w3.evaluate('S'); asked = pg3.evaluate('window.asked')
         print('  multichannel', asked, s3.get('recording'), pg3.evaluate("[...document.querySelectorAll('.work-mic-channel option')].map(o => o.text)"))
         check('falls back after NotFoundError without exact constraints', len(asked) == 2 and 'exact' not in ''.join(asked) and 'channelCount' not in ''.join(asked))
         check('the microphone on input 2 of 4 is heard', s3.get('recording') and s3['recording']['peak'] > 0.1)
-        check('channel choice offered for a multichannel input', pg3.evaluate("document.querySelectorAll('.work-mic-channel option').length") >= 3 and pg3.is_visible('.work-mic-channel'))
+        check('channel choice offered for a multichannel input, hidden once released', pg3.evaluate("document.querySelectorAll('.work-mic-channel option').length") >= 3 and not pg3.is_visible('.work-mic-channel'))
         print('  logs', logs); br.close()
     assert [n for n, v in ok if not v] == []

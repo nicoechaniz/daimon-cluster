@@ -1,0 +1,11 @@
+.work-mic{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px max(10px,env(safe-area-inset-right)) 5px max(10px,env(safe-area-inset-left));font:15px/1.3 var(--dm-body-font,system-ui);color:var(--dm-text,#e8edf6);background:var(--dm-surface,#111925);border-bottom:1px solid var(--dm-line,#314156)}
+.work-mic [hidden]{display:none!important}
+.work-mic-label{flex:1 1 140px;min-width:0}
+.work-mic-dot{flex:none;width:10px;height:10px;border-radius:50%;background:var(--dm-line,#314156)}
+.work-mic[data-state=live] .work-mic-dot,.work-mic[data-state=recording] .work-mic-dot{background:#e5484d;box-shadow:0 0 0 4px rgba(229,72,77,.25)}
+.work-mic[data-state=ready] .work-mic-dot{background:#e5a00d}
+.work-mic button{box-sizing:border-box;min-height:44px;padding:0 14px;font:inherit;color:inherit;background:transparent;border:1px solid var(--dm-line,#314156);border-radius:var(--dm-radius,10px);cursor:pointer}
+.work-mic .work-mic-allow{color:var(--dm-accent,#69dcca);border-color:currentColor}
+.work-mic button:focus-visible{outline:2px solid var(--dm-accent,#69dcca);outline-offset:-2px}
+.work-view.has-work-mic{display:flex;flex-direction:column}
+.work-view.has-work-mic>.preview{flex:1;height:0}

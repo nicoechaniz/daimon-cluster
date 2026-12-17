@@ -761,12 +761,27 @@ def review_source(app, home, reference, version, subject, vpn, *, origin, parent
             'adapter_handshake': 'required'}
 
 
+PERMISSIONS = ("microphone",)
+
+
+def permissions(selected):
+    """Device permissions this exact edition declared when it was published."""
+    value = selected.get("permissions", [])
+    return [p for p in PERMISSIONS if isinstance(value, list) and p in value]
+
+
+def device_head(selected):
+    if "microphone" not in permissions(selected):
+        return ""
+    return '<link rel="stylesheet" href="/work-mic.css"><script src="/work-mic.js" defer></script>'
+
+
 def preview(app, home, reference, version, subject, vpn, *, origin, parent_token, display_mode="details", selection=None):
     if display_mode not in ("details", "work"):
         raise ValueError("invalid_display_mode")
     from .build_label import digest, stamp
     assets = Path(__file__).parent / 'assets'
-    build = digest([Path(__file__)] + [assets / n for n in ('work-view.js','work-live-review.js','work-annotations.js','work-annotations.css','work-narration.js','work-narration.css','home.css')])
+    build = digest([Path(__file__)] + [assets / n for n in ('work-view.js','work-live-review.js','work-annotations.js','work-annotations.css','work-narration.js','work-narration.css','work-mic.js','work-mic.css','work-mic-worklet.js','home.css')])
     selected, content_origin, prefix, source = artifact_context(
         app, home, reference, version, subject, vpn, origin=origin, parent_token=parent_token, selection=selection)
     current = next(
@@ -808,9 +823,14 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
             display = display.replace(' src="', ' data-src="', 1)
             media_files = [name for name in selected["files"] if re.fullmatch(r"media/[a-f0-9]{64}\.[a-z0-9]{1,8}", name)]
             download_root = "/works/" + reference + "/" + selected["version_ref"] + "/"
+            if permissions(selected) and display.startswith('<iframe '):
+                # The viewer owns the declared devices; the opaque work only gets
+                # what the viewer hands it. Autoplay lets the work play its output.
+                display = display.replace('<iframe ', '<iframe allow="autoplay" data-permissions="' + " ".join(permissions(selected))
+                                          + '" data-resource="' + reference + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-live-review="' + ('current' if version == 'current' else 'pinned') + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-download-root="' + esc(download_root, quote=True) + '" data-download-files="' + esc(json.dumps(media_files), quote=True) + '" ', 1)
-        return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script><script src="/work-live-review.js" defer></script><script src="/work-view.js" defer></script><script src="/work-annotations.js" defer></script>{narration_head}</head><body class="work-view">{narration_bar}{display}</body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
+        return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script><script src="/work-live-review.js" defer></script><script src="/work-view.js" defer></script><script src="/work-annotations.js" defer></script>{narration_head}{device_head(selected)}</head><body class="work-view">{narration_bar}{display}</body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
     versions = ['<li><a href="/view/' + reference + '">Current version</a></li>']
     for previous in reversed(current.get("versions", [])):
         if app.policy.allows(previous, home=home, subject=subject, dedicated_vpn=vpn):
@@ -1053,6 +1073,7 @@ def handler(app, *, owner=False):
                 public_asset = path in (
                     '/home.css', '/app-build.css', '/work-live-review.js', '/work-view.js', '/work-annotations.js', '/work-annotations.css',
                     '/work-narration.js', '/work-narration.css', '/work-narration-silence.mp3',
+                    '/work-mic.js', '/work-mic.css', '/work-mic-worklet.js',
                     '/home-style.js', '/artifact-style.js', '/home-miniapp-login.js',
                     '/cluster/', '/cluster/app.js', '/cluster/app.css',
                     '/access-client.js', '/fonts/space-grotesk-latin.woff2',
@@ -1248,6 +1269,9 @@ def handler(app, *, owner=False):
                         "text/html; charset=utf-8",
                         image_data=(display_mode == "work"),
                     )
+                elif path.startswith('/work-mic') and public_asset:
+                    self.respond(200, (Path(__file__).parent / 'assets' / path[1:]).read_bytes(), {
+                        'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8'}[path.rsplit('.', 1)[1]])
                 elif path.startswith('/work-narration') and public_asset:
                     self.respond(200, (Path(__file__).parent / 'assets' / path[1:]).read_bytes(), {
                         'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',

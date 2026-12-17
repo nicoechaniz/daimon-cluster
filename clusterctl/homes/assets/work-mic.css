@@ -9,3 +9,5 @@
 .work-mic button:focus-visible{outline:2px solid var(--dm-accent,#69dcca);outline-offset:-2px}
 .work-view.has-work-mic{display:flex;flex-direction:column}
 .work-view.has-work-mic>.preview{flex:1;height:0}
+/* The build label otherwise covers the microphone state. */
+.has-work-mic .app-build--overlay{inset:auto auto max(4px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left))}

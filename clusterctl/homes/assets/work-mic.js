@@ -56,7 +56,7 @@
     context = new AudioContext({latencyHint: 'interactive'});
     await context.audioWorklet.addModule('/work-mic-worklet.js');
     tap = new AudioWorkletNode(context, 'home-mic-tap', {numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit'});
-    tap.port.onmessage = ({data}) => { if (data.type === 'full') finish('limit'); };
+    tap.port.onmessage = ({data}) => { if (data.type === 'full') release('limit'); };
     context.createMediaStreamSource(stream).connect(tap);
     for (const track of stream.getAudioTracks()) track.addEventListener('ended', () => release('ended'));
     remember();
@@ -80,10 +80,11 @@
     if (!active) return;
     tap.port.postMessage({type: 'finish', reason});
     active = null;
-    if (stream) show('ready', text.waiting);
-    tell('stopped', {reason});
   }
+  // The microphone is open only while a channel is: closing it, from either
+  // side, releases the device and turns the browser's own indicator off.
   function release(reason) {
+    if (!stream && !active) return;
     finish(reason);
     request = null;
     for (const track of stream?.getTracks() || []) track.stop();
@@ -108,12 +109,11 @@
     if (data?.type === 'home-artifact:audio-open') {
       const mode = data.mode === 'record' ? 'record' : 'live';
       const seconds = Number(data.maxSeconds);
-      if (active) finish('replaced');
+      if (active) { finish('replaced'); tell('stopped', {reason: 'replaced'}); }
       request = {mode, maxSeconds: Number.isFinite(seconds) ? Math.min(Math.max(seconds, 1), 600) : 300};
       if (stream || remembered()) start(); else { show('ask', text.ask); tell('needs-approval'); }
     } else if (data?.type === 'home-artifact:audio-close') {
-      request = null;
-      finish('closed-by-work');
+      release('closed-by-work');
     }
   });
 })();

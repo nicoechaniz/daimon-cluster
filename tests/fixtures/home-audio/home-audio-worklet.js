@@ -56,6 +56,10 @@ class HomeAudioInput {
   }
 }
 
+// Each addModule() file is its own module: share the class with the work's
+// own processor file.
+globalThis.HomeAudioInput = HomeAudioInput;
+
 // Example: the microphone through a one-pole low-pass filter. Replace
 // `filter` with the work's own processing.
 class HomeAudioFilter extends AudioWorkletProcessor {

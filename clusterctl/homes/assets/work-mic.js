@@ -13,11 +13,15 @@
   const es = (navigator.language || '').toLowerCase().startsWith('es');
   const text = es ? {
     ask: 'Este trabajo puede usar tu micrófono.', allow: 'Activar micrófono', waiting: 'Micrófono listo',
-    live: 'Micrófono encendido', recording: 'Grabando', stop: 'Detener', denied: 'El navegador no dio acceso al micrófono.',
+    live: 'Micrófono encendido', recording: 'Grabando', stop: 'Detener',
+    denied: 'El navegador no dio acceso al micrófono. Revisá el permiso de micrófono de este sitio (el candado junto a la dirección); dentro de Telegram, abrí el link en Chrome o Safari.',
+    missing: 'No se encontró un micrófono en este dispositivo.', busy: 'El micrófono está en uso por otra app o no responde.',
     off: 'Micrófono apagado', unavailable: 'Este navegador no permite el micrófono aquí.',
   } : {
     ask: 'This work can use your microphone.', allow: 'Turn on microphone', waiting: 'Microphone ready',
-    live: 'Microphone on', recording: 'Recording', stop: 'Stop', denied: 'The browser did not allow the microphone.',
+    live: 'Microphone on', recording: 'Recording', stop: 'Stop',
+    denied: 'The browser did not allow the microphone. Check this site\'s microphone permission (the lock next to the address); inside Telegram, open the link in Chrome or Safari.',
+    missing: 'No microphone was found on this device.', busy: 'The microphone is in use by another app or not responding.',
     off: 'Microphone off', unavailable: 'This browser does not allow the microphone here.',
   };
   const key = 'home-mic:' + work;
@@ -51,7 +55,9 @@
     try {
       stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
     } catch (error) {
-      show('denied', text.denied); tell('denied', {reason: error.name}); return false;
+      const message = {NotFoundError: text.missing, OverconstrainedError: text.missing,
+                       NotReadableError: text.busy, AbortError: text.busy}[error.name] || text.denied;
+      show('denied', message + ' (' + error.name + ')'); tell('denied', {reason: error.name}); return false;
     }
     context = new AudioContext({latencyHint: 'interactive'});
     await context.audioWorklet.addModule('/work-mic-worklet.js');

@@ -112,5 +112,10 @@ def test_live_microphone_channel_end_to_end(tmp_path):
         check('undeclared work has no button', pg.query_selector('.work-mic') is None)
         work().evaluate("void run('live')"); pg.wait_for_timeout(2600)
         check('undeclared work gets unavailable', S()['error'] == 'unavailable')
+        cx2 = br.new_context(locale='es-AR', extra_http_headers={'Authorization': 'Bearer ' + tok})
+        pg2 = cx2.new_page(); pg2.goto(o + '/view/' + 'a' * 32 + '?display=work'); pg2.wait_for_selector('.work-mic')
+        pg2.evaluate("() => { navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('blocked', 'NotAllowedError')); }")
+        pg2.click('.work-mic-allow'); pg2.wait_for_timeout(300)
+        check('a refusal names its cause and the way out', pg2.get_attribute('.work-mic', 'data-state') == 'denied' and 'NotAllowedError' in pg2.inner_text('.work-mic') and 'candado' in pg2.inner_text('.work-mic'))
         print('  logs', logs); br.close()
     assert [n for n, v in ok if not v] == []

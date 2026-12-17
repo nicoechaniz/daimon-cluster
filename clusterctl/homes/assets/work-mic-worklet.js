@@ -5,7 +5,11 @@ class HomeMicTap extends AudioWorkletProcessor {
   constructor() {
     super();
     this.out = null; this.mode = 'live'; this.seq = 0; this.chunks = []; this.frames = 0; this.limit = 0;
+    // channel: -1 follows the loudest input (a multichannel interface often
+    // carries the microphone on input 2 or later); 0..n picks one.
+    this.channel = -1; this.level = []; this.picked = 0; this.reported = '';
     this.port.onmessage = ({data}) => {
+      if (data.type === 'channel') { this.channel = data.value; return; }
       if (data.type === 'connect') {
         this.out = data.port; this.mode = data.mode; this.seq = 0; this.chunks = []; this.frames = 0;
         this.limit = Math.round(data.maxSeconds * sampleRate);
@@ -23,9 +27,25 @@ class HomeMicTap extends AudioWorkletProcessor {
     this.chunks = [];
     this.out.postMessage({type: 'recording', sampleRate, samples}, [samples.buffer]);
   }
+  pick(channels) {
+    if (this.channel >= 0 && this.channel < channels.length) return this.channel;
+    for (let c = 0; c < channels.length; c++) {
+      let sum = 0;
+      for (const v of channels[c]) sum += v * v;
+      this.level[c] = 0.98 * (this.level[c] || 0) + 0.02 * Math.sqrt(sum / channels[c].length);
+    }
+    const loudest = this.level.slice(0, channels.length).reduce((b, v, c, all) => v > all[b] ? c : b, 0);
+    // Change only for a clearly louder input, never back and forth on noise.
+    if (this.picked >= channels.length || this.level[loudest] > 2 * (this.level[this.picked] || 0) + 1e-4) this.picked = loudest;
+    return this.picked;
+  }
   process(inputs) {
-    const input = inputs[0] && inputs[0][0];
-    if (!this.out || !input) return true;
+    const channels = inputs[0] || [];
+    if (!channels.length) return true;
+    const index = this.pick(channels), input = channels[index];
+    const seen = channels.length + ':' + index;
+    if (seen !== this.reported) { this.reported = seen; this.port.postMessage({type: 'channels', count: channels.length, index}); }
+    if (!this.out) return true;
     if (this.mode === 'live') {
       const samples = new Float32Array(input);
       this.out.postMessage({type: 'block', seq: this.seq++, frame: currentFrame, samples}, [samples.buffer]);

@@ -1,7 +1,7 @@
 // Home audio channel, work side. Include this file in a work published with
 // `daimon-home publish ... --permission microphone`. The Home viewer owns the
-// microphone and hands the work a MessagePort; the work never calls
-// getUserMedia. Without the declaration, or on another host, open() rejects
+// microphone and hands the work a MessagePort; the work never opens the
+// device itself. Without the declaration, or on another host, open() rejects
 // with Error('unavailable'): fall back to <input type="file" accept="audio/*">.
 //
 //   const channel = await HomeAudio.open({mode: 'live', onState: s => ...});

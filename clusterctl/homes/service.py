@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, quote, unquote, urlsplit, urlencode
 
+from clusterd.auth import hash_token
+
 from .authority import NativeAuthority
 from .policy import Policy, validate_audience
 from .registry import Registry, projection_digest
@@ -171,8 +173,6 @@ class Backend:
 
     def __init__(self, home):
         self.home = home
-        # Login-only homes need no artifact broker. An explicit null is an
-        # empty publication, never another home's store or an unreachable URL.
         if home["backend"] is None:
             return
         url = urlsplit(home["backend"])
@@ -424,6 +424,16 @@ class Application:
                 return selected
         return None
 
+    def review_home(self, reference):
+        registered = self.registry.resource_owner(reference)
+        if not registered:
+            return None
+        home = registered["home"]
+        configured = self.homes.get(home)
+        if configured and configured["owner_being_ref"] == registered["owner"]:
+            return home
+        return None
+
     def owner(self, home, token, operation, payload):
         if home not in self.homes or not token:
             raise ValueError("home_owner_denied")
@@ -477,6 +487,20 @@ class Application:
                 return self.service_deployments.deploy(self, home, owner, payload, authorize=still_authorized)
             with self.locks[home]:
                 return self.service_deployments.finalize(self, home, owner, payload, authorize=still_authorized)
+        if operation == 'check-service-access':
+            # A trusted owner may inspect the existing service decision for a
+            # current actor. This issues no reader/browser session or grant.
+            if (not isinstance(payload, dict) or set(payload) != {'actor_ref', 'service_key'}
+                    or not isinstance(payload['actor_ref'], str) or not 1 <= len(payload['actor_ref']) <= 256
+                    or not isinstance(payload['service_key'], str)
+                    or not re.fullmatch('s-[a-f0-9]{24}', payload['service_key'])):
+                raise ValueError('invalid_service_access_scope')
+            if self.service_deployments is None:
+                raise ValueError('service_deployment_unconfigured')
+            actor = self.authority.actor(payload['actor_ref'])
+            allowed = bool(actor and actor.enabled and self.service_deployments.access(
+                self, home, actor, payload['service_key']))
+            return {'schema': 'dm.home-service-access/v1', **payload, 'allowed': allowed}
         if operation == 'check-review-access':
             # Owner-local read-only decision for a trusted application's
             # verified participant. No reader session, content lease or model
@@ -486,10 +510,45 @@ class Application:
                     or not isinstance(payload['resource'], str) or not re.fullmatch('[a-f0-9]{32}', payload['resource'])
                     or not isinstance(payload['version'], str) or not re.fullmatch('[a-f0-9]{64}', payload['version'])):
                 raise ValueError('invalid_review_access_scope')
-            reader = self.authority.actor(payload['actor_ref'])
+            reference, version = payload['resource'], payload['version']
+            source = self.review_home(reference)
+            # A foreign decision is scoped to editions already readable by
+            # this operator. It cannot probe somebody else's protected work.
+            visible_to_operator = source and (
+                source == home or self.selected(source, reference, version, owner, False)
+            )
+            reader = self.authority.actor(payload['actor_ref']) if visible_to_operator else None
             allowed = bool(reader and reader.enabled and self.selected(
-                home, payload['resource'], payload['version'], reader, False))
+                source, reference, version, reader, False))
             return {'schema': 'dm.review-access/v1', **payload, 'allowed': allowed}
+        if operation == 'check-review-ownership':
+            # Catalog selection uses ownership of retained metadata. A
+            # visitor still needs separately authorized access to the bytes.
+            if (not isinstance(payload, dict) or set(payload) != {'actor_ref', 'editions'}
+                    or payload['actor_ref'] != owner.ref or not isinstance(payload['editions'], list)
+                    or not 1 <= len(payload['editions']) <= 16):
+                raise ValueError('invalid_review_ownership_scope')
+            requested = set()
+            for item in payload['editions']:
+                if (not isinstance(item, dict) or set(item) != {'resource', 'version'}
+                        or not isinstance(item['resource'], str) or not re.fullmatch('[a-f0-9]{32}', item['resource'])
+                        or not isinstance(item['version'], str) or not re.fullmatch('[a-f0-9]{64}', item['version'])):
+                    raise ValueError('invalid_review_ownership_scope')
+                requested.add((item['resource'], item['version']))
+            if len(requested) != len(payload['editions']):
+                raise ValueError('duplicate_review_ownership_selection')
+            # publication() checks the current serving projection against
+            # the registry and its immutable Home/owner binding. A version
+            # retained only in historical registry evidence may be retired.
+            current = {entry['artifact_ref']: entry for entry in self.publication(home)['entries']}
+            owned = []
+            for item in payload['editions']:
+                entry = current.get(item['resource'])
+                version = item['version']
+                if entry and (entry['version_ref'] == version or
+                              any(v['version_ref'] == version for v in entry.get('versions', ()))):
+                    owned.append(item)
+            return {'schema': 'dm.review-ownership/v1', 'actor_ref': owner.ref, 'owned': owned}
         if operation == 'check-holodeck-review-ownership':
             if (not isinstance(payload, dict) or set(payload) != {'actor_ref', 'service_key', 'resource', 'version'}
                     or not all(isinstance(payload[key], str) for key in payload)
@@ -742,7 +801,7 @@ def render(home, works, subject, vpn, *, signed_out=False, passkeys=False, key_r
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(home["name"])} · Home</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script>{script}</head><body><main><nav><span>DAIMON MATRIX</span>{auth}</nav>{notice}<p id="passkey-status" role="status" aria-live="polite"></p><header><svg viewBox="0 0 88 48" aria-hidden="true"><ellipse cx="44" cy="24" rx="41" ry="17"/><ellipse cx="44" cy="24" rx="22" ry="22"/><circle cx="44" cy="24" r="4"/></svg><small>{esc(scope)}</small><h1>{esc(home["name"])}</h1><p>A shared starting place for ideas, experiments and things we make.</p><a href="{esc(home["vpn_url"], quote=True)}">Dedicated VPN space ↗</a></header><section class="works">{cards or "<p>Room for what comes next. Selected work will appear here as it is shared.</p>"}</section><nav class="ring" aria-label="Tribe web-ring">{rings}</nav><footer>Only work selected for your current access is shown. This page does not indicate current daimon activity.</footer></main></body></html>'''.encode()
 
 
-def artifact_context(app, home, reference, version, subject, vpn, *, origin, parent_token, selection=None):
+def artifact_context(app, home, reference, version, subject, vpn, *, origin, parent_token, parent_home=None, selection=None):
     """Existing isolated reader context, shared by preview and trusted apps."""
     selected = selection if selection is not None else app.selected(home, reference, version, subject, vpn)
     if not selected or selected["kind"] != "artifact":
@@ -758,6 +817,7 @@ def artifact_context(app, home, reference, version, subject, vpn, *, origin, par
         version=selected["version_ref"],
         subject=subject,
         parent_token=parent_token,
+        parent_home=parent_home,
     )
     prefix = content_origin + "/r/" + child + "/"
     source = prefix + quote(selected["entrypoint"])
@@ -770,18 +830,63 @@ def review_source(app, home, reference, version, subject, vpn, *, origin, parent
         raise ValueError('immutable_review_source_required')
     # Check eligibility before minting a child context. The ordinary policy
     # checks current and historical audiences for this exact visitor/version.
-    selected = app.selected(home, reference, version, subject, vpn)
+    source_home = app.review_home(reference)
+    if source_home is None or (source_home != home and subject is None):
+        raise ValueError('review_source_unavailable')
+    source_vpn = vpn and source_home == home
+    selected = app.selected(source_home, reference, version, subject, source_vpn)
     if (not selected or selected['kind'] != 'artifact'
             or not selected['entrypoint'].endswith('.html')
             or not {'review-live.json', 'gallery.json'}.issubset(selected['files'])):
         raise ValueError('review_source_unavailable')
     selected, content_origin, _, source = artifact_context(
-        app, home, reference, version, subject, vpn, origin=origin, parent_token=parent_token)
+        app, source_home, reference, version, subject, source_vpn, origin=origin,
+        parent_token=parent_token, parent_home=home, selection=selected)
     return {'schema': 'dm.home-review-source/v1', 'resource': reference,
             'version': selected['version_ref'], 'content_origin': content_origin,
             'frame': {'src': source, 'sandbox': 'allow-scripts'},
             'hydration': {'manifest': 'review-live.json', 'gallery': 'gallery.json'},
             'adapter_handshake': 'required'}
+
+
+def review_asset(app, home, reference, version, ticket, filename, subject, vpn, *, origin, parent_token):
+    """Read only hydration JSON through the exact issued frame context."""
+    if filename == "review-live.json":
+        limit = 16 * 1024
+    elif filename == "scene-index.json":
+        limit = 256 * 1024
+    elif filename == "gallery.json" or re.fullmatch(r"scene-[0-9]{3}\.json", filename):
+        limit = 25 * 1024 * 1024
+    else:
+        raise ValueError("review_asset_unavailable")
+    source = app.review_home(reference)
+    if source is None:
+        raise ValueError("review_asset_unavailable")
+    source_vpn = vpn and source == home
+    origin_key = "content_vpn_url" if source_vpn else "content_public_url"
+    row = app.sessions.resolve_content(ticket, content_origin=app.config[origin_key].rstrip("/"))
+    if not row or (row["home"], row["resource"], row["version"]) != (source, reference, version):
+        raise ValueError("review_asset_unavailable")
+    if row["parent"]:
+        if (
+            not subject or not parent_token
+            or not hmac.compare_digest(row["parent"], hash_token(parent_token))
+            or (row["parent_home"], row["parent_origin"]) != (home, origin)
+            or (row["actor"], row["revision"]) != (subject.ref, subject.revision)
+        ):
+            raise ValueError("review_asset_unavailable")
+    elif subject or source != home:
+        raise ValueError("review_asset_unavailable")
+    selected = app.selected(source, reference, version, subject, source_vpn)
+    if not selected or selected["kind"] != "artifact" or filename not in selected["files"]:
+        raise ValueError("review_asset_unavailable")
+    with app.backends[source].open(f"/_home/artifact/{reference}/{version}/{filename}") as response:
+        if response.status != 200 or response.headers.get("X-Home-Version") != version:
+            raise ValueError("review_asset_unavailable")
+        body = response.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError("review_asset_too_large")
+    return body
 
 
 PERMISSIONS = ("microphone",)
@@ -1107,10 +1212,20 @@ def handler(app, *, owner=False):
                     service_key = path.removeprefix('/service-access/')
                     forwarded_method = self.headers.get('X-Forwarded-Method', 'GET')
                     if subject is None and app.service_deployments:
+                        forwarded_uri = self.headers.get('X-Forwarded-Uri', '')
                         destination = app.service_deployments.login_return(
-                            home, service_key, self.headers.get('X-Forwarded-Uri', ''))
+                            home, service_key, forwarded_uri)
+                        registered_root = app.service_deployments.login_return(home, service_key, '')
+                        forwarded = urlsplit(forwarded_uri)
+                        root_navigation = (not self.headers.get('Sec-Fetch-Dest')
+                            and registered_root and not forwarded.scheme and not forwarded.netloc
+                            and forwarded.path == urlsplit(registered_root).path)
+                        wants_json = any(value.split(';', 1)[0].strip().lower() == 'application/json'
+                            for value in self.headers.get('Accept', '').split(','))
                         if (destination and forwarded_method == 'GET'
-                                and self.headers.get('Sec-Fetch-Dest') == 'document'):
+                                and not wants_json
+                                and self.headers.get('Upgrade', '').strip().lower() != 'websocket'
+                                and (self.headers.get('Sec-Fetch-Dest') == 'document' or root_navigation)):
                             self.respond(302, b'', headers=(('Location', '/access/sso/start?return=' + quote(destination, safe='')),))
                             return
                         self.respond(401, {'message': 'Entrá con tu cuenta para abrir esta aplicación.'})
@@ -1226,11 +1341,27 @@ def handler(app, *, owner=False):
                     )
                 elif path.startswith('/access/review-source/'):
                     parts = path.removeprefix('/access/review-source/').split('/')
-                    if len(parts) != 2 or urlsplit(self.path).query:
+                    if urlsplit(self.path).query:
                         raise ValueError('invalid_review_source_route')
-                    self.respond(200, review_source(
-                        app, home, parts[0], parts[1], subject, vpn,
-                        origin=origin, parent_token=parent_token))
+                    if len(parts) == 2:
+                        self.respond(200, review_source(
+                            app, home, parts[0], parts[1], subject, vpn,
+                            origin=origin, parent_token=parent_token))
+                    elif len(parts) == 5 and parts[2] == 'assets' and self.command == 'GET':
+                        reference, version, _, ticket, filename = parts
+                        if (
+                            not re.fullmatch('[a-f0-9]{32}', reference)
+                            or not re.fullmatch('[a-f0-9]{64}', version)
+                            or self.headers.get('Origin') not in (None, origin)
+                        ):
+                            raise ValueError('invalid_review_asset_route')
+                        body = review_asset(
+                            app, home, reference, version, ticket, filename, subject, vpn,
+                            origin=origin, parent_token=parent_token)
+                        self.respond(200, body, "application/json; charset=utf-8",
+                                     headers=(("X-Home-Version", version),))
+                    else:
+                        raise ValueError('invalid_review_source_route')
                 elif path.startswith(("/view/", "/doc/")):
                     # A readable link follows the current work of that id. The
                     # ordinary policy and version checks below still decide.
@@ -1490,6 +1621,18 @@ def handler(app, *, owner=False):
             row = app.sessions.resolve_content(ticket, content_origin=origin)
             if not row:
                 raise ValueError("content_read_denied")
+            source_home = app.homes.get(row["home"])
+            if not source_home:
+                raise ValueError("content_source_home_unavailable")
+            frame_ancestors = source_home["public_url"] + " " + source_home["vpn_url"]
+            if row.get("parent_home", row["home"]) != row["home"]:
+                parent_home = app.homes.get(row["parent_home"])
+                parent_origin = row["parent_origin"]
+                if not parent_home or parent_origin not in (
+                    parent_home["public_url"].rstrip("/"), parent_home["vpn_url"].rstrip("/")
+                ):
+                    raise ValueError("content_parent_origin_changed")
+                frame_ancestors = parent_origin
             subject = (
                 app.policy.current(row["actor"], row["revision"])
                 if row["actor"]
@@ -1560,9 +1703,7 @@ def handler(app, *, owner=False):
                     + "; connect-src "
                     + prefix
                     + "; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors "
-                    + app.homes[row["home"]]["public_url"]
-                    + " "
-                    + app.homes[row["home"]]["vpn_url"],
+                    + frame_ancestors,
                 )
                 self.end_headers()
                 if self.command != "HEAD":

@@ -232,6 +232,9 @@ class ManagerFixture(Runtime):
 def envelope(c, value, raw=None, action="apply"):
     import base64
 
+    if isinstance(raw, (str, Path)):
+        raw = Path(raw).read_bytes()  # The gateway now passes its private spool.
+
     return dict(
         schema="dm.home-service-executor/v1",
         action=action,
@@ -615,7 +618,7 @@ def test_transport_timeout_is_not_an_apply_retry(setup, monkeypatch):
         calls.append(1)
         raise subprocess.TimeoutExpired(args[0], 100)
 
-    monkeypatch.setattr(subprocess, "run", lost)
+    monkeypatch.setattr(subprocess, "Popen", lost)
     result = Deployments(conf).execute(g, value, raw)
     assert result == {"state": "uncertain", "digest": sha(raw)}
     assert calls == [1]

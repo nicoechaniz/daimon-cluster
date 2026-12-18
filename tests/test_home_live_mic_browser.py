@@ -112,5 +112,31 @@ def test_live_microphone_channel_end_to_end(tmp_path):
         check('undeclared work has no button', pg.query_selector('.work-mic') is None)
         work().evaluate("void run('live')"); pg.wait_for_timeout(2600)
         check('undeclared work gets unavailable', S()['error'] == 'unavailable')
+        cx2 = br.new_context(locale='es-AR', extra_http_headers={'Authorization': 'Bearer ' + tok})
+        pg2 = cx2.new_page(); pg2.goto(o + '/view/' + 'a' * 32 + '?display=work'); pg2.wait_for_selector('.work-mic')
+        pg2.evaluate("() => { navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('blocked', 'NotAllowedError')); }")
+        pg2.click('.work-mic-allow'); pg2.wait_for_timeout(300)
+        check('a refusal names its cause and the way out', pg2.get_attribute('.work-mic', 'data-state') == 'denied' and 'NotAllowedError' in pg2.inner_text('.work-mic') and 'candado' in pg2.inner_text('.work-mic'))
+        # A multichannel interface: the first request fails, the microphone is on input 2 of 4.
+        pg3 = cx2.new_page(); pg3.goto(o + '/view/' + 'a' * 32 + '?display=work'); pg3.wait_for_selector('.work-mic')
+        pg3.evaluate("""() => {
+          window.asked = [];
+          navigator.mediaDevices.getUserMedia = async constraints => {
+            window.asked.push(JSON.stringify(constraints));
+            if (window.asked.length === 1) throw new DOMException('no such device', 'NotFoundError');
+            const ctx = new AudioContext(), merge = ctx.createChannelMerger(4), osc = ctx.createOscillator();
+            const out = ctx.createMediaStreamDestination(); out.channelCount = 4;
+            osc.connect(merge, 0, 1); merge.connect(out); osc.start(); return out.stream;
+          };
+        }""")
+        w3 = pg3.frames[1]; w3.evaluate("void run('record', 2)"); pg3.wait_for_timeout(300)
+        pg3.click('.work-mic-allow'); pg3.wait_for_timeout(1000)
+        check('channel choice visible while capturing', pg3.is_visible('.work-mic-channel'))
+        pg3.wait_for_timeout(2000)
+        s3 = w3.evaluate('S'); asked = pg3.evaluate('window.asked')
+        print('  multichannel', asked, s3.get('recording'), pg3.evaluate("[...document.querySelectorAll('.work-mic-channel option')].map(o => o.text)"))
+        check('falls back after NotFoundError without exact constraints', len(asked) == 2 and 'exact' not in ''.join(asked) and 'channelCount' not in ''.join(asked))
+        check('the microphone on input 2 of 4 is heard', s3.get('recording') and s3['recording']['peak'] > 0.1)
+        check('channel choice offered for a multichannel input, hidden once released', pg3.evaluate("document.querySelectorAll('.work-mic-channel option').length") >= 3 and not pg3.is_visible('.work-mic-channel'))
         print('  logs', logs); br.close()
     assert [n for n, v in ok if not v] == []

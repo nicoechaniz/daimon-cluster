@@ -13,11 +13,15 @@
   const es = (navigator.language || '').toLowerCase().startsWith('es');
   const text = es ? {
     ask: 'Este trabajo puede usar tu micrófono.', allow: 'Activar micrófono', waiting: 'Micrófono listo',
-    live: 'Micrófono encendido', recording: 'Grabando', stop: 'Detener', denied: 'El navegador no dio acceso al micrófono.',
+    live: 'Micrófono encendido', recording: 'Grabando', stop: 'Detener',
+    denied: 'El navegador no dio acceso al micrófono. Revisá el permiso de micrófono de este sitio (el candado junto a la dirección); dentro de Telegram, abrí el link en Chrome o Safari.',
+    missing: 'El navegador no encontró ninguna entrada de audio.', input: 'Entrada', channel: 'Canal', auto: 'Automático (el más fuerte)', busy: 'El micrófono está en uso por otra app o no responde.',
     off: 'Micrófono apagado', unavailable: 'Este navegador no permite el micrófono aquí.',
   } : {
     ask: 'This work can use your microphone.', allow: 'Turn on microphone', waiting: 'Microphone ready',
-    live: 'Microphone on', recording: 'Recording', stop: 'Stop', denied: 'The browser did not allow the microphone.',
+    live: 'Microphone on', recording: 'Recording', stop: 'Stop',
+    denied: 'The browser did not allow the microphone. Check this site\'s microphone permission (the lock next to the address); inside Telegram, open the link in Chrome or Safari.',
+    missing: 'The browser found no audio input.', input: 'Input', channel: 'Channel', auto: 'Automatic (loudest)', busy: 'The microphone is in use by another app or not responding.',
     off: 'Microphone off', unavailable: 'This browser does not allow the microphone here.',
   };
   const key = 'home-mic:' + work;
@@ -31,11 +35,60 @@
   const label = document.createElement('span'); label.className = 'work-mic-label';
   const allow = document.createElement('button'); allow.type = 'button'; allow.className = 'work-mic-allow'; allow.textContent = text.allow;
   const stop = document.createElement('button'); stop.type = 'button'; stop.className = 'work-mic-stop'; stop.textContent = text.stop; stop.hidden = true;
-  bar.append(dot, label, allow, stop);
+  const picker = (name) => {
+    const select = document.createElement('select');
+    select.className = 'work-mic-' + name; select.hidden = true; select.setAttribute('aria-label', text[name]);
+    return select;
+  };
+  const inputs = picker('input'), channels = picker('channel');
+  bar.append(dot, label, inputs, channels, allow, stop);
   frame.before(bar);
   document.body.classList.add('has-work-mic');
 
-  let stream = null, context = null, tap = null, request = null, active = null, loads = 0;
+  let stream = null, context = null, tap = null, source = null, request = null, active = null, loads = 0;
+  const chosen = () => { try { return localStorage.getItem('home-mic-input') || ''; } catch { return ''; } };
+  // No channelCount, sampleRate or exact value: multichannel interfaces such
+  // as a Zoom R24 are refused by some systems when asked for mono.
+  const flags = {echoCancellation: false, noiseSuppression: false, autoGainControl: false};
+  async function open(device) {
+    const attempts = device ? [{audio: {...flags, deviceId: {exact: device}}}] : [];
+    attempts.push({audio: flags}, {audio: true});
+    let failure;
+    for (const constraints of attempts) {
+      try { return await navigator.mediaDevices.getUserMedia(constraints); } catch (error) {
+        failure = error;
+        if (!['NotFoundError', 'OverconstrainedError', 'NotReadableError', 'AbortError'].includes(error.name)) break;
+      }
+    }
+    throw failure;
+  }
+  async function listInputs() {
+    let devices = [];
+    try { devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId); } catch {}
+    const current = stream?.getAudioTracks()[0]?.getSettings().deviceId || '';
+    inputs.replaceChildren(...devices.map((d, i) => new Option(d.label || text.input + ' ' + (i + 1), d.deviceId, false, d.deviceId === current)));
+    inputs.hidden = devices.length < 2;
+  }
+  function listChannels(count, index) {
+    const value = channels.value;
+    channels.replaceChildren(new Option(text.auto, '-1'),
+      ...Array.from({length: count}, (_, c) => new Option(text.channel + ' ' + (c + 1), String(c))));
+    channels.value = value && Number(value) < count ? value : '-1';
+    channels.hidden = count < 2;
+    channels.title = text.channel + ' ' + (index + 1);
+  }
+  inputs.addEventListener('change', async () => {
+    try { localStorage.setItem('home-mic-input', inputs.value); } catch {}
+    if (!stream) return;
+    try {
+      const next = await open(inputs.value);
+      for (const track of stream.getTracks()) track.stop();
+      stream = next; source.disconnect();
+      source = context.createMediaStreamSource(stream); source.connect(tap);
+      for (const track of stream.getAudioTracks()) track.addEventListener('ended', () => release('ended'));
+    } catch (error) { show('denied', text.busy + ' (' + error.name + ')'); }
+  });
+  channels.addEventListener('change', () => tap?.port.postMessage({type: 'channel', value: Number(channels.value)}));
   const show = (state, message) => {
     bar.dataset.state = state;
     label.textContent = message;
@@ -49,15 +102,25 @@
     if (stream) return true;
     if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) { show('denied', text.unavailable); tell('unavailable'); return false; }
     try {
-      stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+      stream = await open(chosen());
     } catch (error) {
-      show('denied', text.denied); tell('denied', {reason: error.name}); return false;
+      const message = {NotFoundError: text.missing, OverconstrainedError: text.missing,
+                       NotReadableError: text.busy, AbortError: text.busy}[error.name] || text.denied;
+      show('denied', message + ' (' + error.name + ')'); tell('denied', {reason: error.name});
+      listInputs();
+      return false;
     }
     context = new AudioContext({latencyHint: 'interactive'});
     await context.audioWorklet.addModule('/work-mic-worklet.js');
-    tap = new AudioWorkletNode(context, 'home-mic-tap', {numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit'});
-    tap.port.onmessage = ({data}) => { if (data.type === 'full') release('limit'); };
-    context.createMediaStreamSource(stream).connect(tap);
+    // Every input channel reaches the tap, which follows the loudest or the chosen one.
+    tap = new AudioWorkletNode(context, 'home-mic-tap', {numberOfOutputs: 0, channelCount: 32, channelCountMode: 'max',
+                                                        channelInterpretation: 'discrete'});
+    tap.port.onmessage = ({data}) => {
+      if (data.type === 'full') release('limit');
+      if (data.type === 'channels') listChannels(data.count, data.index);
+    };
+    source = context.createMediaStreamSource(stream); source.connect(tap);
+    listInputs();
     for (const track of stream.getAudioTracks()) track.addEventListener('ended', () => release('ended'));
     remember();
     show('ready', text.waiting);
@@ -88,7 +151,7 @@
     finish(reason);
     request = null;
     for (const track of stream?.getTracks() || []) track.stop();
-    stream = null; tap = null;
+    stream = null; tap = null; source = null; channels.hidden = true;
     context?.close(); context = null;
     show('off', text.off);
     tell('stopped', {reason});

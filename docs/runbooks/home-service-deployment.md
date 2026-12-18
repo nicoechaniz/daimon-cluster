@@ -180,6 +180,22 @@ The existing finite Caddy CAS/reload journal is reused, with no whole-gateway
 replacement. Changing a route capability requires explicit owning reconciliation;
 it does not silently overwrite an existing block.
 
+Every generated slot block also answers the exact prefix without its trailing
+slash (`/<name>`) with a `308` redirect to `/<name>/`, preserving the query
+string (`/<name>?a=1` -> `/<name>/?a=1`). The redirect lives inside the same
+`# BEGIN/END home-service:s-<key>` block, before forward-auth, and matches only
+that exact path; it reveals nothing beyond the public prefix. Its target uses an
+explicit `*` matcher (`redir * /<name>/ 308`) because Caddy would otherwise read
+a leading-slash argument as a path matcher.
+
+Blocks written before this redirect existed are upgraded by the owning
+reconciliation: when the existing marked block equals **exactly** the current
+rendering minus the redirect, the writer replaces that block in place through
+the same CAS/validate/reload journal (re-run the slot's route operation, e.g.
+`service_routes --config <route declaration>` with its capability call, or a
+redeploy). Any other difference in the block still refuses with
+`service_concurrent_route_preserved`; other blocks are never touched.
+
 The code directory is deliberately separate from private receipts: the service
 UID must be able to traverse and read its code without reading control state.
 Use actual paths outside the systemd protected Home/tmp surfaces; retain the

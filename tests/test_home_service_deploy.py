@@ -627,6 +627,45 @@ def test_route_scope_and_concurrent_replacement_preserved(setup):
         )
 
 
+def test_bare_prefix_redirects_inside_the_marked_block(setup):
+    c, g, *_ = setup
+    value = {"name": "s-" + key(c), "origin": "https://one.example", "prefix": "/workshop/"}
+    block = ServiceRoutes.render(value, g, g["auth_backend"]).decode()
+    begin, end = block.index("# BEGIN home-service:"), block.index("# END home-service:")
+    redirect = ServiceRoutes.bare_redirect(value["name"], "one.example", "/workshop/")
+    # Exactly the prefix without its slash; 308 keeps the method, query kept.
+    assert begin < block.index(redirect) < block.index("forward_auth") < end
+    assert "  path /workshop\n" in redirect and "path /workshop/*" not in redirect
+    assert 'expression {query} != ""' in redirect
+    assert "redir @home_service_" + value["name"] + "_bare_query /workshop/?{query} 308\n" in redirect
+    # A leading-slash target alone would be parsed as a path matcher by Caddy.
+    assert "redir * /workshop/ 308\n" in redirect
+    assert block.count("forward_auth") == 1 and block.count("reverse_proxy") == 1
+
+
+def test_owning_reconciliation_adds_redirect_to_exact_predecessor_only(setup):
+    c, g, *_ = setup
+    value = {"name": "s-" + key(c), "origin": "https://one.example", "prefix": "/workshop/"}
+    anchor = g["routes"]["anchor"]
+    block = ServiceRoutes.render(value, g, g["auth_backend"])
+    redirect = ServiceRoutes.bare_redirect(value["name"], "one.example", "/workshop/").encode()
+    legacy = block.replace(redirect, b"", 1)
+    other = b" # BEGIN home-service:s-other\n handle /other/* {}\n # END home-service:s-other\n"
+    before = b"site {\n" + other + legacy + (anchor + "\n").encode() + b" handle {}\n}\n"
+    after = ServiceRoutes.compose(before, value, block, anchor)
+    assert after == before.replace(legacy, block, 1)
+    assert after.count(b"# BEGIN home-service:" + value["name"].encode()) == 1
+    assert other in after and after.count(redirect) == 1
+    # Idempotent once reconciled.
+    assert ServiceRoutes.compose(after, value, block, anchor) == after
+    # Any other difference in the existing block is preserved, not overwritten.
+    edited = before.replace(b"header_up X-Daimon-Vpn 0", b"header_up X-Daimon-Vpn 1")
+    with pytest.raises(ValueError, match="concurrent_route"):
+        ServiceRoutes.compose(edited, value, block, anchor)
+    with pytest.raises(ValueError, match="concurrent_route"):
+        ServiceRoutes.compose(before.replace(b":4187", b":4188"), value, block, anchor)
+
+
 def test_no_capability_is_inherited_from_home_owner_token(tmp_path):
     raw, _ = archive()
     _, _, _, _, _, artifact, value = setup.__wrapped__(tmp_path)

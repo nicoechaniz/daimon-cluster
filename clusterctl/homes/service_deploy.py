@@ -131,6 +131,7 @@ class ServiceRoutes(Routes):
         # Forward-auth is enforced for every request, independent of Node code.
         # Never forward spoofed actor identity or the operator owner credential.
         return (f' # BEGIN home-service:{name}\n'
+                + ServiceRoutes.bare_redirect(name, host, prefix) +
                 f' @home_service_{name} {{\n  host {host}\n  path {prefix}*\n }}\n'
                 f' handle @home_service_{name} {{\n  route {{\n'
                 '   header {\n    Cache-Control "private, no-store"\n    defer\n   }\n'
@@ -145,6 +146,20 @@ class ServiceRoutes(Routes):
                 f' # END home-service:{name}\n').encode()
 
     @staticmethod
+    def bare_redirect(name, host, prefix):
+        """Exact prefix without its trailing slash: 308 to the prefix, query kept.
+
+        It answers before forward-auth and reveals nothing beyond the public
+        prefix itself. Only the exact path matches; deeper paths are untouched.
+        """
+        bare = prefix.rstrip('/')
+        return (f' @home_service_{name}_bare {{\n  host {host}\n  path {bare}\n }}\n'
+                f' handle @home_service_{name}_bare {{\n  route {{\n'
+                f'   @home_service_{name}_bare_query expression {{query}} != ""\n'
+                f'   redir @home_service_{name}_bare_query {prefix}?{{query}} 308\n'
+                f'   redir * {prefix} 308\n  }}\n }}\n')
+
+    @staticmethod
     def compose(before, request, block, anchor):
         if len(before) > LIMIT:
             raise ValueError('service_route_capacity')
@@ -154,10 +169,23 @@ class ServiceRoutes(Routes):
         starts = [i for i, line in enumerate(lines) if line.strip() == start]
         ends = [i for i, line in enumerate(lines) if line.strip() == end]
         if starts or ends:
-            if (len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]
-                    or ''.join(lines[starts[0]:ends[0]+1]).strip().encode() != block.strip()):
+            if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
                 raise ValueError('service_concurrent_route_preserved')
-            return before
+            current = ''.join(lines[starts[0]:ends[0]+1]).strip().encode()
+            if current == block.strip():
+                return before
+            # Owning reconciliation of exactly one known predecessor: the same
+            # generated block without the bare-prefix redirect. Any other
+            # difference (hand edits, another upstream/auth) is preserved.
+            redirect = ServiceRoutes.bare_redirect(
+                request['name'], urlsplit(request['origin']).netloc, request['prefix']).encode()
+            if redirect not in block or current != block.replace(redirect, b'', 1).strip():
+                raise ValueError('service_concurrent_route_preserved')
+            lines[starts[0]:ends[0]+1] = [block.decode()]
+            result = ''.join(lines).encode()
+            if len(result) > LIMIT:
+                raise ValueError('service_route_capacity')
+            return result
         # This writer requires a per-service reserved insertion anchor, placed
         # by the gateway owner ahead of catch-all handlers. No speculative parse.
         positions = [i for i, line in enumerate(lines) if line.rstrip('\n') == anchor]

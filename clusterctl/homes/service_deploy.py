@@ -23,6 +23,17 @@ from .service_runtime import receiver, key
 
 
 MAX_GRANTS = 32
+# Production compatibility: Holodeck's receiving executor is the retained
+# 40 MiB build and its receiver carries no limit fields. Keep the gateway
+# fetch bound equal to that executor until both sides select archive_bytes.
+HOLODECK_ARCHIVE_COMPAT = 40 * 1024**2
+
+
+def fetch_limits(receiver_value):
+    selected = limits(receiver_value)
+    if receiver_value.get('service') == 'holodeck' and 'archive_bytes' not in receiver_value:
+        selected = dict(selected, archive_bytes=HOLODECK_ARCHIVE_COMPAT)
+    return selected
 OPERATIONS_PER_SERVICE = DEFAULT_SERVICE_RECEIPTS
 MAX_JOURNAL_OPERATIONS = 4096
 
@@ -361,7 +372,7 @@ class Deployments:
         The selected receiver's limits bound the transfer; the archive and its
         members are hashed in bounded chunks and never held in memory.
         """
-        selected = limits(c)
+        selected = fetch_limits(c)
         package = value['package']
         spool = self.state / ('.package-' + uuid.uuid4().hex + '.tar')
         try:

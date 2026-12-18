@@ -2,27 +2,39 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import ipaddress
 import json
+import os
 import re
 import subprocess
+import threading
+import uuid
 from urllib.parse import quote, urlsplit
 
-from ..operation_journal import OperationJournal
+from ..operation_journal import JournalCapacity, OperationJournal
 from ..onboarding_conversation_routes import Routes, LIMIT, configuration as route_configuration
 from .policy import validate_audience
-from .service_package import (MAX_ARCHIVE, RESERVED, canonical, closed, exact, path,
-                              request, sha, unpack)
+from .service_package import (CHUNK, DEFAULT_SERVICE_RECEIPTS, LIMIT_FIELDS, MAX_SERVICE_RECEIPTS,
+                              RESERVED, canonical, closed, exact, inspect, limits, path, request,
+                              sha, transfer_seconds)
 from .service_runtime import receiver, key
+
+
+MAX_GRANTS = 32
+OPERATIONS_PER_SERVICE = DEFAULT_SERVICE_RECEIPTS
+MAX_JOURNAL_OPERATIONS = 4096
 
 
 @closed
 def configuration(value):
-    exact(value, 'schema state grants', 'invalid_service_deploy_configuration')
+    keys = 'schema state grants receipt_limits' if 'receipt_limits' in value else 'schema state grants'
+    exact(value, keys, 'invalid_service_deploy_configuration')
     if value['schema'] != 'dm.home-service-capabilities/v1':
         raise ValueError('invalid_service_deploy_configuration')
     path(value['state'])
-    if not isinstance(value['grants'], list) or len(value['grants']) > 32:
+    if not isinstance(value['grants'], list) or len(value['grants']) > MAX_GRANTS:
         raise ValueError('service_grant_capacity')
     identities, prefixes, listeners, units, route_states, locations = set(), set(), set(), set(), set(), []
     for g in value['grants']:
@@ -70,6 +82,12 @@ def configuration(value):
         units.add(unit)
         listeners.add(listener)
         route_states.add(g['routes']['state'])
+    limits = value.get('receipt_limits', {})
+    targets = {key(grant['receiver']) for grant in value['grants']}
+    if (not isinstance(limits, dict) or not limits.keys() <= targets
+            or any(type(limit) is not int or not DEFAULT_SERVICE_RECEIPTS <= limit <= MAX_SERVICE_RECEIPTS
+                   for limit in limits.values())):
+        raise ValueError('invalid_service_receipt_limits')
     return value
 
 
@@ -79,13 +97,21 @@ def grant_matches_recorded(recorded, grant):
     Hash reconstruction proves every other declaration byte stayed identical;
     removals, replacements, transport/receiver changes and multiple edits refuse.
     """
-    if recorded == sha(canonical(grant)):
-        return True
-    guards = grant['routes'].get('maintenance', [])
-    for index in range(len(guards)):
-        routing = dict(grant['routes'], maintenance=guards[:index]+guards[index+1:])
-        if recorded == sha(canonical(dict(grant, routes=routing))):
+    candidates = [grant]
+    if any(k in grant['receiver'] for k in LIMIT_FIELDS):
+        # Intake limits bound only future package transfer, never the selected
+        # running effect: a record made before the operator selected limits
+        # remains the same service. Only stripping those fields is accepted.
+        candidates.append(dict(grant, receiver={k: v for k, v in grant['receiver'].items()
+                                                if k not in LIMIT_FIELDS}))
+    for selected in candidates:
+        if recorded == sha(canonical(selected)):
             return True
+        guards = selected['routes'].get('maintenance', [])
+        for index in range(len(guards)):
+            routing = dict(selected['routes'], maintenance=guards[:index]+guards[index+1:])
+            if recorded == sha(canonical(dict(selected, routes=routing))):
+                return True
     return False
 
 
@@ -162,33 +188,83 @@ class Deployments:
         return matches[0]
 
     def execute(self, grant, value, raw=None):
+        """Send the closed envelope; a package (bytes or spooled path) is streamed.
+
+        The wire bytes equal canonical(envelope) with the base64 package, but no
+        full encoded copy is ever held: memory stays bounded by CHUNK.
+        """
+        selected = limits(grant['receiver'])
         envelope = dict(schema='dm.home-service-executor/v1', action='apply' if raw is not None else 'observe',
                         capability=sha(canonical(grant['receiver'])), request_id=value['request_id'],
-                        digest=value['package']['sha256'], previous=value['previous'],
-                        package=base64.b64encode(raw).decode() if raw is not None else None)
+                        digest=value['package']['sha256'], previous=value['previous'], package=None)
+        head, tail = canonical(envelope).split(b'"package":null', 1)
+        uncertain = {'state': 'uncertain', 'digest': envelope['digest']}
+
+        def send(stdin):
+            try:
+                with stdin:
+                    stdin.write(head + b'"package":')
+                    if raw is None:
+                        stdin.write(b'null')
+                    else:
+                        with (open(raw, 'rb') if not isinstance(raw, (bytes, bytearray))
+                              else contextlib.nullcontext(io.BytesIO(raw))) as source:
+                            stdin.write(b'"')
+                            while chunk := source.read(3 * CHUNK // 4):
+                                stdin.write(base64.b64encode(chunk))
+                            stdin.write(b'"')
+                    stdin.write(tail)
+            except OSError:
+                pass  # A refusing receiver may close early; its reply decides.
+
         # argv is fixed in the protected operator capability. Owner payloads
-        # cannot select a command, destination, UID, port or host profile.
+        # cannot select a command, destination, UID, port, host profile or limit.
+        env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C',
+               'DM_HOME_SERVICE_ARCHIVE_BYTES': str(selected['archive_bytes'])}
         try:
-            result = subprocess.run(grant['command'], input=canonical(envelope), capture_output=True,
-                                    timeout=100, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'})
-            if len(result.stdout) > 16384:
-                return {'state': 'uncertain', 'digest': envelope['digest']}
-            observed = json.loads(result.stdout)
+            process = subprocess.Popen(grant['command'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, env=env)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return uncertain
+        expired = threading.Event()
+
+        def stop():
+            expired.set()
+            process.kill()
+        timer = threading.Timer(100 + transfer_seconds(selected), stop)
+        writer = threading.Thread(target=send, args=(process.stdin,), daemon=True)
+        timer.start()
+        writer.start()
+        try:
+            stdout = process.stdout.read(16385)
+            if len(stdout) > 16384:
+                process.kill()
+            returncode = process.wait()
+            writer.join()
+            if expired.is_set() or len(stdout) > 16384:
+                return uncertain
+            observed = json.loads(stdout)
             if (isinstance(observed, dict) and set(observed) == {'state', 'digest', 'error'}
                     and observed['state'] in {'refused', 'uncertain'}
                     and observed['digest'] == envelope['digest']
                     and isinstance(observed['error'], str)
                     and re.fullmatch(r'[a-z][a-z0-9_]{1,79}', observed['error'])):
                 return observed
-            if result.returncode:
-                return {'state': 'uncertain', 'digest': envelope['digest']}
+            if returncode:
+                return uncertain
             exact(observed, 'state digest', 'invalid_service_executor_observation')
             if (observed['state'] not in {'absent', 'ready', 'uncertain', 'superseded'}
                     or observed['digest'] != envelope['digest']):
                 raise ValueError('invalid_service_executor_observation')
             return observed
         except (OSError, subprocess.SubprocessError, ValueError):
-            return {'state': 'uncertain', 'digest': envelope['digest']}
+            return uncertain
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
 
     def route(self, app, home, grant):
         from .service_routes import declaration
@@ -225,35 +301,41 @@ class Deployments:
                 or not any(e['artifact_ref'] == package['resource'] for e in app.publication(home)['entries'])):
             raise ValueError('service_own_committed_package_required')
         with app.locks[home]:
-            if len(self.journal.list_all(limit=129)) >= 128 and not self.journal.latest_for_idempotency_key(key(c)+':'+value['request_id']):
-                raise ValueError('service_operation_capacity')
-            previous_op = self.journal.latest_for_idempotency_key(key(c)+':'+value['request_id'])
-            if previous_op and not runtime_call_matches(previous_op['intent']['runtime_call'], g, value):
+            target = key(c)
+            request_key = target + ':' + value['request_id']
+            op = self.journal.latest_for_idempotency_key(request_key)
+            call = {'grant': sha(canonical(g)), 'request': value}
+            if op and not runtime_call_matches(op['intent']['runtime_call'], g, value):
                 raise ValueError('service_request_conflict')
-            op = previous_op or self.journal.plan(operation='home-service-deploy/v1', target=key(c),
-                    idempotency_key=key(c)+':'+value['request_id'],
-                    intent={'runtime_call': {'grant': sha(canonical(g)), 'request': value}},
-                    expected_precondition={'digest': value['previous']},
-                    intended_transition={'digest': package['sha256']},
-                    audit_identity={'home': home, 'owner': owner.ref})
+            if not op:
+                try:
+                    op = self.journal.plan(operation='home-service-deploy/v1', target=target,
+                        idempotency_key=request_key, intent={'runtime_call': call},
+                        expected_precondition={'digest': value['previous']},
+                        intended_transition={'digest': package['sha256']},
+                        audit_identity={'home': home, 'owner': owner.ref},
+                        target_limit=self.config.get('receipt_limits', {}).get(target, OPERATIONS_PER_SERVICE),
+                        journal_limit=MAX_JOURNAL_OPERATIONS)
+                except JournalCapacity as exc:
+                    raise ValueError('service_operation_capacity') from exc
             with self.journal.mutation_lock(op['operation_id']):
                 if op['state'] == 'completed':
                     return {**op['result'], 'retained': True}
                 if op['state'] == 'planned':
-                    raw = self.package(app, home, value, c)
-                    if not authorize():
-                        raise ValueError('service_owner_revoked')
-                    self.journal.advance(op['operation_id'], 'runtime-dispatching')
-                    observed = self.execute(g, value, raw)
+                    with self.package(app, home, value, c) as raw:
+                        if not authorize():
+                            raise ValueError('service_owner_revoked')
+                        self.journal.advance(op['operation_id'], 'runtime-dispatching')
+                        observed = self.execute(g, value, raw)
                 else:
                     observed = self.execute(g, value)
                     if observed['state'] == 'absent':
                         # Receiving journal/lock proves no dispatch intent.
                         # Same exact request is idempotent at that writer, too.
-                        raw = self.package(app, home, value, c)
-                        if not authorize():
-                            raise ValueError('service_owner_revoked')
-                        observed = self.execute(g, value, raw)
+                        with self.package(app, home, value, c) as raw:
+                            if not authorize():
+                                raise ValueError('service_owner_revoked')
+                            observed = self.execute(g, value, raw)
                 if observed['state'] != 'ready':
                     code = observed.get('error', 'service_receiving_unconfirmed')
                     current = self.journal.get(op['operation_id'])
@@ -272,18 +354,34 @@ class Deployments:
                 return {'state': 'publication-required', 'request_id': value['request_id'],
                         'digest': package['sha256'], 'url': app.homes[home]['public_url'] + g['prefix']}
 
-    @staticmethod
-    def package(app, home, value, c):
+    @contextlib.contextmanager
+    def package(self, app, home, value, c):
+        """Fetch the committed package to a private spool and verify it there.
+
+        The selected receiver's limits bound the transfer; the archive and its
+        members are hashed in bounded chunks and never held in memory.
+        """
+        selected = limits(c)
         package = value['package']
-        with app.backends[home].open('/_home/artifact/' + package['resource'] + '/' +
-                package['version'] + '/' + quote(package['file'], safe='/'), timeout=15) as response:
-            if response.headers.get('X-Home-Version') != package['version']:
-                raise ValueError('service_package_delivery_version_mismatch')
-            raw = response.read(MAX_ARCHIVE + 1)
-        parsed, _ = unpack(raw, package['sha256'])
-        if parsed['service'] != c['service'] or parsed['state_schema'] != c['state_schema']:
-            raise ValueError('service_state_or_identity_mismatch')
-        return raw
+        spool = self.state / ('.package-' + uuid.uuid4().hex + '.tar')
+        try:
+            fd = os.open(spool, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w+b') as stream:
+                with app.backends[home].open('/_home/artifact/' + package['resource'] + '/' +
+                        package['version'] + '/' + quote(package['file'], safe='/'), timeout=15) as response:
+                    if response.headers.get('X-Home-Version') != package['version']:
+                        raise ValueError('service_package_delivery_version_mismatch')
+                    remaining = selected['archive_bytes'] + 1
+                    while remaining and (chunk := response.read(min(CHUNK, remaining))):
+                        stream.write(chunk)
+                        remaining -= len(chunk)
+                stream.flush()
+                parsed, _ = inspect(stream, package['sha256'], selected)
+            if parsed['service'] != c['service'] or parsed['state_schema'] != c['state_schema']:
+                raise ValueError('service_state_or_identity_mismatch')
+            yield spool
+        finally:
+            spool.unlink(missing_ok=True)
 
     def finalize(self, app, home, owner, payload, *, authorize=lambda: True):
         exact(payload, 'request resource version', 'invalid_service_finalize')

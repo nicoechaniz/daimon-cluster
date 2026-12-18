@@ -20,7 +20,7 @@ from ..onboarding_release import regular
 from .service_package import request
 
 
-def publish(publisher, binding, value, *, seconds=300):
+def publish(publisher, binding, value, *, seconds=480):
     request(value)
     deadline = time.monotonic() + seconds
 
@@ -81,7 +81,9 @@ def main():
     def expired(*_):
         raise TimeoutError('service_publication_deadline')
     signal.signal(signal.SIGALRM, expired)
-    signal.alarm(300)  # Includes the existing publisher's file lock and local I/O.
+    # Covers a large operator-selected package (gateway fetch, transfer, route)
+    # plus the existing publisher's file lock and local I/O.
+    signal.alarm(480)
     try:
         regular(args.publisher, uid=os.geteuid(), limit=256*1024)
         spec = importlib.util.spec_from_file_location('own_home_publisher', args.publisher)

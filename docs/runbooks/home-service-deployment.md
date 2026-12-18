@@ -200,11 +200,18 @@ both (2 s at 40 MiB, 56 s at 256 MiB) for the package transfer.
 
 The gateway's new `/service-access/s-<key>` is a **read-only forward-auth**
 decision under existing browser identity. It checks current capability, exact
-committed own App version and current audience on every request. Missing, foreign
-or revoked identity is denied for a personal audience. Unsafe browser methods
-require the exact Home Origin. Signed-out document navigation returns through existing shared SSO to only the
-capability's local path; unauthenticated API access returns401. It mints no
-identity or session. Node receives no
+committed own App version and current audience on every request. The audience
+is evaluated before identity is required: when the current committed App
+audience is `{"visibility": "public"}`, anonymous visitors are served
+(signed-out document navigation, API and WebSocket upgrade all return 204) under
+the same current-capability, exact-version and pending-deployment checks; a
+pending newer deployment closes access until it is finalized. Missing, foreign
+or revoked identity is denied for a personal (paired-human, individual or Tribe)
+audience. Unsafe browser methods require the exact Home Origin for every
+audience. For a non-public audience, signed-out document navigation returns
+through existing shared SSO to only the capability's local path, and
+unauthenticated API or WebSocket access returns 401. It mints no
+identity or session, for public or personal audiences. Node receives no
 owner Authorization token or caller-supplied actor headers. Authentication is
 enforced by the route rather than a package's assertion that it handles login.
 Direct private listener access must remain restricted to the selected edge.

@@ -497,6 +497,7 @@ def test_actual_owner_auth_registry_finalize_and_http_audience(
                 return code
 
         assert status() == 401
+        assert status(**{"Upgrade": "websocket", "Connection": "Upgrade"}) == 401
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
@@ -526,6 +527,80 @@ def test_actual_owner_auth_registry_finalize_and_http_audience(
         )
         app.service_deployments.config["grants"].clear()
         assert status("human-one") == 403
+
+
+def test_public_audience_serves_anonymous_until_pending_deployment(setup, tmp_path, monkeypatch):
+    import urllib.request
+    import urllib.error
+
+    c, _, conf, raw, _, artifact, value = setup
+    value = dict(value, audience={"visibility": "public", "recipients": [], "tribes": []})
+    app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    worker = ManagerFixture(c)
+    monkeypatch.setattr(
+        app.service_deployments,
+        "execute",
+        lambda g, v, raw=None: worker.run(
+            envelope(c, v, raw, "apply" if raw else "observe")
+        ),
+    )
+    monkeypatch.setattr(app.service_deployments, "route", lambda *a, **k: {"state": "complete"})
+    result = app.owner("one", "own-test-token", "service-deploy", value)
+    assert result["state"] == "publication-required"
+    entry = dict(
+        artifact_ref="b" * 32,
+        kind="link",
+        url=result["url"],
+        application={"schema": "dm.application/v1", "mode": "shared"},
+        title="Workshop",
+        summary="Own workshop",
+        **value["audience"],
+    )
+    entry["version_ref"] = version_digest(entry)
+    broker.state_value["entries"].append(entry)
+    app.owner("one", "own-test-token", "sync", {})
+    finalize = {"request": value, "resource": entry["artifact_ref"], "version": entry["version_ref"]}
+    assert app.owner("one", "own-test-token", "service-finalize", finalize)["state"] == "complete"
+    with serving(handler(app)) as url:
+
+        def access(actor=None, **headers):
+            req = urllib.request.Request(
+                url + "/service-access/s-" + key(c),
+                headers={"Host": "one.example", "X-Forwarded-Uri": "/workshop/", **headers},
+            )
+            if actor:
+                token = app.sessions.issue(
+                    home="one", subject=app.authority.actor(actor), origin="https://one.example")
+                req.add_header("Cookie", "__Host-home=" + token)
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    return None
+
+            try:
+                with urllib.request.build_opener(NoRedirect).open(req, timeout=3) as response:
+                    return response.status, response.headers.get_all("Set-Cookie") or []
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, e.headers.get_all("Set-Cookie") or []
+
+        document = {"Sec-Fetch-Dest": "document", "Accept": "text/html"}
+        api = {"Accept": "application/json", "X-Forwarded-Uri": "/workshop/api/state"}
+        websocket = {"Upgrade": "websocket", "Connection": "Upgrade", "X-Forwarded-Uri": "/workshop/ws"}
+        # Anonymous visitors are served; no identity or session is minted.
+        for headers in (document, api, websocket):
+            assert access(**headers) == (204, [])
+        assert access(**{"X-Forwarded-Method": "POST", "Origin": "https://other.example"})[0] in (403, 404)
+        assert access(**{"X-Forwarded-Method": "POST"})[0] == 403
+        assert access(**{"X-Forwarded-Method": "POST", "Origin": "https://one.example"}) == (204, [])
+        assert access("human-two")[0] == 204 and access("human-one")[0] == 204
+        assert access(**{"X-Daimon-Vpn": "1", "Host": "one.vpn"})[0] != 204
+        # A pending newer deployment closes access until it is finalized.
+        successor = dict(value, request_id="successor", previous=sha(raw))
+        assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
+        assert access(**api)[0] == 401
+        assert access(**document)[0] == 302
+        assert access("human-one")[0] == 403
 
 
 def test_route_scope_and_concurrent_replacement_preserved(setup):

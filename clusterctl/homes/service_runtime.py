@@ -517,6 +517,7 @@ def main():
         print(json.dumps(result))
         raise SystemExit(1) from None
     finally:
+        signal.alarm(0)  # Never leave a pending deadline for an embedding caller.
         if spool is not None:
             spool.unlink(missing_ok=True)
 

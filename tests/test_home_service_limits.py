@@ -71,6 +71,15 @@ def test_member_limits_follow_only_the_selected_receiver(setup):
         inspect(io.BytesIO(raw), sha(raw), limits({'archive_bytes': 40 * MiB, 'file_bytes': 32 * MiB}))
 
 
+@pytest.fixture(autouse=True)
+def restore_alarm_handler():
+    import signal
+    original = signal.getsignal(signal.SIGALRM)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, original)
+
+
 def test_executor_streams_a_large_selected_package_through_main(setup, tmp_path, monkeypatch, capsys):
     c, _, _, _, _, _, value = setup
     c = dict(c, archive_bytes=48 * MiB, unpacked_bytes=48 * MiB, file_bytes=48 * MiB)
@@ -89,6 +98,8 @@ def test_executor_streams_a_large_selected_package_through_main(setup, tmp_path,
     root = Path(c['root'])
     assert (Path(c['code']) / ('release-' + sha(raw)) / 'main.js').read_bytes() == code
     assert not list(root.glob('.incoming-*'))
+    import signal
+    assert signal.alarm(0) == 0  # main() leaves no pending deadline behind.
 
 
 def test_executor_refuses_above_its_receiver_limit_with_request_digest(setup, tmp_path, monkeypatch, capsys):

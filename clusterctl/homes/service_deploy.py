@@ -8,12 +8,13 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import uuid
 from urllib.parse import quote, urlsplit
 
-from ..operation_journal import JournalCapacity, OperationJournal
+from ..operation_journal import JournalCapacity, JournalError, OperationJournal
 from ..onboarding_conversation_routes import Routes, LIMIT, configuration as route_configuration
 from .policy import validate_audience
 from .service_package import (CHUNK, DEFAULT_SERVICE_RECEIPTS, LIMIT_FIELDS, MAX_SERVICE_RECEIPTS,
@@ -428,22 +429,46 @@ class Deployments:
 
     def access(self, app, home, subject, service_key, *, service=None):
         """Current capability, exact committed App version and live audience required."""
+        return self.decision(app, home, subject, service_key, service=service) == 'allow'
+
+    def decision(self, app, home, subject, service_key, *, service=None):
+        """'allow', 'deny', or 'unavailable' for a public slot that cannot serve now.
+
+        Access is granted under exactly the same checks as before. The only
+        difference is how a refusal is named: when the slot's journaled App
+        audience is public, a pending deployment or a transient publication
+        lookup failure (registry/backend projection race, backend timeout,
+        journal or store error) is 'unavailable' (503), never a sign-in prompt.
+        """
         for g in self.config['grants']:
             c = g['receiver']
             if (c['home'] != home or 's-' + key(c) != service_key
                     or (service is not None and c['service'] != service)):
                 continue
-            owner = app.authority.actor(c['owner'])
-            if not owner or not owner.enabled:
-                return False
-            self.grant(app, home, owner, c['service'])
             op = self.journal.latest_for_target(key(c))
-            if (not op or op['state'] != 'completed'
-                    or not grant_matches_recorded(op['intent']['runtime_call']['grant'], g)):
-                return False
-            result = op['result']
-            entry = app.selected(home, result['resource'], 'current', subject)
-            return bool(entry and entry['version_ref'] == result['version']
-                        and app.policy.allows(op['intent']['runtime_call']['request']['audience'],
-                                              home=home, subject=subject))
-        return False
+            if not op or not grant_matches_recorded(op['intent']['runtime_call']['grant'], g):
+                return 'deny'
+            audience = op['intent']['runtime_call']['request']['audience']
+            public = bool(app.policy.allows(audience, home=home, subject=None))
+            try:
+                owner = app.authority.actor(c['owner'])
+                if not owner or not owner.enabled:
+                    return 'deny'
+                self.grant(app, home, owner, c['service'])
+                if op['state'] != 'completed':
+                    # A pending deployment still closes access until finalized.
+                    return 'unavailable' if public else 'deny'
+                result = op['result']
+                # One immediate re-check absorbs the committed-digest/observation
+                # race of a concurrent publication sync before answering 503.
+                for _ in range(2 if public else 1):
+                    entry = app.selected(home, result['resource'], 'current', subject)
+                    if (entry and entry['version_ref'] == result['version']
+                            and app.policy.allows(audience, home=home, subject=subject)):
+                        return 'allow'
+                return 'unavailable' if public else 'deny'
+            except (OSError, JournalError, sqlite3.Error):
+                if public:
+                    return 'unavailable'
+                raise
+        return 'deny'

@@ -205,7 +205,13 @@ is evaluated before identity is required: when the current committed App
 audience is `{"visibility": "public"}`, anonymous visitors are served
 (signed-out document navigation, API and WebSocket upgrade all return 204) under
 the same current-capability, exact-version and pending-deployment checks; a
-pending newer deployment closes access until it is finalized. Missing, foreign
+pending newer deployment closes access until it is finalized. While a public
+slot cannot be verified (pending deployment, a registry/backend publication
+projection race during a sync, an unreachable Home backend, or a journal/store
+error) the gateway answers `503` with `Retry-After: 2`, never `401` or a
+sign-in redirect: signing in could not help, and a GLB/texture loader must not
+be told to authenticate. One immediate re-check absorbs a single racing
+observation first. Non-public audiences keep their 401/302/403 answers. Missing, foreign
 or revoked identity is denied for a personal (paired-human, individual or Tribe)
 audience. Unsafe browser methods require the exact Home Origin for every
 audience. For a non-public audience, signed-out document navigation returns

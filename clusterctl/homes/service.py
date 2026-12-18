@@ -1106,7 +1106,12 @@ def handler(app, *, owner=False):
                 if path.startswith('/service-access/'):
                     service_key = path.removeprefix('/service-access/')
                     forwarded_method = self.headers.get('X-Forwarded-Method', 'GET')
-                    if subject is None and app.service_deployments:
+                    # A current public App audience serves anonymous visitors.
+                    # The same capability, exact-version, pending-deployment
+                    # and Origin checks apply; no identity or session is minted.
+                    anonymous = bool(subject is None and app.service_deployments and not vpn
+                                     and app.service_deployments.access(app, home, None, service_key))
+                    if subject is None and app.service_deployments and not anonymous:
                         destination = app.service_deployments.login_return(
                             home, service_key, self.headers.get('X-Forwarded-Uri', ''))
                         if (destination and forwarded_method == 'GET'
@@ -1118,7 +1123,7 @@ def handler(app, *, owner=False):
                     if (not app.service_deployments or vpn
                             or forwarded_method not in ('GET', 'HEAD', 'OPTIONS')
                             and self.headers.get('Origin') != origin
-                            or not app.service_deployments.access(app, home, subject, service_key)):
+                            or not (anonymous or app.service_deployments.access(app, home, subject, service_key))):
                         self.respond(403, {'status': 'denied'})
                         return
                     self.respond(204, b'')

@@ -543,6 +543,8 @@ def test_public_audience_serves_anonymous_until_pending_deployment(setup, tmp_pa
     c, _, conf, raw, _, artifact, value = setup
     value = dict(value, audience={"visibility": "public", "recipients": [], "tribes": []})
     app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    # Every lookup here is uncached; the bounded cache has its own tests below.
+    app.service_deployments.access_cache_seconds = 0
     worker = ManagerFixture(c)
     monkeypatch.setattr(
         app.service_deployments,
@@ -633,6 +635,126 @@ def test_public_audience_serves_anonymous_until_pending_deployment(setup, tmp_pa
         assert access(**document)[0] == 503
         assert access(**websocket)[0] == 503
         assert access("human-one")[0] == 503
+
+
+def finalized_slot(setup, tmp_path, monkeypatch, visibility):
+    c, _, conf, raw, _, artifact, value = setup
+    value = dict(value, audience={"visibility": visibility, "recipients": [], "tribes": []})
+    app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    worker = ManagerFixture(c)
+    monkeypatch.setattr(
+        app.service_deployments,
+        "execute",
+        lambda g, v, raw=None: worker.run(envelope(c, v, raw, "apply" if raw else "observe")),
+    )
+    monkeypatch.setattr(app.service_deployments, "route", lambda *a, **k: {"state": "complete"})
+    result = app.owner("one", "own-test-token", "service-deploy", value)
+    entry = dict(
+        artifact_ref="b" * 32, kind="link", url=result["url"],
+        application={"schema": "dm.application/v1", "mode": "shared"},
+        title="Workshop", summary="Own workshop", **value["audience"],
+    )
+    entry["version_ref"] = version_digest(entry)
+    broker.state_value["entries"].append(entry)
+    app.owner("one", "own-test-token", "sync", {})
+    finalize = {"request": value, "resource": entry["artifact_ref"], "version": entry["version_ref"]}
+    assert app.owner("one", "own-test-token", "service-finalize", finalize)["state"] == "complete"
+    deployments = app.service_deployments
+    now = [1000.0]
+    deployments.clock = lambda: now[0]
+    calls = []
+    original = app.publication
+
+    def counted(home, **k):
+        calls.append(home)
+        return original(home, **k)
+    monkeypatch.setattr(app, "publication", counted)
+
+    def decide(actor=None):
+        subject = app.authority.actor(actor) if actor else None
+        return deployments.decision(app, "one", subject, "s-" + key(c))
+    return app, deployments, decide, calls, now, original, value, raw
+
+
+def test_public_access_cache_is_bounded_and_closed_by_a_new_deployment(setup, tmp_path, monkeypatch):
+    app, deployments, decide, calls, now, original, value, raw = finalized_slot(
+        setup, tmp_path, monkeypatch, "public")
+    assert decide() == "allow" and len(calls) == 1
+    # Within the bound the verified decision is reused: anonymous and signed-in.
+    assert decide() == "allow" and decide("human-two") == "allow" and len(calls) == 1
+    # A publication change is seen once the bound expires, never later.
+    monkeypatch.setattr(app, "publication", lambda home, **k: {"schema": 1, "entries": []})
+    now[0] += deployments.access_cache_seconds - 0.01
+    assert decide() == "allow"
+    now[0] += 0.02
+    assert decide() == "unavailable" and decide("human-one") == "unavailable"
+    monkeypatch.setattr(app, "publication", original)
+    assert decide() == "allow"
+    # A new pending deployment closes the slot at once, inside the bound,
+    # from the journal re-read alone (explicit invalidation disabled here).
+    monkeypatch.setattr(deployments, "forget_access", lambda target=None: None)
+    successor = dict(value, request_id="successor", previous=sha(raw))
+    assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
+    assert decide() == "unavailable" and decide("human-one") == "unavailable"
+
+
+def test_personal_and_denied_access_decisions_are_never_cached(setup, tmp_path, monkeypatch):
+    app, deployments, decide, calls, now, original, *_ = finalized_slot(
+        setup, tmp_path, monkeypatch, "human")
+    for expected in (1, 2, 3):
+        assert decide("human-one") == "allow" and len(calls) == expected
+    assert decide() == "deny" and decide("human-two") == "deny"
+    assert deployments._access_cache == {}
+
+
+def test_public_denial_is_not_cached(setup, tmp_path, monkeypatch):
+    app, deployments, decide, calls, now, original, *_ = finalized_slot(
+        setup, tmp_path, monkeypatch, "public")
+    monkeypatch.setattr(app, "publication", lambda home, **k: {"schema": 1, "entries": []})
+    assert decide() == "unavailable" and deployments._access_cache == {}
+    monkeypatch.setattr(app, "publication", original)
+    # No clock movement: the refusal was not retained.
+    assert decide() == "allow"
+
+
+def test_concurrent_public_misses_share_one_lookup(setup, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    app, deployments, decide, calls, now, original, *_ = finalized_slot(
+        setup, tmp_path, monkeypatch, "public")
+    started = threading.Event()
+
+    def slow(home, **k):
+        calls.append(home)
+        started.set()
+        time.sleep(0.3)
+        return original(home, **k)
+    monkeypatch.setattr(app, "publication", slow)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(decide())) for _ in range(32)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert results == ["allow"] * 32 and len(calls) == 1 and started.is_set()
+    # A shared refusal is handed to the waiters of that flight only.
+    now[0] += deployments.access_cache_seconds + 1
+    calls.clear()
+
+    def empty(home, **k):
+        calls.append(home)
+        time.sleep(0.3)
+        return {"schema": 1, "entries": []}
+    monkeypatch.setattr(app, "publication", empty)
+    results.clear()
+    threads = [threading.Thread(target=lambda: results.append(decide())) for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert results == ["unavailable"] * 16 and len(calls) == 2  # leader + its one re-check
+    assert deployments._access_cache == {}
 
 
 def test_route_scope_and_concurrent_replacement_preserved(setup):

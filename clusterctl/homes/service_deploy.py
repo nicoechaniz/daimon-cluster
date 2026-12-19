@@ -11,6 +11,7 @@ import re
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from urllib.parse import quote, urlsplit
 
@@ -24,6 +25,12 @@ from .service_runtime import receiver, key
 
 
 MAX_GRANTS = 32
+# Bound on reusing a verified positive public forward-auth decision. Owner
+# revocation, an audience change or an unpublished App take effect within it;
+# a new deployment of the slot takes effect immediately (journal re-read).
+ACCESS_CACHE_SECONDS = 5
+# Concurrent misses wait at most this long for the shared lookup, then 503.
+ACCESS_FLIGHT_WAIT_SECONDS = 15
 OPERATIONS_PER_SERVICE = DEFAULT_SERVICE_RECEIPTS
 MAX_JOURNAL_OPERATIONS = 4096
 
@@ -206,6 +213,14 @@ class Deployments:
         self.config = configuration(value)
         self.state = path(value['state'])
         self.journal = OperationJournal(self.state)
+        # Positive public forward-auth decisions, one entry per slot (at most
+        # MAX_GRANTS), each valid for ACCESS_CACHE_SECONDS while the slot's
+        # newest journaled operation is unchanged. See decision().
+        self.access_cache_seconds = ACCESS_CACHE_SECONDS
+        self.clock = time.monotonic
+        self._access_lock = threading.Lock()
+        self._access_cache = {}
+        self._access_flights = {}
 
     def grant(self, app, home, owner, service):
         current_owner = app.authority.actor(owner.ref)
@@ -347,6 +362,8 @@ class Deployments:
                         journal_limit=MAX_JOURNAL_OPERATIONS)
                 except JournalCapacity as exc:
                     raise ValueError('service_operation_capacity') from exc
+                # The journal re-read already closes a cached slot; drop it too.
+                self.forget_access(target)
             with self.journal.mutation_lock(op['operation_id']):
                 if op['state'] == 'completed':
                     return {**op['result'], 'retained': True}
@@ -467,36 +484,95 @@ class Deployments:
         audience is public, a pending deployment or a transient publication
         lookup failure (registry/backend projection race, backend timeout,
         journal or store error) is 'unavailable' (503), never a sign-in prompt.
+
+        A public slot's positive anonymous decision is reused for at most
+        ACCESS_CACHE_SECONDS, and only while the slot's newest journaled
+        operation is the same completed one; concurrent misses share a single
+        lookup. Denials, 'unavailable' and non-public audiences are never cached.
         """
         for g in self.config['grants']:
             c = g['receiver']
             if (c['home'] != home or 's-' + key(c) != service_key
                     or (service is not None and c['service'] != service)):
                 continue
+            # The journal is read on every request, so a new (pending)
+            # deployment closes a cached slot immediately.
             op = self.journal.latest_for_target(key(c))
             if not op or not grant_matches_recorded(op['intent']['runtime_call']['grant'], g):
                 return 'deny'
             audience = op['intent']['runtime_call']['request']['audience']
             public = bool(app.policy.allows(audience, home=home, subject=None))
-            try:
-                owner = app.authority.actor(c['owner'])
-                if not owner or not owner.enabled:
-                    return 'deny'
-                self.grant(app, home, owner, c['service'])
-                if op['state'] != 'completed':
-                    # A pending deployment still closes access until finalized.
-                    return 'unavailable' if public else 'deny'
-                result = op['result']
-                # One immediate re-check absorbs the committed-digest/observation
-                # race of a concurrent publication sync before answering 503.
-                for _ in range(2 if public else 1):
-                    entry = app.selected(home, result['resource'], 'current', subject)
-                    if (entry and entry['version_ref'] == result['version']
-                            and app.policy.allows(audience, home=home, subject=subject)):
-                        return 'allow'
-                return 'unavailable' if public else 'deny'
-            except (OSError, JournalError, sqlite3.Error):
-                if public:
-                    return 'unavailable'
-                raise
+            if public and op['state'] == 'completed':
+                # An anonymous 'allow' means the journaled and the live entry
+                # audiences are both public, which allows any subject too.
+                shared = self._public_decision(app, home, g, op, audience)
+                if shared == 'allow' or subject is None:
+                    return shared
+            return self._evaluate(app, home, subject, g, op, audience, public)
         return 'deny'
+
+    def _evaluate(self, app, home, subject, g, op, audience, public):
+        c = g['receiver']
+        try:
+            owner = app.authority.actor(c['owner'])
+            if not owner or not owner.enabled:
+                return 'deny'
+            self.grant(app, home, owner, c['service'])
+            if op['state'] != 'completed':
+                # A pending deployment still closes access until finalized.
+                return 'unavailable' if public else 'deny'
+            result = op['result']
+            # One immediate re-check absorbs the committed-digest/observation
+            # race of a concurrent publication sync before answering 503.
+            for _ in range(2 if public else 1):
+                entry = app.selected(home, result['resource'], 'current', subject)
+                if (entry and entry['version_ref'] == result['version']
+                        and app.policy.allows(audience, home=home, subject=subject)):
+                    return 'allow'
+            return 'unavailable' if public else 'deny'
+        except (OSError, JournalError, sqlite3.Error):
+            if public:
+                return 'unavailable'
+            raise
+
+    def _public_decision(self, app, home, g, op, audience):
+        """Anonymous decision for a completed public slot: cached, then singleflight."""
+        target = key(g['receiver'])
+        identity = op['operation_id']
+        with self._access_lock:
+            cached = self._access_cache.get(target)
+            if cached and cached[0] == identity and self.clock() < cached[1]:
+                return 'allow'
+            self._access_cache.pop(target, None)
+            flight = self._access_flights.get((target, identity))
+            leader = flight is None
+            if leader:
+                flight = self._access_flights[(target, identity)] = {'done': threading.Event()}
+        if not leader:
+            if not flight['done'].wait(ACCESS_FLIGHT_WAIT_SECONDS):
+                return 'unavailable'
+            if 'error' in flight:
+                raise flight['error']
+            return flight['decision']
+        try:
+            decision = self._evaluate(app, home, None, g, op, audience, True)
+            flight['decision'] = decision
+        except BaseException as error:
+            flight['error'] = error
+            raise
+        finally:
+            with self._access_lock:
+                if flight.get('decision') == 'allow' and self.access_cache_seconds > 0:
+                    self._access_cache[target] = (identity, self.clock() + self.access_cache_seconds)
+                self._access_flights.pop((target, identity), None)
+            flight['done'].set()
+        return decision
+
+    def forget_access(self, target=None):
+        """Drop cached public decisions (one slot, or all)."""
+        with self._access_lock:
+            if target is None:
+                self._access_cache.clear()
+            else:
+                self._access_cache.pop(target, None)
+

@@ -227,7 +227,24 @@ projection race during a sync, an unreachable Home backend, or a journal/store
 error) the gateway answers `503` with `Retry-After: 2`, never `401` or a
 sign-in redirect: signing in could not help, and a GLB/texture loader must not
 be told to authenticate. One immediate re-check absorbs a single racing
-observation first. Non-public audiences keep their 401/302/403 answers. Missing, foreign
+observation first. Non-public audiences keep their 401/302/403 answers.
+
+**Public decision cache bound.** A browser loading a public App (a 3D scene,
+for example) sends hundreds of parallel asset requests, each with its own
+forward-auth check, and every uncached check asks the Home backend
+(0.2-0.5 s). The gateway therefore reuses a *positive* anonymous decision for a
+public slot for at most `ACCESS_CACHE_SECONDS` (5 s), in process, one entry per
+slot (at most `MAX_GRANTS` entries). The slot's newest journaled operation is
+re-read on every request and must still be the same completed operation, so a
+new (pending) deployment closes the slot immediately, inside the bound. The
+cached entry also serves signed-in visitors: an anonymous allow means both the
+journaled and the live App audience are public. Owner revocation, a capability
+or audience change, or an unpublished/replaced App version take effect within
+the 5 s bound. Denials, `503` answers and non-public (human, individual,
+tribe) audiences are never cached and are checked on every request.
+Concurrent misses for a slot share one backend lookup (singleflight); its
+waiters receive the same answer, or `503` after 15 s
+(`ACCESS_FLIGHT_WAIT_SECONDS`). A restart empties the cache. Missing, foreign
 or revoked identity is denied for a personal (paired-human, individual or Tribe)
 audience. Unsafe browser methods require the exact Home Origin for every
 audience. For a non-public audience, signed-out document navigation returns

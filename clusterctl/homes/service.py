@@ -742,14 +742,47 @@ def render(home, works, subject, vpn, *, signed_out=False, passkeys=False, key_r
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(home["name"])} · Home</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script>{script}</head><body><main><nav><span>DAIMON MATRIX</span>{auth}</nav>{notice}<p id="passkey-status" role="status" aria-live="polite"></p><header><svg viewBox="0 0 88 48" aria-hidden="true"><ellipse cx="44" cy="24" rx="41" ry="17"/><ellipse cx="44" cy="24" rx="22" ry="22"/><circle cx="44" cy="24" r="4"/></svg><small>{esc(scope)}</small><h1>{esc(home["name"])}</h1><p>A shared starting place for ideas, experiments and things we make.</p><a href="{esc(home["vpn_url"], quote=True)}">Dedicated VPN space ↗</a></header><section class="works">{cards or "<p>Room for what comes next. Selected work will appear here as it is shared.</p>"}</section><nav class="ring" aria-label="Tribe web-ring">{rings}</nav><footer>Only work selected for your current access is shown. This page does not indicate current daimon activity.</footer></main></body></html>'''.encode()
 
 
+WORK_SANDBOX = ("allow-scripts allow-same-origin allow-forms allow-popups "
+                "allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock")
+# A work runs on its own origin: ordinary web code, libraries from the web and
+# its own storage. It never shares an origin with a Home or with another work.
+WORK_CSP = ("default-src 'self' https: data: blob:; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob:; "
+            "style-src 'self' 'unsafe-inline' https:; "
+            "connect-src 'self' https: wss: blob: data:; worker-src 'self' blob:; "
+            "frame-src https:; form-action 'self'; base-uri 'self'")
+
+
+def work_origin(app, home, resource, vpn):
+    """Own browser origin of one published work, stable across its editions.
+
+    Browser permissions (microphone, camera, storage) follow the origin, so a
+    person approves a work once and no work can read another's grants.
+    """
+    import hashlib
+    base = urlsplit(app.config["content_vpn_url" if vpn else "content_public_url"].rstrip("/"))
+    label = hashlib.sha256((home + "\n" + resource).encode()).hexdigest()[:16]
+    return base.scheme + "://w-" + label + "." + base.netloc
+
+
+def work_host_origin(app, host):
+    """The work origin a request Host names, or None."""
+    first, dot, rest = host.partition(".")
+    if not dot or not re.fullmatch("w-[a-f0-9]{16}", first):
+        return None
+    for key in ("content_public_url", "content_vpn_url"):
+        base = urlsplit(app.config.get(key) or "")
+        if base.netloc and rest == base.netloc:
+            return base.scheme + "://" + host
+    return None
+
+
 def artifact_context(app, home, reference, version, subject, vpn, *, origin, parent_token, selection=None):
     """Existing isolated reader context, shared by preview and trusted apps."""
     selected = selection if selection is not None else app.selected(home, reference, version, subject, vpn)
     if not selected or selected["kind"] != "artifact":
         raise ValueError("preview_denied")
-    content_origin = app.config[
-        "content_vpn_url" if vpn else "content_public_url"
-    ].rstrip("/")
+    content_origin = work_origin(app, home, reference, vpn)
     child = app.sessions.content_read(
         home=home,
         origin=origin,
@@ -784,7 +817,18 @@ def review_source(app, home, reference, version, subject, vpn, *, origin, parent
             'adapter_handshake': 'required'}
 
 
-PERMISSIONS = ("microphone",)
+PERMISSIONS = ("microphone", "camera")
+
+
+def work_allow(selected):
+    """Iframe delegation for one edition: declared devices only."""
+    return "; ".join(["autoplay", "fullscreen", "clipboard-write"] + permissions(selected))
+
+
+def content_policy(selected):
+    declared = permissions(selected) if selected else []
+    return ", ".join(["publickey-credentials-create=()", "publickey-credentials-get=()", "fullscreen=(self)"]
+                     + [p + ("=(self)" if p in declared else "=()") for p in PERMISSIONS])
 
 
 def permissions(selected):
@@ -835,7 +879,9 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
         )
     else:
         display = (
-            '<iframe class="preview" sandbox="allow-scripts" src="'
+            '<iframe class="preview" sandbox="' + WORK_SANDBOX + '" allow="'
+            + esc(work_allow(selected), quote=True)
+            + '" src="'
             + esc(source, quote=True)
             + '" title="'
             + esc(selected["title"], quote=True)
@@ -847,9 +893,9 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
             media_files = [name for name in selected["files"] if re.fullmatch(r"media/[a-f0-9]{64}\.[a-z0-9]{1,8}", name)]
             download_root = "/works/" + reference + "/" + selected["version_ref"] + "/"
             if permissions(selected) and display.startswith('<iframe '):
-                # The viewer owns the declared devices; the opaque work only gets
-                # what the viewer hands it. Autoplay lets the work play its output.
-                display = display.replace('<iframe ', '<iframe allow="autoplay" data-permissions="' + " ".join(permissions(selected))
+                # The work asks the browser for its declared devices itself; the
+                # viewer only bridges works built on the HomeAudio channel.
+                display = display.replace('<iframe ', '<iframe data-permissions="' + " ".join(permissions(selected))
                                           + '" data-resource="' + reference + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-live-review="' + ('current' if version == 'current' else 'pinned') + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-download-root="' + esc(download_root, quote=True) + '" data-download-files="' + esc(json.dumps(media_files), quote=True) + '" ', 1)
@@ -950,7 +996,8 @@ def handler(app, *, owner=False):
             self.send_header("Permissions-Policy",
                              "publickey-credentials-create=(self), publickey-credentials-get=(self)")
             frames = " ".join(
-                app.config.get(k, "") for k in ("content_public_url", "content_vpn_url")
+                u + " " + urlsplit(u).scheme + "://*." + urlsplit(u).netloc
+                for u in (app.config.get(k, "") for k in ("content_public_url", "content_vpn_url")) if u
             )
             self.send_header(
                 "Content-Security-Policy",
@@ -1072,6 +1119,9 @@ def handler(app, *, owner=False):
                 }
                 if self.headers.get("Host", "") in content_origins:
                     return self.content(content_origins[self.headers["Host"]])
+                work = work_host_origin(app, self.headers.get("Host", ""))
+                if work:
+                    return self.content(work)
                 if urlsplit(self.path).path == '/style.css':
                     from .styles import appearance_css
                     home, origin, _, _, _, _ = self.context(public_style=True)
@@ -1548,31 +1598,19 @@ def handler(app, *, owner=False):
                     if response.headers.get(name):
                         self.send_header(name, response.headers[name])
                 prefix = origin + "/r/" + ticket + "/"
-                # Opaque-origin modules, fonts and own JSON use only this
-                # artifact-scoped context. Null never authenticates a home.
+                # Each work has its own origin; pinned review frames stay opaque
+                # (null). Neither ever authenticates a home: the ticket does.
                 self.send_header(
                     "Access-Control-Allow-Origin",
                     "null" if supplied == "null" else origin,
                 )
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Permissions-Policy", "publickey-credentials-create=(), publickey-credentials-get=()")
+                self.send_header("Permissions-Policy", content_policy(selected))
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header(
                     "Content-Security-Policy",
-                    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' "
-                    + prefix
-                    + "; style-src 'unsafe-inline' "
-                    + prefix
-                    + "; font-src "
-                    + prefix
-                    + "; img-src data: blob: "
-                    + prefix
-                    + "; media-src data: blob: "
-                    + prefix
-                    + "; connect-src "
-                    + prefix
-                    + "; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors "
+                    WORK_CSP + "; frame-ancestors "
                     + app.homes[row["home"]]["public_url"]
                     + " "
                     + app.homes[row["home"]]["vpn_url"],

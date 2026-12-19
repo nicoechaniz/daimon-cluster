@@ -14,3 +14,4 @@
 .work-mic select{box-sizing:border-box;min-height:44px;max-width:14rem;padding:0 8px;font:inherit;font-size:16px;color:inherit;background:transparent;border:1px solid var(--dm-line,#314156);border-radius:var(--dm-radius,10px)}
 .work-mic option{color:#111;background:#fff}
 .work-mic select[hidden]{display:none!important}
+.work-mic[hidden]{display:none}

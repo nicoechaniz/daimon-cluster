@@ -1109,8 +1109,16 @@ def handler(app, *, owner=False):
                     # A current public App audience serves anonymous visitors.
                     # The same capability, exact-version, pending-deployment
                     # and Origin checks apply; no identity or session is minted.
-                    anonymous = bool(subject is None and app.service_deployments and not vpn
-                                     and app.service_deployments.access(app, home, None, service_key))
+                    decision = (app.service_deployments.decision(app, home, subject, service_key)
+                                if app.service_deployments and not vpn else 'deny')
+                    anonymous = subject is None and decision == 'allow'
+                    if decision == 'unavailable':
+                        # A public slot that cannot be verified right now (pending
+                        # deployment, publication race, transient lookup failure)
+                        # is temporarily unavailable; signing in would not help.
+                        self.respond(503, {'status': 'temporarily_unavailable'},
+                                     headers=(('Retry-After', '2'),))
+                        return
                     if subject is None and app.service_deployments and not anonymous:
                         destination = app.service_deployments.login_return(
                             home, service_key, self.headers.get('X-Forwarded-Uri', ''))
@@ -1123,7 +1131,7 @@ def handler(app, *, owner=False):
                     if (not app.service_deployments or vpn
                             or forwarded_method not in ('GET', 'HEAD', 'OPTIONS')
                             and self.headers.get('Origin') != origin
-                            or not (anonymous or app.service_deployments.access(app, home, subject, service_key))):
+                            or decision != 'allow'):
                         self.respond(403, {'status': 'denied'})
                         return
                     self.respond(204, b'')

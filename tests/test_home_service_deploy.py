@@ -525,6 +525,13 @@ def test_actual_owner_auth_registry_finalize_and_http_audience(
             )
             == 204
         )
+        # A non-public slot keeps its sign-in/deny answers on a transient
+        # publication miss: 503 is reserved for public audiences.
+        app.publication = lambda home, **k: {"schema": 1, "entries": []}
+        try:
+            assert status() == 401 and status("human-one") == 403
+        finally:
+            del app.publication
         app.service_deployments.config["grants"].clear()
         assert status("human-one") == 403
 
@@ -595,12 +602,37 @@ def test_public_audience_serves_anonymous_until_pending_deployment(setup, tmp_pa
         assert access(**{"X-Forwarded-Method": "POST", "Origin": "https://one.example"}) == (204, [])
         assert access("human-two")[0] == 204 and access("human-one")[0] == 204
         assert access(**{"X-Daimon-Vpn": "1", "Host": "one.vpn"})[0] != 204
-        # A pending newer deployment closes access until it is finalized.
+        # A transient publication lookup failure is 503, never a sign-in
+        # prompt: a registry/backend projection race (empty publication) or
+        # an unreachable backend. Signing in could not help a public slot.
+        original = app.publication
+        monkeypatch.setattr(app, "publication", lambda home, **k: {"schema": 1, "entries": []})
+        for headers in (document, api, websocket):
+            assert access(**headers)[0] == 503
+        assert access("human-one")[0] == 503
+
+        def unreachable(home, **k):
+            raise urllib.error.URLError("timed out")
+        monkeypatch.setattr(app, "publication", unreachable)
+        assert access(**api)[0] == 503 and access(**document)[0] == 503
+        # One immediate re-check absorbs a single racing observation.
+        calls = []
+
+        def racing(home, **k):
+            calls.append(home)
+            return {"schema": 1, "entries": []} if len(calls) == 1 else original(home, **k)
+        monkeypatch.setattr(app, "publication", racing)
+        assert access(**api) == (204, []) and len(calls) == 2
+        monkeypatch.setattr(app, "publication", original)
+        assert access(**api) == (204, [])
+        # A pending newer deployment closes access until it is finalized, as
+        # temporarily unavailable rather than a login prompt or 401.
         successor = dict(value, request_id="successor", previous=sha(raw))
         assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
-        assert access(**api)[0] == 401
-        assert access(**document)[0] == 302
-        assert access("human-one")[0] == 403
+        assert access(**api)[0] == 503
+        assert access(**document)[0] == 503
+        assert access(**websocket)[0] == 503
+        assert access("human-one")[0] == 503
 
 
 def test_route_scope_and_concurrent_replacement_preserved(setup):

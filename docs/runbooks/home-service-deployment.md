@@ -239,6 +239,23 @@ enforced by the route rather than a package's assertion that it handles login.
 Direct private listener access must remain restricted to the selected edge.
 The route forces private/no-store responses independently of package cache headers.
 
+**Public decision cache bound.** A browser loading a public App (a 3D scene,
+for example) sends hundreds of parallel asset requests, each with its own
+forward-auth check, and every uncached check asks the Home backend
+(0.2-0.5 s). The gateway therefore reuses a *positive* anonymous decision for a
+public slot for at most `ACCESS_CACHE_SECONDS` (5 s), in process, one entry per
+slot (at most `MAX_GRANTS` entries). The slot's newest journaled operation is
+re-read on every request and must still be the same completed operation, so a
+new (pending) deployment closes the slot immediately, inside the bound. The
+cached entry also serves signed-in visitors: an anonymous allow means both the
+journaled and the live App audience are public. Owner revocation, a capability
+or audience change, or an unpublished/replaced App version take effect within
+the 5 s bound. Denials, `503` answers and non-public (human, individual,
+tribe) audiences are never cached and are checked on every request.
+Concurrent misses for a slot share one backend lookup (singleflight); its
+waiters receive the same answer, or `503` after 15 s
+(`ACCESS_FLIGHT_WAIT_SECONDS`). A restart empties the cache.
+
 ## Per-service package limits
 
 Limits belong to the operator's receiver capability, not to the package

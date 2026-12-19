@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import re
 import json
 import threading
 import urllib.error
@@ -12,7 +13,7 @@ import pytest
 
 from clusterctl.homes.policy import Actor
 from clusterctl.homes.registry import Registry, version_digest
-from clusterctl.homes.service import Application, handler, return_target, auth_controls, key_page
+from clusterctl.homes.service import WORK_SANDBOX, Application, handler, return_target, auth_controls, key_page
 from clusterctl.homes.sessions import Sessions
 
 
@@ -434,8 +435,8 @@ def test_http_catalog_files_ranges_and_revocation_use_same_authority(tmp_path):
             assert b"Selected files" in get(view)[1]
             code, body, _ = get(view + "?display=work")
             assert code == 200 and b'class="work-view"' in body
-            assert b'sandbox="allow-scripts"' in body
-            assert b"https://content.example/r/" in body
+            assert ('sandbox="' + WORK_SANDBOX + '"').encode() in body
+            assert re.search(rb'src="https://w-[a-f0-9]{16}\.content\.example/r/', body)
             assert b"Selected files" not in body and b"Versions available" not in body
             assert b"/work-view.js" in body
             assert b"/work-live-review.js" in body
@@ -464,7 +465,8 @@ def test_http_catalog_files_ranges_and_revocation_use_same_authority(tmp_path):
             assert descriptor['schema'] == 'dm.home-review-source/v1'
             assert descriptor['version'] == entries[3]['version_ref']
             assert descriptor['frame']['sandbox'] == 'allow-scripts'
-            assert descriptor['frame']['src'].startswith('https://content.example/r/')
+            assert re.match(r'https://w-[a-f0-9]{16}\.content\.example/r/', descriptor['frame']['src'])
+            assert descriptor['content_origin'] == descriptor['frame']['src'].split('/r/')[0]
             assert descriptor['adapter_handshake'] == 'required'
             assert 'recipients' not in descriptor and 'title' not in descriptor
             scope = {'actor_ref': 'human-two', 'resource': 'd' * 32, 'version': entries[3]['version_ref']}

@@ -4,6 +4,8 @@
 const frame = document.querySelector('iframe[data-src]');
 const validFragment = value => typeof value === 'string' && value.length < 2048 && /^(?:#[A-Za-z0-9/_-]*)?$/.test(value);
 if (frame) {
+const workFrameOrigin = f => { const dom = typeof f.getAttribute === 'function'; const s = dom ? f.getAttribute('sandbox') : (f.sandbox ?? null); if (s !== null && !String(s).split(/\s+/).includes('allow-same-origin')) return 'null'; try { return new URL((dom ? f.getAttribute('src') : f.src) || f.dataset.src || '', location.href).origin; } catch { return ''; } };
+const workFrameTarget = f => { const o = workFrameOrigin(f); return o === 'null' ? '*' : o; };
   let related;
   function clearRelated() {
     related?.remove();
@@ -36,11 +38,11 @@ if (frame) {
   openFragment();
   frame.addEventListener('load', () => {
     clearRelated();
-    frame.contentWindow.postMessage({type:'home-artifact:capabilities', relatedWork:true, downloads:true, reviewContext:true, reviewPacked:typeof decodeReviewGallery === 'function', reviewScenes:typeof validateReviewSceneIndex === 'function', reviewJSON:typeof reviewGalleryJSON === 'function', reviewPinned:typeof installLiveReview === 'function' && frame.dataset.liveReview !== 'current', liveReview:frame.dataset.liveReview === 'current' && typeof installLiveReview === 'function', reviewCatalog:frame.dataset.liveReview === 'current' && typeof installLiveReview === 'function', resource:(/^\/works\/([a-f0-9]{32})\//.exec(frame.dataset.downloadRoot || '') || [])[1]}, '*');
+    frame.contentWindow.postMessage({type:'home-artifact:capabilities', relatedWork:true, downloads:true, reviewContext:true, reviewPacked:typeof decodeReviewGallery === 'function', reviewScenes:typeof validateReviewSceneIndex === 'function', reviewJSON:typeof reviewGalleryJSON === 'function', reviewPinned:typeof installLiveReview === 'function' && frame.dataset.liveReview !== 'current', liveReview:frame.dataset.liveReview === 'current' && typeof installLiveReview === 'function', reviewCatalog:frame.dataset.liveReview === 'current' && typeof installLiveReview === 'function', resource:(/^\/works\/([a-f0-9]{32})\//.exec(frame.dataset.downloadRoot || '') || [])[1]}, workFrameTarget(frame));
   });
   window.addEventListener('hashchange', openFragment);
   window.addEventListener('message', event => {
-    if (event.source !== frame.contentWindow || event.origin !== 'null') return;
+    if (event.source !== frame.contentWindow || event.origin !== workFrameOrigin(frame)) return;
     if (event.data?.type === 'home-artifact:related-work') {
       offerRelated(event.data);
       return;

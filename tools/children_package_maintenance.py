@@ -33,6 +33,11 @@ SERVICES = ('daimon-onboarding-codex.service', 'children-conversation-native.ser
             'children-conversation-web.service')
 TERMINAL = {'up_to_date', 'complete', 'deferred', 'report_only'}
 GIB = 1024 ** 3
+# Read-only host/guest observations may return a transiently incomplete answer.
+# Only these reads are repeated; no command that starts or changes a writer is.
+READ_ATTEMPTS = 3
+READ_RETRY_SECONDS = 1
+GUEST_UNIT_KEYS = ('ActiveState', 'ExecMainStatus', 'LoadState')
 
 
 def save(path, value):
@@ -293,22 +298,48 @@ def maintain(policy, state, *, install=False, occurrence=None, run=command, comm
         raise
 
 
+def bounded_read(read, reason, wait=time.sleep, attempts=READ_ATTEMPTS):
+    """Repeat a read-only observation whose output is incomplete.
+
+    A named Deferred replaces the parser's bare error after the last attempt.
+    Command failures and Deferred decisions are not retried here.
+    """
+    for attempt in range(attempts):
+        try:
+            return read()
+        except Deferred:
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError):
+            if attempt+1 >= attempts:
+                raise Deferred(reason) from None
+            wait(READ_RETRY_SECONDS)
+
+
 def fleet(state, targets, run=command, wait=time.sleep, now=time.monotonic, duration=600, include_brotli=False):
     report = {'schema':'children-daily-packages/v1', 'at':int(time.time()), 'targets':{}}
     deadline = now()+duration
     for name, instance in targets:
         prefix = ['incus', 'exec', instance, '--']
         try:
-            quota = json.loads(run(['incus', 'query', '/1.0/storage-pools/fast/volumes/container/'+instance+'/state'], seconds=10, limit=8192))['usage']
-            if (type(quota['total']) is not int or type(quota['used']) is not int
-                    or quota['total']-quota['used'] < 2*GIB):
+            def read_quota():
+                usage = json.loads(run(['incus', 'query', '/1.0/storage-pools/fast/volumes/container/'+instance+'/state'], seconds=10, limit=8192))['usage']
+                if type(usage['total']) is not int or type(usage['used']) is not int:
+                    raise ValueError('incomplete quota')
+                return usage
+            quota = bounded_read(read_quota, 'guest_quota_unreadable', wait)
+            if quota['total']-quota['used'] < 2*GIB:
                 raise Deferred('insufficient_root_quota_headroom')
             # systemd owns a single unit per guest, outside this observer's
             # cgroup. A running/start-pending unit is observed, never restarted.
-            def status():
+            def read_status():
                 text=run([*prefix,'systemctl','show','children-package-maintenance.service',
                           '-p','ActiveState','-p','ExecMainStatus','-p','LoadState'], seconds=10, limit=8192).decode()
-                return dict(l.split('=',1) for l in text.splitlines())
+                value=dict(l.split('=',1) for l in text.splitlines())
+                if any(not value.get(key) for key in GUEST_UNIT_KEYS):
+                    raise KeyError('incomplete guest unit status')
+                return value
+            def status():
+                return bounded_read(read_status, 'guest_package_status_unreadable', wait)
             value=status()
             if value['LoadState']!='loaded':
                 raise Deferred('guest_package_unit_unavailable')

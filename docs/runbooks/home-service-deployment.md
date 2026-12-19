@@ -227,7 +227,17 @@ projection race during a sync, an unreachable Home backend, or a journal/store
 error) the gateway answers `503` with `Retry-After: 2`, never `401` or a
 sign-in redirect: signing in could not help, and a GLB/texture loader must not
 be told to authenticate. One immediate re-check absorbs a single racing
-observation first. Non-public audiences keep their 401/302/403 answers.
+observation first. Non-public audiences keep their 401/302/403 answers. Missing, foreign
+or revoked identity is denied for a personal (paired-human, individual or Tribe)
+audience. Unsafe browser methods require the exact Home Origin for every
+audience. For a non-public audience, signed-out document navigation returns
+through existing shared SSO to only the capability's local path, and
+unauthenticated API or WebSocket access returns 401. It mints no
+identity or session, for public or personal audiences. Node receives no
+owner Authorization token or caller-supplied actor headers. Authentication is
+enforced by the route rather than a package's assertion that it handles login.
+Direct private listener access must remain restricted to the selected edge.
+The route forces private/no-store responses independently of package cache headers.
 
 **Public decision cache bound.** A browser loading a public App (a 3D scene,
 for example) sends hundreds of parallel asset requests, each with its own
@@ -244,17 +254,7 @@ the 5 s bound. Denials, `503` answers and non-public (human, individual,
 tribe) audiences are never cached and are checked on every request.
 Concurrent misses for a slot share one backend lookup (singleflight); its
 waiters receive the same answer, or `503` after 15 s
-(`ACCESS_FLIGHT_WAIT_SECONDS`). A restart empties the cache. Missing, foreign
-or revoked identity is denied for a personal (paired-human, individual or Tribe)
-audience. Unsafe browser methods require the exact Home Origin for every
-audience. For a non-public audience, signed-out document navigation returns
-through existing shared SSO to only the capability's local path, and
-unauthenticated API or WebSocket access returns 401. It mints no
-identity or session, for public or personal audiences. Node receives no
-owner Authorization token or caller-supplied actor headers. Authentication is
-enforced by the route rather than a package's assertion that it handles login.
-Direct private listener access must remain restricted to the selected edge.
-The route forces private/no-store responses independently of package cache headers.
+(`ACCESS_FLIGHT_WAIT_SECONDS`). A restart empties the cache.
 
 ## Per-service package limits
 

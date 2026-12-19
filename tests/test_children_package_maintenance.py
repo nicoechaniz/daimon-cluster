@@ -208,6 +208,76 @@ def test_fleet_timeout_never_stops_or_restarts_a_running_guest(tmp_path):
     assert row['targets']['guest-a']['error']=='guest_writer_still_running_observation_ended'
 
 
+def _fleet_run(today, quota_replies, status_replies, started, reads):
+    def run(argv,**kwargs):
+        if argv[:2]==['incus','query']:
+            reads.append('quota')
+            return quota_replies.pop(0) if len(quota_replies)>1 else quota_replies[0]
+        if 'show' in argv:
+            reads.append('status')
+            return status_replies.pop(0) if len(status_replies)>1 else status_replies[0]
+        if 'start' in argv:started.append(argv[2]);return b''
+        if 'cat' in argv:return json.dumps({'schema':'children-package-maintenance/v1','occurrence':today,'phase':'up_to_date','write_requested':False}).encode()
+        raise AssertionError(argv)
+    return run
+
+
+GOOD_QUOTA=json.dumps({'usage':{'total':8*m.GIB,'used':m.GIB}}).encode()
+DONE=b'ActiveState=inactive\nLoadState=loaded\nExecMainStatus=0\n'
+
+
+def test_fleet_retries_transiently_incomplete_quota_and_status(tmp_path):
+    today=datetime.datetime.now(datetime.timezone.utc).date().isoformat();started=[];reads=[];waits=[]
+    quota=[b'{"usage":{"total":', json.dumps({'usage':{'used':1}}).encode(), GOOD_QUOTA]
+    status=[b'ActiveState=inactive\n', b'ActiveState=inactive\nLoadState=loaded\nExecMainStatus=\n', DONE]
+    run=_fleet_run(today,quota,status,started,reads)
+    result=m.fleet(tmp_path, FLEET_TARGETS,run=run,wait=waits.append)
+    # An idle guest unit is started once per guest; retries are reads only.
+    assert result['complete'] and started==[instance for _,instance in FLEET_TARGETS]
+    assert reads[:6]==['quota']*3+['status']*3 and waits[:4]==[m.READ_RETRY_SECONDS]*4
+
+
+@pytest.mark.parametrize('quota,status,reason',[
+    ([b'{"usage":{}}'], [DONE], 'guest_quota_unreadable'),
+    ([b'not json'], [DONE], 'guest_quota_unreadable'),
+    ([GOOD_QUOTA], [b'ActiveState=inactive\nLoadState=loaded\n'], 'guest_package_status_unreadable'),
+    ([GOOD_QUOTA], [b'garbled'], 'guest_package_status_unreadable'),
+])
+def test_fleet_persistently_incomplete_read_is_a_named_bounded_deferral(tmp_path,quota,status,reason):
+    today=datetime.datetime.now(datetime.timezone.utc).date().isoformat();started=[];reads=[]
+    run=_fleet_run(today,quota,status,started,reads)
+    result=m.fleet(tmp_path, FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert not result['complete'] and not started
+    assert all(row=={'error':reason} for row in result['targets'].values())
+    kind='quota' if 'quota' in reason else 'status'
+    assert reads.count(kind)==4*m.READ_ATTEMPTS
+    assert json.loads((tmp_path/'current.json').read_text())['targets']['guest-a']['error']==reason
+
+
+def test_fleet_unreadable_status_after_start_never_starts_a_second_writer(tmp_path):
+    today=datetime.datetime.now(datetime.timezone.utc).date().isoformat();started=[];reads=[]
+    status=[b'ActiveState=failed\nLoadState=loaded\nExecMainStatus=1\n', b'ActiveState=active\n']
+    run=_fleet_run(today,[GOOD_QUOTA],status,started,reads)
+    result=m.fleet(tmp_path, FLEET_TARGETS[:1],run=run,wait=lambda seconds:None)
+    assert started==['dm-guest-a']
+    assert result['targets']['guest-a']['error']=='guest_package_status_unreadable'
+
+
+def test_fleet_retry_does_not_repeat_command_failures_or_decisions(tmp_path):
+    calls=[]
+    def run(argv,**kwargs):
+        calls.append(argv[:2])
+        raise subprocess.CalledProcessError(1,argv)
+    first=tmp_path/'first';first.mkdir();second=tmp_path/'second';second.mkdir()
+    result=m.fleet(first, FLEET_TARGETS[:1],run=run,wait=lambda seconds:None)
+    assert calls==[['incus','query']] and result['targets']['guest-a']['error']=='CalledProcessError'
+    reads=[]
+    def low(argv,**kwargs):
+        reads.append(argv);return json.dumps({'usage':{'total':8*m.GIB,'used':7*m.GIB}}).encode()
+    result=m.fleet(second, FLEET_TARGETS[:1],run=low,wait=lambda seconds:None)
+    assert len(reads)==1 and result['targets']['guest-a']['error']=='insufficient_root_quota_headroom'
+
+
 def test_precommit_rechecks_plan_hold_config_and_service_health(transaction):
     state,installed,services,calls,run,commit=transaction
     # Exercise the real precommit implementation, with native command evidence

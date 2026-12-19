@@ -358,3 +358,84 @@ def test_visibility_helper_traces_the_installation_to_a_published_renewal(tmp_pa
             (entry / 'published.json').unlink()
     # A staged but never published renewal does not explain the mismatch.
     assert not renewal_visibility.renewed_from(root, 'a')
+
+
+def _client_dir(path, capability_id, key):
+    path.mkdir(parents=True, mode=0o700)
+    path.chmod(0o700)
+    (path / 'client.json').write_text(json.dumps({'capability': {'capability_id': capability_id}}))
+    (path / 'capability.key').write_bytes(key)
+    for item in path.iterdir():
+        item.chmod(0o600)
+
+
+def _host_clients(tmp_path, *, installed, renewed, active=None):
+    from clusterctl.matrix_host import matrix_client_root, matrix_curator_client_root, matrix_root
+
+    embodiment = 'embodiment:host-clients'
+    root = matrix_root(tmp_path, embodiment)
+    root.mkdir(parents=True, mode=0o700)
+    rows = [{'descriptor': {'status': 'active', 'capability_id': capability}}
+            for capability in (active if active is not None else renewed.values())]
+    (root / 'runtime.json').write_text(json.dumps({'capabilities': rows}))
+    targets = {'status': matrix_client_root(tmp_path, embodiment),
+               'curator': matrix_curator_client_root(tmp_path, embodiment)}
+    for name, capability in renewed.items():
+        _client_dir(root / 'host-clients' / name, capability, b'n' * 32)
+    for name, capability in installed.items():
+        _client_dir(targets[name], capability, b'o' * 32)
+    return embodiment, root, targets
+
+
+def test_renewed_host_clients_replace_the_installed_copies(tmp_path):
+    embodiment, root, targets = _host_clients(
+        tmp_path, installed={'status': 'old-status', 'curator': 'old-curator'},
+        renewed={'status': 'new-status', 'curator': 'new-curator'})
+    result = rebirth_renewal.sync_host_clients(tmp_path, embodiment, root)
+    assert result == {'state': 'reinstalled', 'replaced': ['status', 'curator']}
+    for name, target in targets.items():
+        assert json.loads((target / 'client.json').read_text())['capability']['capability_id'] == f'new-{name}'
+        assert (target / 'capability.key').read_bytes() == b'n' * 32
+        assert target.stat().st_mode & 0o077 == 0
+        assert [item.name for item in target.parent.iterdir()] == [target.name]
+    assert rebirth_renewal.sync_host_clients(tmp_path, embodiment, root) == {'state': 'current', 'replaced': []}
+
+
+def test_host_clients_are_not_replaced_by_an_inactive_capability(tmp_path):
+    embodiment, root, targets = _host_clients(
+        tmp_path, installed={'status': 'old-status'}, renewed={'status': 'new-status'}, active=['other'])
+    with pytest.raises(ValueError, match='host_client_not_active'):
+        rebirth_renewal.sync_host_clients(tmp_path, embodiment, root)
+    assert (targets['status'] / 'capability.key').read_bytes() == b'o' * 32
+
+
+def test_host_clients_never_installed_are_left_alone(tmp_path):
+    embodiment, root, targets = _host_clients(
+        tmp_path, installed={}, renewed={'status': 'new-status', 'curator': 'new-curator'})
+    assert rebirth_renewal.sync_host_clients(tmp_path, embodiment, root) == {'state': 'current', 'replaced': []}
+    assert not targets['status'].exists() and not targets['curator'].exists()
+
+
+def test_prestart_reinstalls_host_clients_after_renewal(tmp_path, monkeypatch, capsys):
+    embodiment, root, targets = _host_clients(
+        tmp_path, installed={'status': 'old-status'}, renewed={'status': 'new-status'})
+    order = []
+    monkeypatch.setattr(rebirth_renewal, 'sdk_supported', lambda source: True)
+    monkeypatch.setattr(rebirth_renewal, 'sdk_renewal', lambda source: None)
+    monkeypatch.setattr(rebirth_renewal, 'reconcile_visibility', lambda source: {'state': 'current'})
+    monkeypatch.setattr(profile_renewal, 'maintain',
+                        lambda *a, **k: order.append('renew') or {'state': 'renewed'})
+    real = rebirth_renewal.sync_host_clients
+    monkeypatch.setattr(rebirth_renewal, 'sync_host_clients',
+                        lambda *a: order.append('sync') or real(*a))
+    context = rebirth_renewal._prestart(tmp_path, lambda: {'runtime_root': root}, embodiment)
+    assert context is not None and order == ['renew', 'sync']
+    assert json.loads((targets['status'] / 'client.json').read_text())['capability']['capability_id'] == 'new-status'
+    assert '"replaced": ["status"]' in capsys.readouterr().err
+
+
+def test_a_failed_host_client_sync_does_not_stop_the_start(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rebirth_renewal, 'sync_host_clients',
+                        lambda *a: (_ for _ in ()).throw(ValueError('host_client_not_active')))
+    assert rebirth_renewal._sync_host_clients(tmp_path, 'embodiment:x', tmp_path)['state'] == 'failed'
+    assert 'host_client_not_active' in capsys.readouterr().err

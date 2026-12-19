@@ -1,8 +1,8 @@
-"""Live microphone: offered only to editions that declared it, owned by the viewer."""
+"""Declared devices: delegated only to editions that declared them; HomeAudio bridge kept."""
 
 import urllib.request
 
-from clusterctl.homes.service import Application, handler, permissions
+from clusterctl.homes.service import WORK_SANDBOX, Application, handler, permissions
 from clusterctl.homes.sessions import Sessions
 
 from test_home_gateway import Authority, key, selected, serving
@@ -12,7 +12,8 @@ A, B = "a" * 32, "b" * 32
 
 def test_declared_permissions_are_read_from_the_exact_edition():
     assert permissions(selected(A, "public", permissions=["microphone"])) == ["microphone"]
-    for value in (None, [], ["camera"], "microphone", [["microphone"]]):
+    assert permissions(selected(A, "public", permissions=["camera", "microphone"])) == ["microphone", "camera"]
+    for value in (None, [], ["screen"], "microphone", [["microphone"]]):
         assert permissions(selected(A, "public", **({} if value is None else {"permissions": value}))) == []
 
 
@@ -41,13 +42,16 @@ def test_viewer_offers_the_microphone_only_to_declaring_works(tmp_path):
         work, headers = get("/view/" + A + "?display=work")
         assert '<script src="/work-mic.js" defer></script>' in work
         frame = work[work.index("<iframe "):work.index("</iframe>")]
-        assert 'allow="autoplay"' in frame and 'data-permissions="microphone"' in frame and f'data-resource="{A}"' in frame
-        assert 'sandbox="allow-scripts"' in frame and "allow-same-origin" not in work and "microphone;" not in frame
+        assert 'allow="autoplay; fullscreen; clipboard-write; microphone"' in frame
+        assert 'data-permissions="microphone"' in frame and f'data-resource="{A}"' in frame
+        assert 'sandbox="' + WORK_SANDBOX + '"' in frame and "allow-top-navigation" not in frame
         assert "script-src 'self';" in headers["Content-Security-Policy"]
         other, _ = get("/view/" + B + "?display=work")
         details, _ = get("/view/" + A)
         for page in (other, details):
             assert "work-mic" not in page and "data-permissions" not in page
+        assert 'allow="autoplay; fullscreen; clipboard-write"' in other
+        assert 'allow="autoplay; fullscreen; clipboard-write; microphone"' in details
         for asset, kind in (("/work-mic.js", "text/javascript"), ("/work-mic-worklet.js", "text/javascript"),
                             ("/work-mic.css", "text/css")):
             body, headers = get(asset)

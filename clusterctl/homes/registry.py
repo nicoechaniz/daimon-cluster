@@ -14,6 +14,9 @@ import re
 from .policy import validate_audience
 
 
+PUBLICATION_HISTORY_KEEP = 32
+
+
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -184,6 +187,13 @@ class Registry:
                 db.execute(
                     "INSERT INTO publication_history VALUES(?,?,?,?)",
                     (home, revision, digest, serialized),
+                )
+                # Each row is a full catalog projection; immutable per-version
+                # documents live in resource_versions. Keep a bounded recent
+                # window instead of every revision forever.
+                db.execute(
+                    "DELETE FROM publication_history WHERE home=? AND revision<=?",
+                    (home, revision - PUBLICATION_HISTORY_KEEP),
                 )
                 db.execute(
                     "INSERT OR REPLACE INTO publications VALUES(?,?,?,?,?)",

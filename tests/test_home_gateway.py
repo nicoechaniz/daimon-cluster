@@ -139,6 +139,31 @@ def test_shared_registry_cas_ownership_and_failed_projection(tmp_path):
         )
 
 
+def test_publication_history_keeps_a_bounded_recent_window(tmp_path, monkeypatch):
+    from clusterctl.homes import registry as registry_module
+
+    monkeypatch.setattr(registry_module, "PUBLICATION_HISTORY_KEEP", 3)
+    sessions = Sessions(tmp_path / "authority")
+    registry = Registry(sessions)
+    for revision in range(6):
+        entry = selected("a" * 32, "public")
+        entry["title"] = "edition %d" % revision
+        entry["version_ref"] = version_digest(entry)
+        registry.register(
+            home="one", owner="one", state={"schema": 1, "entries": [entry]},
+            expected_revision=revision, known_actor=lambda _: True,
+            known_tribe=lambda _: True,
+        )
+    with closing(sessions.connect()) as db:
+        kept = [r[0] for r in db.execute(
+            "SELECT revision FROM publication_history WHERE home=? ORDER BY revision", ("one",)
+        )]
+        versions = db.execute("SELECT count(*) FROM resource_versions").fetchone()[0]
+    assert kept == [4, 5, 6]
+    assert versions == 6  # immutable version documents are untouched
+    assert registry.revision("one") == 6
+
+
 def test_current_and_historical_audiences_both_required(tmp_path):
     authority = Authority()
     entry = selected("a" * 32, "public")

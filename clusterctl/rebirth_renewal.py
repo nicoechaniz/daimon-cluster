@@ -484,12 +484,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--admission-client-config', type=Path)
     parser.add_argument('--admission-body-observer', action='store_true')
     parser.add_argument('--visibility-installation', type=Path)
+    parser.add_argument('--tribe-root', type=Path)
     parser.add_argument('--ready-fd', type=int)
     parser.add_argument('--recover-native-start')
     args = parser.parse_args(argv)
     if args.native_source_profile is not None:
-        if args.admission_body_observer or args.visibility_installation is not None:
-            parser.error('a native profile names its own visibility and body observer')
+        if (args.admission_body_observer or args.visibility_installation is not None
+                or args.tribe_root is not None):
+            parser.error('a native profile names its own visibility, body observer and tribe')
         context = prestart(args.state_dir, args.embodiment_id, args.native_source_profile)
         options: dict[str, Any] = {'native_source_profile': args.native_source_profile}
     else:
@@ -500,6 +502,10 @@ def main(argv: list[str] | None = None) -> int:
         options = {'admission_body_observer': args.admission_body_observer}
         if args.visibility_installation is not None:
             options['visibility_installation'] = args.visibility_installation
+        if args.tribe_root is not None:
+            # A matrix-host body's selected tribe application (its own mailbox),
+            # served beside its runtime by matrix_host --tribe-root.
+            options['tribe_root'] = args.tribe_root
     if args.admission_client_config is not None:
         options['admission_client_config'] = args.admission_client_config
     if args.recover_native_start is not None:

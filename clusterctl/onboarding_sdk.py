@@ -8,11 +8,13 @@ from __future__ import annotations
 import hashlib
 import ctypes
 import errno
+import fcntl
 import io
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -664,4 +666,405 @@ def install(home: Path, code: Path, release_digest: str, *, code_uid: int = 0,
               "--requirement", str(code / "sdk/requirements.txt"))
         installed(venv, code, value, code_uid=code_uid)
         being_seed._write(receipt, expected)
-        return venv
+    # Only a newly completed generation supersedes others; replays stay cheap.
+    retain_after_install(home, digest(value))
+    return venv
+
+
+
+# >>> retention
+# Bounded retention of superseded generations. Every Matrix roll installs a new
+# SDK venv (and, on native/VM bodies, a new local runtime copy); without this
+# nothing removed the old ones and a body's root disk filled up. This section is
+# stdlib-only: native_body ships it verbatim to prune runtime copies as root on
+# the body. Retention never changes an install outcome and fails closed: when
+# the reference scan is incomplete it removes nothing and records why.
+RETENTION_SCHEMA = 'cluster-onboarding-retention/v1'
+RETENTION_MIN_AGE_SECONDS = 6 * 3600
+RETENTION_MAX_REMOVALS = 8
+RETENTION_LOG_BYTES = 256 * 1024
+_RETENTION_FILE_BYTES = 1024 * 1024
+_RETENTION_MAPS_BYTES = 8 * 1024 * 1024
+_RETENTION_MAX_FILES = 100_000
+_RETENTION_DIGEST = re.compile(r'[0-9a-f]{64}')
+_RETENTION_TOKEN = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
+_RETENTION_PATH = re.compile(
+    r'(/opt/daimon-onboarding-runtime|/opt/daimon-onboarding|daimon-matrix/sdk)/([0-9a-f]{64})(?![0-9a-f])')
+_RETENTION_CONFIG_MARKERS = ('.toml', '.json', '.conf', '.service', '.socket', '.timer', '.path',
+                             '.mount', '.ini', '.env', '.yaml', '.yml', '.cfg', '.previous',
+                             '.candidate', '.before', '.phase')
+_RETENTION_SKIP_NAMES = frozenset({'.git', 'node_modules', '__pycache__'})
+
+
+class RetentionRefused(Exception):
+    """The reference scan was incomplete; nothing may be removed."""
+
+
+def retention_roots(home: Path) -> dict:
+    """Where live, rollback and configured generations are named on a body."""
+    def matching(parent: Path, prefix: str) -> list[Path]:
+        try:
+            return sorted(parent / name for name in os.listdir(parent) if name.startswith(prefix))
+        except OSError:
+            return []
+    units = [Path('/etc/systemd/system'), Path('/run/systemd/system'), Path('/run/systemd/transient'),
+             Path('/etc/systemd/user'), home / '.config/systemd/user']
+    configs = [home / '.config', home / '.local/state', home / '.local/share',
+               *matching(Path('/etc'), 'daimon'), *matching(Path('/var/lib'), 'daimon'),
+               Path('/opt/daimon-gateway'), Path('/opt/daimon-app')]
+    skip = [home / '.local/share/daimon-matrix/sdk', home / '.config/systemd/user',
+            Path('/opt/daimon-gateway/releases'), Path('/opt/daimon-onboarding-runtime'),
+            Path('/opt/daimon-onboarding')]
+    return dict(units=units, configs=configs, skip=skip)
+
+
+def _retention_note(found: dict, text: str, *, bare: bool) -> None:
+    for kind, name in _RETENTION_PATH.findall(text):
+        found[kind].add(name)
+    if bare:
+        found['tokens'].update(_RETENTION_TOKEN.findall(text))
+
+
+def _retention_read(path: Path, limit: int) -> bytes:
+    with open(path, 'rb') as handle:
+        return handle.read(limit + 1)
+
+
+def retention_references(*, proc_root: Path, units: list, configs: list, skip: list) -> dict:
+    """Collect generations named by running processes, units or configs.
+
+    Path-form references (runtime, base and SDK paths) count everywhere. Bare
+    digests count only in process command lines and systemd units/drop-ins,
+    including retained '*.previous' predecessors. Logs (*.jsonl, *.log) are
+    history, not references.
+    """
+    found: dict[str, set[str]] = {'/opt/daimon-onboarding-runtime': set(), '/opt/daimon-onboarding': set(),
+             'daimon-matrix/sdk': set(), 'tokens': set()}
+    if os.geteuid() != 0:
+        try:
+            for line in _retention_read(proc_root / 'self/mountinfo', _RETENTION_MAPS_BYTES).decode(
+                    'utf-8', 'replace').splitlines():
+                fields = line.split()
+                if len(fields) > 4 and fields[4] == str(proc_root) and 'hidepid=' in line:
+                    raise RetentionRefused('process_scan_hidden')
+        except FileNotFoundError:
+            pass
+    try:
+        pids = [name for name in os.listdir(proc_root) if name.isdigit()]
+    except OSError:
+        raise RetentionRefused('process_scan_unavailable') from None
+    visible, namespaces = 0, set()
+    for pid in pids:
+        process = proc_root / pid
+        try:
+            command = _retention_read(process / 'cmdline', _RETENTION_FILE_BYTES)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            raise RetentionRefused('process_scan_incomplete') from None
+        visible += 1
+        _retention_note(found, command.replace(b'\0', b' ').decode('utf-8', 'replace'), bare=True)
+        for link in ('exe', 'cwd'):
+            try:
+                _retention_note(found, os.readlink(process / link), bare=False)
+            except OSError:
+                pass
+        try:
+            _retention_note(found, _retention_read(process / 'maps', _RETENTION_MAPS_BYTES).decode(
+                'utf-8', 'replace'), bare=False)
+        except OSError:
+            pass
+        try:
+            mounts = _retention_read(process / 'mountinfo', _RETENTION_MAPS_BYTES)
+        except OSError:
+            continue
+        key = hashlib.sha256(mounts).hexdigest()
+        if key not in namespaces:
+            namespaces.add(key)
+            _retention_note(found, mounts.decode('utf-8', 'replace'), bare=False)
+    if not visible:
+        raise RetentionRefused('process_scan_unavailable')
+    skipped = {os.path.realpath(path) for path in skip}
+    files = 0
+
+    def walk(root: Path, *, required: bool):
+        def refuse(error):
+            if required:
+                raise RetentionRefused('unit_scan_incomplete')
+        for directory, names, entries in os.walk(root, onerror=refuse):
+            names[:] = [name for name in names if name not in _RETENTION_SKIP_NAMES
+                        and os.path.realpath(os.path.join(directory, name)) not in skipped]
+            yield from (Path(directory) / name for name in entries)
+
+    for root in units:
+        if not os.path.lexists(root):
+            continue
+        if not os.path.isdir(root):
+            raise RetentionRefused('unit_scan_incomplete')
+        for path in walk(Path(root), required=True):
+            files += 1
+            if files > _RETENTION_MAX_FILES:
+                raise RetentionRefused('reference_scan_too_large')
+            try:
+                raw = _retention_read(path, _RETENTION_FILE_BYTES)
+            except FileNotFoundError:
+                continue  # A dangling unit link names nothing that exists.
+            except IsADirectoryError:
+                continue
+            except OSError:
+                raise RetentionRefused('unit_scan_incomplete') from None
+            _retention_note(found, raw.decode('utf-8', 'replace'), bare=True)
+    for root in configs:
+        if not os.path.isdir(root) or os.path.realpath(root) in skipped:
+            continue
+        for path in walk(Path(root), required=False):
+            name = path.name
+            if (name.endswith(('.jsonl', '.log')) or not any(marker in name for marker in _RETENTION_CONFIG_MARKERS)):
+                continue
+            files += 1
+            if files > _RETENTION_MAX_FILES:
+                raise RetentionRefused('reference_scan_too_large')
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size > _RETENTION_FILE_BYTES:
+                    continue
+                raw = _retention_read(path, _RETENTION_FILE_BYTES)
+            except OSError:
+                continue  # Unreadable to this user: it cannot select this user's files.
+            _retention_note(found, raw.decode('utf-8', 'replace'), bare=False)
+    return found
+
+
+def _retention_mounts(proc_root: Path) -> list[str]:
+    try:
+        raw = _retention_read(proc_root / 'self/mountinfo', _RETENTION_MAPS_BYTES)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise RetentionRefused('mount_scan_unavailable') from None
+    points = []
+    for line in raw.decode('utf-8', 'replace').splitlines():
+        fields = line.split()
+        if len(fields) > 4:
+            points.append(fields[4].encode().decode('unicode_escape'))
+    return points
+
+
+def _retention_tree_bytes(path: Path, device: int) -> int:
+    total = 0
+    for directory, names, entries in os.walk(path):
+        kept = []
+        for name in names:
+            try:
+                if os.lstat(os.path.join(directory, name)).st_dev == device:
+                    kept.append(name)
+            except OSError:
+                pass
+        names[:] = kept
+        for name in entries:
+            try:
+                total += os.lstat(os.path.join(directory, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def _retention_log(log: Path | None, record: dict) -> None:
+    if log is None:
+        return
+    try:
+        line = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, 'ab') as handle:
+            handle.write(line)
+        if log.stat().st_size > RETENTION_LOG_BYTES:
+            kept = log.read_bytes()[-RETENTION_LOG_BYTES // 2:]
+            kept = kept[kept.find(b'\n') + 1:]
+            temporary = log.with_name(log.name + '.' + uuid.uuid4().hex)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'wb') as handle:
+                handle.write(kept)
+            os.replace(temporary, log)
+    except OSError:
+        pass  # The returned record still carries the outcome.
+
+
+def _retention_prune(parent: Path, current: str, *, keep: set, completed, now: float,
+                     min_age: float, max_removals: int, proc_root: Path, lock: bool) -> dict:
+    """Remove superseded generations under parent; keep current, keep and one rollback."""
+    removed: list[dict] = []
+    skipped: list[dict] = []
+    parent_info = parent.lstat()
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise RetentionRefused('retention_root_required')
+    mounts = _retention_mounts(proc_root)
+    rows: list[tuple[float, str, str]] = []
+    for name in sorted(os.listdir(parent)):
+        path = parent / name
+        if name.startswith('.retired-'):
+            rows.append((0.0, name, 'retired'))
+            continue
+        if not _RETENTION_DIGEST.fullmatch(name):
+            continue
+        info = path.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_dev != parent_info.st_dev):
+            skipped.append(dict(name=name, reason='foreign'))
+            continue
+        marker = completed(path)
+        if marker is None:
+            skipped.append(dict(name=name, reason='incomplete'))
+            continue
+        rows.append((marker, name, 'generation'))
+    generations = sorted((row for row in rows if row[2] == 'generation'), reverse=True)
+    rollback = next((name for _, name, _ in generations if name != current), None)
+    selected: set[str] = {current, *keep} & {name for _, name, _ in generations}
+    if rollback is not None:
+        selected.add(rollback)
+    kept = sorted(selected)
+    for marker, name, kind in sorted(rows):
+        if kind == 'generation' and name in kept:
+            continue
+        path = parent / name
+        if kind == 'generation' and now - marker < min_age:
+            skipped.append(dict(name=name, reason='recent'))
+            continue
+        if len(removed) >= max_removals:
+            skipped.append(dict(name=name, reason='bounded'))
+            continue
+        prefix = str(path) + '/'
+        if any(point == str(path) or point.startswith(prefix) for point in mounts):
+            skipped.append(dict(name=name, reason='mounted'))
+            continue
+        descriptor = None
+        try:
+            if lock and kind == 'generation':
+                descriptor = os.open(path / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    skipped.append(dict(name=name, reason='busy'))
+                    continue
+            size = _retention_tree_bytes(path, parent_info.st_dev)
+            target = path
+            if kind == 'generation':
+                target = parent / ('.retired-' + name + '-' + uuid.uuid4().hex)
+                os.rename(path, target)
+        except OSError:
+            skipped.append(dict(name=name, reason='unremovable'))
+            continue
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        shutil.rmtree(target, ignore_errors=True)
+        removed.append(dict(name=name, bytes=size, complete=not os.path.lexists(target)))
+    return dict(kept=kept, removed=removed, skipped=skipped)
+
+
+def prune_runtime_copies(root: Path, current: str, *, references, proc_root: Path = Path('/proc'),
+                         now: float | None = None, min_age: float = RETENTION_MIN_AGE_SECONDS,
+                         max_removals: int = RETENTION_MAX_REMOVALS) -> dict:
+    """Root on a native/VM body: keep the current, referenced and one rollback copy."""
+    record = dict(schema=RETENTION_SCHEMA, kind='runtime-copies', current=current,
+                  at=int(time.time()), kept=[], removed=[], skipped=[], refused=None)
+    try:
+        if not _RETENTION_DIGEST.fullmatch(current):
+            raise RetentionRefused('retention_current_required')
+        found = references()
+        keep = found['/opt/daimon-onboarding-runtime'] | found['tokens']
+
+        def completed(path: Path):
+            return path.lstat().st_mtime
+        record.update(_retention_prune(root, current, keep=keep, completed=completed,
+            now=time.time() if now is None else now, min_age=min_age,
+            max_removals=max_removals, proc_root=proc_root, lock=False))
+    except RetentionRefused as error:
+        record['refused'] = str(error)
+    except OSError:
+        record['refused'] = 'retention_io_failed'
+    return record
+
+
+def sdk_json_digest(code: Path) -> str | None:
+    """The SDK generation a runtime/base code tree selects, or None if absent."""
+    try:
+        raw = _retention_read(code / 'sdk/sdk.json', _RETENTION_FILE_BYTES)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise RetentionRefused('runtime_sdk_unreadable') from None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        raise RetentionRefused('runtime_sdk_unreadable') from None
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def prune_superseded(home: Path, current: str, *, references=None, proc_root: Path = Path('/proc'),
+                     runtime_root: Path = Path('/opt/daimon-onboarding-runtime'),
+                     base_root: Path = Path('/opt/daimon-onboarding'), now: float | None = None,
+                     min_age: float = RETENTION_MIN_AGE_SECONDS,
+                     max_removals: int = RETENTION_MAX_REMOVALS) -> dict:
+    """Keep the current, live, rollback, base and referenced SDK generations.
+
+    An SDK is kept when its path or digest is named by a running process, a
+    systemd unit/drop-in (including retained predecessors) or a config, or when
+    a base code tree or a referenced runtime code tree selects it. The newest
+    other completed generation is kept as rollback. Generations younger than
+    min_age, incomplete, locked or mounted are never touched. Each run removes
+    at most max_removals and appends what it removed to .retention.jsonl.
+    """
+    parent = home / '.local/share/daimon-matrix/sdk'
+    record = dict(schema=RETENTION_SCHEMA, kind='sdk', current=current, at=int(time.time()),
+                  kept=[], removed=[], skipped=[], refused=None)
+    try:
+        if not _RETENTION_DIGEST.fullmatch(current):
+            raise RetentionRefused('retention_current_required')
+        if references is None:
+            roots = retention_roots(home)
+            found = retention_references(proc_root=proc_root, units=roots['units'],
+                                         configs=roots['configs'], skip=roots['skip'])
+        else:
+            found = references()
+        keep = set(found['daimon-matrix/sdk']) | set(found['tokens'])
+        codes = [base_root / name for name in (os.listdir(base_root) if os.path.isdir(base_root) else ())
+                 if _RETENTION_DIGEST.fullmatch(name)]
+        codes += [base_root / name for name in found['/opt/daimon-onboarding']]
+        codes += [runtime_root / name for name in found['/opt/daimon-onboarding-runtime'] | found['tokens']]
+        for code in dict.fromkeys(codes):
+            selected = sdk_json_digest(code)
+            if selected is not None:
+                keep.add(selected)
+
+        def completed(path: Path):
+            try:
+                return (path / 'installation.json').lstat().st_mtime
+            except FileNotFoundError:
+                return None
+        record.update(_retention_prune(parent, current, keep=keep, completed=completed,
+            now=time.time() if now is None else now, min_age=min_age,
+            max_removals=max_removals, proc_root=proc_root, lock=True))
+    except RetentionRefused as error:
+        record['refused'] = str(error)
+    except OSError:
+        record['refused'] = 'retention_io_failed'
+    _retention_log(parent / '.retention.jsonl' if parent.is_dir() else None, record)
+    return record
+# <<< retention
+
+
+def retention_source() -> str:
+    """The stdlib-only retention section, for execution on a body as root."""
+    text = Path(__file__).read_text()
+    start, end = text.index('# >>> retention\n'), text.index('# <<< retention\n')
+    return ('from __future__ import annotations\n'
+            'import fcntl,hashlib,json,os,re,shutil,stat,time,uuid\n'
+            'from pathlib import Path\n' + text[start:end])
+
+
+def retain_after_install(home: Path, current: str) -> dict | None:
+    """Never let retention change an install outcome."""
+    try:
+        return prune_superseded(home, current)
+    except Exception:  # noqa: BLE001 - retention is best effort after success
+        return None

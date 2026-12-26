@@ -4,18 +4,22 @@ import copy
 import hashlib
 import json
 import sqlite3
+import subprocess
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 pytest.importorskip("daimon_matrix")
 
+from daimon_matrix import canonical, memory_projection
 from daimon_matrix.canonical import canonical_bytes
 from daimon_matrix.cluster import resource_fence_position
 from daimon_matrix.curator import create_curator_claim, create_curator_item
 
+from clusterctl import hmk_projection, matrix_host
 from clusterctl.embodiments import Registry
 from clusterctl.fences import SyntheticResourceFenceStore
 from clusterctl.hmk_projection import (
@@ -25,6 +29,7 @@ from clusterctl.hmk_projection import (
     DM034_EXECUTOR_ADAPTER,
     DM034_RESOURCE_NAMESPACE,
     DM034_WORK_KIND,
+    PinnedHMKTransport,
     create_dm034_intent,
     dm034_executor_root,
     profile_hash,
@@ -42,7 +47,14 @@ EMBODIMENT = "embodiment:11111111-1111-4111-8111-111111111111"
 INCARNATION = "incarnation:22222222-2222-4222-8222-222222222222"
 ACTOR = "compaii@legion"
 RESOURCE = "hmk:personal-memory:peer-a"
-FIXTURE = Path(__file__).parent / "fixtures" / "dm034-vector-v1.json"
+# The vectors of the contract that the installed Matrix carries.
+KIT, _KIT_COMMIT = matrix_host.projection_kit(memory_projection)
+FIXTURE = (
+    Path(__file__).parent
+    / "fixtures"
+    / {"HMK": "dm034-vector-v1.json", "DMK": "dm034-vector-v2.json"}[KIT]
+)
+PLAN = f"{KIT.lower()}_plan"
 
 
 class VectorAdapter:
@@ -73,14 +85,14 @@ class VectorAdapter:
         if self.observer_unavailable:
             raise ConnectionError("synthetic private diagnostic")
         return {
-            "schema": "dm.memory-projection.reconciliation/v1",
+            "schema": memory_projection.RECONCILIATION_SCHEMA,
             "receipt_id": receipt["receipt_id"],
             "status": "verified",
             "reason": "effect-truth-matches",
         }
 
     def rebuild_plan(self, *, request_id: str, idempotency_key: str) -> dict[str, Any]:
-        assert request_id == self.rebuild_plan_value["hmk_plan"]["request_id"]
+        assert request_id == self.rebuild_plan_value[PLAN]["request_id"]
         return copy.deepcopy(self.rebuild_plan_value)
 
     def rebuild_apply(self, value: Any) -> dict[str, Any]:
@@ -333,7 +345,7 @@ def test_rebuild_binds_exact_plan_and_fresh_namespace_postcondition(
     host, _fences, now = _setup(tmp_path)
     adapter = VectorAdapter(vectors)
     plan_hash = hashlib.sha256(canonical_bytes(vectors["rebuild_plan"])).hexdigest()
-    request_id = vectors["rebuild_plan"]["hmk_plan"]["request_id"]
+    request_id = vectors["rebuild_plan"][PLAN]["request_id"]
     intent = create_dm034_intent(
         operation="rebuild",
         target_event_id="34000000-0000-4000-8000-000000000020",
@@ -408,3 +420,49 @@ def test_sqlite_snapshot_restore_is_payload_free_and_peer_roots_are_independent(
     assert dm034_executor_root(tmp_path, EMBODIMENT) != dm034_executor_root(
         tmp_path, "embodiment:33333333-3333-4333-8333-333333333333"
     )
+
+
+@pytest.mark.parametrize("kit", ["HMK", "DMK"])
+def test_transport_takes_commit_and_variables_from_the_loaded_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kit: str
+) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / "scripts").mkdir(parents=True)
+    (checkout / "scripts" / "memoryctl.py").write_text("")
+    (checkout / "scripts" / "daimon_projection.py").write_text(
+        "import json, os\n"
+        "print(json.dumps({k: v for k, v in os.environ.items() if 'MK_' in k}))\n"
+    )
+
+    def git(*arguments: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+            + list(arguments),
+            cwd=checkout,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", "kit")
+    contract = dict(matrix_host._PROJECTION_CONTRACTS[kit])
+    contract[f"{kit}_COMMIT"] = git("rev-parse", "HEAD")
+    monkeypatch.setitem(matrix_host._PROJECTION_CONTRACTS, kit, contract)
+    loaded: dict[str, Any] = {
+        "canonical": canonical,
+        "memory_projection": SimpleNamespace(**contract),
+    }
+    monkeypatch.setattr(hmk_projection, "_matrix_api", lambda: loaded)
+    base = tmp_path / "base"
+    transport = PinnedHMKTransport(checkout, base, instance_id="kit:peer")
+    assert transport("verify", {}) == {
+        f"{kit}_AGENT_MEMORY_BASE": str(base),
+        f"{kit}_INSTANCE_ID": "kit:peer",
+    }
+
+    contract[f"{kit}_COMMIT"] = "0" * 40
+    loaded["memory_projection"] = SimpleNamespace(**contract)
+    with pytest.raises(DM034ExecutorError, match="hmk_contract_mismatch"):
+        transport("verify", {})

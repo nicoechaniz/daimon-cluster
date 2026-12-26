@@ -140,6 +140,15 @@ PYTHONPATH=. .venv/bin/python scripts/h5-hmk-projection-drill.py \
   --hmk-checkout /opt/hermes-memory-kit-dm034
 ```
 
+Matrix carries one of two memory projection contracts, and the host accepts
+either one whole and no mixture: v1, with the kit's former name (HMK), or v2,
+with its present one (DMK). The loaded contract gives the transport the exact
+kit commit and the names of its two variables, and the drill its vectors; for v2
+give the checkout as `--dmk-checkout`. The registration above, the journals and
+the fences are Cluster's own names and are the same for both. A base
+belongs to one contract at a time. The kit's own converter takes it from v1 to
+v2; the steps are in daimon-matrix, `docs/dm034-memory-projection.md`, "From v1".
+
 The drill uses synthetic bytes and temporary bases. Its receipt reports only
 booleans, exact commits, stable hashes, byte counts and SQLite integrity—not
 paths, statements, database contents or credentials.
@@ -151,7 +160,9 @@ fence and an owner-local publisher root. The provider transport additionally
 receives a fixed owner-controlled Wiki root and clean detached checkouts at
 compaii-state `cf56e9de703f68f44b85fdf21f503d55a5557984` and HMK
 `f10fd5c3089c0962920314c97e14bc024feffa7a`. The checkout roots/files must not
-be group/other writable.
+be group/other writable. `dm.publication.*/v1` keeps the former name of
+the kit on purpose: it is shared with the publisher in compaii-state, whose
+commit, policy hash and adapter identity are pinned with it.
 
 The provider is not imported into the Matrix host. Each closed operation runs
 in a child process with a minimal non-secret environment and umask 077. The

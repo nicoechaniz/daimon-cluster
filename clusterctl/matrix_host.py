@@ -148,6 +148,68 @@ class MatrixHostError(RuntimeError):
     """Stable, disclosure-safe refusal at the Matrix hosting boundary."""
 
 
+def _projection_contract(version: str, kit: str, commit: str, api: str) -> dict[str, Any]:
+    documents = (
+        "profile",
+        "intent",
+        "receipt",
+        "reconciliation",
+        "rebuild-plan",
+        "rebuild-receipt",
+    )
+    return {
+        **{
+            f"{name.upper().replace('-', '_')}_SCHEMA": (
+                f"dm.memory-projection.{name}/{version}"
+            )
+            for name in documents
+        },
+        f"{kit}_COMMIT": commit,
+        f"{kit}_API_VERSION": api,
+        f"{kit}_SCHEMA_VERSION": 1,
+        "PROJECTOR_ID": "matrix:personal-memory-projector",
+        "PROJECTOR_VERSION": "1.0.0",
+    }
+
+
+# The memory projection's two contracts, by the name their memory kit has in
+# them. Matrix carries one: v1 (HMK), or v2, after the kit's name (DMK). Both
+# are accepted while bodies move from one to the other; v1 goes when no body
+# runs a Matrix that has it.
+_PROJECTION_CONTRACTS = {
+    "HMK": _projection_contract(
+        "v1", "HMK", "f10fd5c3089c0962920314c97e14bc024feffa7a", "1.0.0"
+    ),
+    "DMK": _projection_contract(
+        "v2", "DMK", "e0d95fa50b6db69fffcb2079fae1faed5af40857", "2.0.0"
+    ),
+}
+
+
+def projection_kit(memory_projection: Any) -> tuple[str, str]:
+    """The kit's name in the loaded projection contract, and its exact commit.
+
+    One contract must hold whole: parts of both, or both at once, are refused."""
+
+    loaded = [
+        kit
+        for kit, expected in _PROJECTION_CONTRACTS.items()
+        if all(
+            getattr(memory_projection, name, None) == value
+            for name, value in expected.items()
+        )
+    ]
+    foreign = any(
+        name.startswith(f"{kit}_") and hasattr(memory_projection, name)
+        for kit, expected in _PROJECTION_CONTRACTS.items()
+        if kit not in loaded
+        for name in expected
+    )
+    if len(loaded) != 1 or foreign:
+        raise MatrixHostError("daimon_matrix_contract_mismatch")
+    return loaded[0], _PROJECTION_CONTRACTS[loaded[0]][f"{loaded[0]}_COMMIT"]
+
+
 def _matrix_api() -> dict[str, Any]:
     """Load the optional, pinned dependency and reject a schema downgrade."""
 
@@ -227,24 +289,10 @@ def _matrix_api() -> dict[str, Any]:
         raise MatrixHostError("daimon_matrix_contract_mismatch")
     if frozenset(getattr(service, "CURATOR_METHODS", ())) != _CURATOR_WORKER_METHODS:
         raise MatrixHostError("daimon_matrix_contract_mismatch")
-    projection_expected = {
-        "PROFILE_SCHEMA": "dm.memory-projection.profile/v1",
-        "INTENT_SCHEMA": "dm.memory-projection.intent/v1",
-        "RECEIPT_SCHEMA": "dm.memory-projection.receipt/v1",
-        "RECONCILIATION_SCHEMA": "dm.memory-projection.reconciliation/v1",
-        "REBUILD_PLAN_SCHEMA": "dm.memory-projection.rebuild-plan/v1",
-        "REBUILD_RECEIPT_SCHEMA": "dm.memory-projection.rebuild-receipt/v1",
-        "HMK_COMMIT": "f10fd5c3089c0962920314c97e14bc024feffa7a",
-        "HMK_API_VERSION": "1.0.0",
-        "HMK_SCHEMA_VERSION": 1,
-        "PROJECTOR_ID": "matrix:personal-memory-projector",
-        "PROJECTOR_VERSION": "1.0.0",
-    }
-    if any(
-        getattr(memory_projection, name, None) != value
-        for name, value in projection_expected.items()
-    ):
-        raise MatrixHostError("daimon_matrix_contract_mismatch")
+    projection_kit(memory_projection)
+    # The publication contract keeps the kit's former name on purpose: it is
+    # shared with compaii-state's publisher, whose commit, policy hash and
+    # adapter identity are pinned here with it.
     publication_expected = {
         "POLICY_SCHEMA": "dm.publication.policy/v1",
         "PROFILE_SCHEMA": "dm.publication.profile/v1",

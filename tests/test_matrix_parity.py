@@ -7,10 +7,18 @@ import hashlib
 import importlib.metadata
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from daimon_matrix import client, curator, operator_bootstrap, runtime, service
+from daimon_matrix import (
+    client,
+    curator,
+    memory_projection,
+    operator_bootstrap,
+    runtime,
+    service,
+)
 from clusterctl import matrix_host
 from clusterctl.matrix_host import MATRIX_CONTRACT_COMMIT, MatrixHostError
 from daimon_matrix.canonical import canonical_bytes
@@ -93,6 +101,41 @@ def test_host_refuses_matrix_without_client_v3_contract(monkeypatch) -> None:
 
 def test_host_refuses_matrix_without_exact_curator_contract(monkeypatch) -> None:
     monkeypatch.setattr(curator, "ITEM_SCHEMA", "dm.curator.item/substituted")
+    with pytest.raises(MatrixHostError, match="daimon_matrix_contract_mismatch"):
+        matrix_host._matrix_api()
+
+
+@pytest.mark.parametrize(("kit", "other"), [("HMK", "DMK"), ("DMK", "HMK")])
+def test_host_accepts_one_whole_projection_contract_and_no_mixture(
+    kit: str, other: str
+) -> None:
+    own = matrix_host._PROJECTION_CONTRACTS[kit]
+    foreign = matrix_host._PROJECTION_CONTRACTS[other]
+    assert matrix_host.projection_kit(SimpleNamespace(**own)) == (
+        kit,
+        own[f"{kit}_COMMIT"],
+    )
+    mixtures = [
+        {key: value for key, value in own.items() if key != name} for name in own
+    ]
+    mixtures += [
+        {**own, name: value}
+        for name, value in foreign.items()
+        if own.get(name) != value
+    ]
+    mixtures.append({})
+    for mixture in mixtures:
+        with pytest.raises(MatrixHostError, match="daimon_matrix_contract_mismatch"):
+            matrix_host.projection_kit(SimpleNamespace(**mixture))
+
+
+def test_host_refuses_a_projection_contract_with_one_name_of_the_other(
+    monkeypatch,
+) -> None:
+    kit, _commit = matrix_host.projection_kit(memory_projection)
+    other = {"HMK": "DMK", "DMK": "HMK"}[kit]
+    foreign = matrix_host._PROJECTION_CONTRACTS[other]
+    monkeypatch.setattr(memory_projection, "INTENT_SCHEMA", foreign["INTENT_SCHEMA"])
     with pytest.raises(MatrixHostError, match="daimon_matrix_contract_mismatch"):
         matrix_host._matrix_api()
 

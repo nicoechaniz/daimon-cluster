@@ -1,7 +1,7 @@
-"""Cluster custody for the exact Matrix DM-034 -> pinned HMK effect lane.
+"""Cluster custody for the exact Matrix DM-034 -> pinned memory kit effect lane.
 
 Matrix remains authoritative for memory, policy, review and canonical result
-history.  This module owns only a fixed physical HMK checkout/base, an
+history.  This module owns only a fixed physical kit checkout/base (HMK in the v1 contract, DMK in v2), an
 owner-local recovery journal, a production resource fence, and fresh effect
 observation.  Nothing supplied by a curator item can select a process, path,
 database, namespace, credential or transport operation.
@@ -31,8 +31,11 @@ from .matrix_host import (
     EffectObserverRoute,
     MatrixHostAdapter,
     _matrix_api,
+    projection_kit,
 )
 
+# Cluster's own names, recorded in its journals, receipts and fences: the same
+# for both projection contracts, whatever the kit is called in them.
 DM034_EXECUTOR_ADAPTER: Final = "cluster-dm034-hmk/v1"
 DM034_WORK_KIND: Final = "memory-projection"
 DM034_RESOURCE_NAMESPACE: Final = "hmk"
@@ -317,7 +320,7 @@ def create_dm034_intent(
 
 
 class PinnedHMKTransport:
-    """Closed subprocess transport to one constructor-fixed exact HMK checkout."""
+    """Closed subprocess transport to one constructor-fixed exact kit checkout."""
 
     def __init__(
         self,
@@ -338,7 +341,7 @@ class PinnedHMKTransport:
         self._verify_checkout()
 
     def _verify_checkout(self) -> None:
-        projection = _matrix_api()["memory_projection"]
+        _kit, commit = projection_kit(_matrix_api()["memory_projection"])
         script = self.checkout / "scripts" / "daimon_projection.py"
         try:
             root_info = self.checkout.lstat()
@@ -374,7 +377,7 @@ class PinnedHMKTransport:
             or stat.S_ISLNK(script_info.st_mode)
             or not stat.S_ISREG(script_info.st_mode)
             or completed.returncode != 0
-            or completed.stdout.strip() != projection.HMK_COMMIT
+            or completed.stdout.strip() != commit
             or dirty.returncode != 0
         ):
             raise DM034ExecutorError("hmk_contract_mismatch")
@@ -393,9 +396,11 @@ class PinnedHMKTransport:
         _owner_directory(self.base)
         self._verify_checkout()
         raw = _canonical(document, "hmk_request_rejected") + b"\n"
+        # The kit's own name for its variables, which is the contract's.
+        kit, _commit = projection_kit(_matrix_api()["memory_projection"])
         environment = {
-            "HMK_AGENT_MEMORY_BASE": str(self.base),
-            "HMK_INSTANCE_ID": self.instance_id,
+            f"{kit}_AGENT_MEMORY_BASE": str(self.base),
+            f"{kit}_INSTANCE_ID": self.instance_id,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),

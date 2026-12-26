@@ -1,0 +1,21 @@
+name: DMK pin
+# The projection contract v2 may name a branch of DMK while the change is a draft. What is merged names a
+# release: after DMK is tagged, the commit moves to the tag's, here and in daimon-matrix, and this passes.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  released:
+    if: github.event_name == 'push' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: python3 -B tools/check_dmk_pin.py

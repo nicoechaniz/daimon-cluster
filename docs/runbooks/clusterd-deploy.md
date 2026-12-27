@@ -54,6 +54,9 @@ How clusterd runs as a hardened host service on daimonmatrix.
     sudo /opt/daimon-cluster/venv/bin/python -m pip install -c /opt/daimon-cluster/constraints.txt -r /opt/daimon-cluster/requirements.txt
     sudo chown -R root:clusterd /opt/daimon-cluster && sudo chmod -R g+rX /opt/daimon-cluster
     sudo chown -R clusterd:clusterd /var/lib/daimon-cluster
+    sudo install -d -o root -g clusterd -m 0750 /etc/daimon-cluster
+    sudo install -o root -g root -m 0644 deploy/tmpfiles/daimon-cluster.conf /etc/tmpfiles.d/daimon-cluster.conf
+    sudo systemd-tmpfiles --create /etc/tmpfiles.d/daimon-cluster.conf
     sudo cp configs/clusterd.service /etc/systemd/system/
     sudo systemctl daemon-reload && sudo systemctl enable --now clusterd
 
@@ -75,6 +78,19 @@ both boundaries before starting the service:
     sudo -u clusterd env PYTHONPATH=/opt/daimon-cluster /opt/daimon-cluster/venv/bin/python -c 'import clusterd, clusterctl, steward_tools'
     test "$(head -n 1 /opt/daimon-cluster/venv/bin/daimon)" = '#!/opt/daimon-cluster/venv/bin/python'
     sudo -u clusterd /opt/daimon-cluster/venv/bin/daimon --help >/dev/null
+
+A running clusterd keeps working after its files stop being readable, so wrong
+permissions appear only at the next start. After an install, an update or a move
+to another host, check as the service account, with the release and configuration
+that the effective unit selects (`systemctl show clusterd -p WorkingDirectory
+-p ExecStart`):
+
+    sudo -u clusterd test -x RELEASE && sudo -u clusterd test -r CONFIG
+
+System group numbers differ between hosts. Copy releases by name (rsync without
+`--numeric-ids`) or repeat the `chown` above on the receiving host: on
+2026-12-27 clusterd did not start after a reboot because its release, relocated in
+October, belonged to group `caddy`. A copy by number is the likely cause.
 
 ## Update and rollback
 

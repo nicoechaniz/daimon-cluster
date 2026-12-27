@@ -384,6 +384,10 @@ class Deployments:
                 # The journal re-read already closes a cached slot; drop it too.
                 self.forget_access(target)
             with self.journal.mutation_lock(op['operation_id']):
+                # Another gateway may have dispatched this request while we
+                # waited: only the state read under the lock can prove that it
+                # was never sent.
+                op = self.journal.get(op['operation_id'])
                 if op['state'] == 'completed':
                     return {**op['result'], 'retained': True}
                 if op['state'] == 'compensated':

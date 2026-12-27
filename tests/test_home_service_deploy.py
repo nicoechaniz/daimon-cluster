@@ -760,6 +760,49 @@ def test_pending_wider_audience_never_admits_anyone_new(setup, tmp_path, monkeyp
     assert decide() == "deny" and decide("human-two") == "deny"
 
 
+@pytest.mark.parametrize("other_outcome", ["applied", "uncertain"])
+@pytest.mark.parametrize("own_failure", ["package", "refused"])
+def test_stale_planned_read_never_closes_another_instances_dispatch(
+        setup, tmp_path, monkeypatch, other_outcome, own_failure):
+    """Two gateways share the journal; one dispatches while the other waits."""
+    from contextlib import contextmanager
+
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "public")
+    narrower = dict(value, request_id="narrower", previous=sha(raw),
+                    audience={"visibility": "human", "recipients": [], "tribes": []})
+    working, journal = deployments.execute, deployments.journal
+    lost = lambda g, v, raw=None: {"state": "uncertain", "digest": v["package"]["sha256"]}
+    original_lock, raced = journal.mutation_lock, []
+
+    @contextmanager
+    def raced_lock(operation_id):
+        if not raced:
+            raced.append(operation_id)
+            # The other instance completes its whole dispatch first.
+            grant = deployments.config["grants"][0]
+            with original_lock(operation_id):
+                journal.advance(operation_id, "runtime-dispatching")
+                observed = (working if other_outcome == "applied" else lost)(grant, narrower, raw)
+                if observed["state"] == "ready":
+                    journal.advance(operation_id, "runtime-applied", runtime_observation=observed)
+        with original_lock(operation_id) as held:
+            yield held
+    monkeypatch.setattr(journal, "mutation_lock", raced_lock)
+    if own_failure == "package":
+        def unreachable(*args, **kwargs):
+            raise OSError("unreachable")
+        monkeypatch.setattr(app.backends["one"], "open", unreachable)
+        monkeypatch.setattr(deployments, "execute", lost)
+    else:
+        monkeypatch.setattr(deployments, "execute", refusing())
+    app.owner("one", "own-test-token", "service-deploy", narrower)
+    op = journal.latest_for_idempotency_key(key(setup[0]) + ":narrower")
+    assert op["state"] in {"runtime-dispatching", "runtime-applied"}
+    # The restricted audience of the possibly applied release stays in force.
+    deployments.forget_access()
+    assert decide() == "deny" and decide("human-two") == "deny"
+
+
 def test_first_deployment_has_nothing_to_serve_until_finalized(setup, tmp_path, monkeypatch):
     c, _, conf, raw, _, artifact, value = setup
     app, _ = app_fixture(tmp_path, conf, raw, artifact)

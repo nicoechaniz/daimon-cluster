@@ -278,6 +278,69 @@ def test_fleet_retry_does_not_repeat_command_failures_or_decisions(tmp_path):
     assert len(reads)==1 and result['targets']['guest-a']['error']=='insufficient_root_quota_headroom'
 
 
+def _browser_open_run(reason='browser_active',phase='deferred',write=False,closed=()):
+    today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    def run(argv,**kwargs):
+        if argv[:2]==['incus','query']:return GOOD_QUOTA
+        done=argv[2] in closed
+        if 'show' in argv:return DONE if done else DONE.replace(b'Status=0',b'Status=1')
+        if 'start' in argv:return b''
+        return json.dumps({'schema':'children-package-maintenance/v1','occurrence':today,'write_requested':write,
+            **({'phase':'complete'} if done else {'phase':phase,'reason':reason})}).encode()
+    return run
+
+
+@pytest.fixture
+def own_reports(monkeypatch):
+    # The coordinator runs as root; here the test user owns the same private files.
+    original=m.private_json
+    monkeypatch.setattr(m,'private_json',lambda path,owner:original(path,m.os.getuid()))
+
+
+def _age_wait(state,seconds):
+    row=json.loads((state/'current.json').read_text())
+    for guest in row['targets'].values():guest['waiting_since']-=seconds
+    m.save(state/'current.json',row)
+
+
+@pytest.mark.parametrize('phase',['deferred','prepared'])
+def test_open_browser_waits_inside_the_window_and_fails_after_it(tmp_path,own_reports,phase):
+    run=_browser_open_run(phase=phase)
+    first=m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert first['within_window'] and not first['complete']
+    since=first['targets']['guest-a']['waiting_since']
+    second=m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert second['within_window'] and second['targets']['guest-a']['waiting_since']==since
+    _age_wait(tmp_path,m.BROWSER_WINDOW_SECONDS)
+    late=m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert not late['within_window'] and not late['complete']
+    assert {row['error'] for row in late['targets'].values()}=={'browser_window_missed'}
+    # The wait is not restarted by having been reported once.
+    assert not m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)['within_window']
+
+
+def test_unrelated_failure_keeps_the_wait_and_an_update_ends_it(tmp_path,own_reports):
+    m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    _age_wait(tmp_path,m.BROWSER_WINDOW_SECONDS)
+    def broken(argv,**kwargs):raise subprocess.CalledProcessError(1,argv)
+    m.fleet(tmp_path,FLEET_TARGETS,run=broken,wait=lambda seconds:None)
+    late=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    assert late['targets']['guest-a']['error']=='browser_window_missed'
+    done=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(closed=[i for _,i in FLEET_TARGETS]),wait=lambda seconds:None)
+    assert done['complete'] and all('waiting_since' not in row for row in done['targets'].values())
+    assert m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)['within_window']
+
+
+@pytest.mark.parametrize('reason,phase,write',[
+    ('native_index_refresh_required','deferred',False),
+    ('browser_active','commit_requested',True),
+])
+def test_only_an_unwritten_browser_wait_gets_the_window(tmp_path,reason,phase,write):
+    result=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(reason,phase,write),wait=lambda seconds:None)
+    assert not result['within_window']
+    assert {row['error'] for row in result['targets'].values()}=={'guest_package_coverage_degraded'}
+
+
 def test_precommit_rechecks_plan_hold_config_and_service_health(transaction):
     state,installed,services,calls,run,commit=transaction
     # Exercise the real precommit implementation, with native command evidence

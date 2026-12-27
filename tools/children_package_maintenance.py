@@ -37,6 +37,9 @@ GIB = 1024 ** 3
 # Only these reads are repeated; no command that starts or changes a writer is.
 READ_ATTEMPTS = 3
 READ_RETRY_SECONDS = 1
+# An open browser is never closed to update it. Waiting for it is normal inside
+# this window; reaching the end of the window without the update is a failure.
+BROWSER_WINDOW_SECONDS = 3*24*3600
 GUEST_UNIT_KEYS = ('ActiveState', 'ExecMainStatus', 'LoadState')
 
 
@@ -315,10 +318,22 @@ def bounded_read(read, reason, wait=time.sleep, attempts=READ_ATTEMPTS):
             wait(READ_RETRY_SECONDS)
 
 
+def waiting_since(previous, name, started):
+    """When this guest's unfinished wait for its browser began."""
+    row = previous.get('targets', {}).get(name, {})
+    since = row.get('waiting_since', started)
+    return since if type(since) is int and 0 < since <= started else started
+
+
 def fleet(state, targets, run=command, wait=time.sleep, now=time.monotonic, duration=600, include_brotli=False):
     report = {'schema':'children-daily-packages/v1', 'at':int(time.time()), 'targets':{}}
     deadline = now()+duration
+    current=state/'current.json'
+    previous=private_json(current,0) if current.exists() else {}
     for name, instance in targets:
+        # Kept through unrelated failures; only a covered day ends the wait.
+        if 'waiting_since' in previous.get('targets',{}).get(name,{}):
+            report['targets'][name]={'waiting_since':waiting_since(previous,name,report['at'])}
         prefix = ['incus', 'exec', instance, '--']
         try:
             def read_quota():
@@ -355,10 +370,18 @@ def fleet(state, targets, run=command, wait=time.sleep, now=time.monotonic, dura
             result = json.loads(raw)
             if result.get('schema')!='children-package-maintenance/v1':
                 raise Deferred('unknown_guest_package_receipt')
-            report['targets'][name] = {k:result[k] for k in
-                ('occurrence','phase','write_requested','reason','finished') if k in result}
+            report['targets'].setdefault(name,{}).update({k:result[k] for k in
+                ('occurrence','phase','write_requested','reason','finished') if k in result})
             report['targets'][name]['unit_exit'] = value['ExecMainStatus']
             today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+            if (result.get('reason')=='browser_active' and result.get('occurrence')==today
+                    and result['phase'] in {'deferred','prepared'} and result.get('write_requested') is False):
+                since=waiting_since(previous,name,report['at'])
+                report['targets'][name]['waiting_since']=since
+                if report['at']-since >= BROWSER_WINDOW_SECONDS:
+                    raise Deferred('browser_window_missed')
+                report['targets'][name]['waiting']='browser_active'
+                continue
             if (value['ExecMainStatus']!='0' or result['phase'] not in {'complete','up_to_date'}
                     or result.get('occurrence')!=today):
                 raise Deferred('guest_package_coverage_degraded')
@@ -368,19 +391,19 @@ def fleet(state, targets, run=command, wait=time.sleep, now=time.monotonic, dura
                 if (library.get('schema')!='children-package-maintenance/v1' or library.get('occurrence')!=today
                         or library.get('phase') not in {'complete','up_to_date'}):
                     raise Deferred('guest_library_coverage_degraded')
+            report['targets'][name].pop('waiting_since',None)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             report['targets'].setdefault(name,{})['error']=str(error) if isinstance(error,Deferred) else type(error).__name__
             # Other idle guests may still assess independently; an observation
             # deadline never kills a prior writer or permits another launch.
             if now() >= deadline:
                 break
-    report['complete'] = len(report['targets'])==4 and all('error' not in v for v in report['targets'].values())
+    rows=report['targets'].values()
+    report['within_window'] = len(rows)==4 and all('error' not in v for v in rows)
+    report['complete'] = report['within_window'] and all('waiting' not in v for v in rows)
     report['finished']=int(time.time())
-    current=state/'current.json'
-    if current.exists():
-        previous=private_json(current,0)
-        if previous.get('complete'):
-            save(state/'previous.json',previous)
+    if previous.get('complete'):
+        save(state/'previous.json',previous)
     save(state/'current.json',report)
     return report
 
@@ -412,7 +435,7 @@ def main():
         else:
             result = maintain(private_json(args.policy, 0), state, install=args.install)
     print(json.dumps(result,sort_keys=True))
-    return 0 if result.get('complete') or result.get('phase') in {'up_to_date','complete','report_only'} else 2
+    return 0 if result.get('within_window') or result.get('phase') in {'up_to_date','complete','report_only'} else 2
 
 
 if __name__=='__main__':

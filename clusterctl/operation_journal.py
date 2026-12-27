@@ -559,15 +559,24 @@ class OperationJournal:
             if "connection" in locals():
                 connection.close()
 
-    def latest_for_target(self, target: str) -> dict[str, Any] | None:
-        """Return the newest operation for an exact durable target identity."""
+    def latest_for_target(
+        self, target: str, *, states: frozenset[str] | None = None
+    ) -> dict[str, Any] | None:
+        """Return the newest operation for an exact durable target identity.
 
+        `states` selects only operations in one of those journal states.
+        """
+
+        if states is not None and not (states and states <= set(_STAGE_ORDER)):
+            raise JournalError("invalid operation journal state")
+        selected = tuple(sorted(states or ()))
+        clause = f" AND state IN ({','.join('?' for _ in selected)})" if selected else ""
         try:
             connection = self._connect(query_only=True)
             row = connection.execute(
-                "SELECT * FROM operations WHERE target=? "
+                f"SELECT * FROM operations WHERE target=?{clause} "
                 "ORDER BY rowid DESC LIMIT 1",
-                (target,),
+                (target, *selected),
             ).fetchone()
             return None if row is None else self._decode(row)
         except sqlite3.Error as exc:

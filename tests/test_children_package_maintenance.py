@@ -500,6 +500,8 @@ def test_fleet_library_failure_not_hidden_by_current_browser_receipt(tmp_path):
 def test_package_units_keep_writer_independent_of_observer_timeout():
     root=Path(__file__).resolve().parents[1]/'deploy/systemd'
     guest=(root/'children-guest-package-maintenance.service').read_text()
+    service=guest.split('[Service]',1)[1].splitlines()
+    assert [l for l in service if l.startswith('SuccessExitStatus=')]==['SuccessExitStatus=%d'%m.BROWSER_WAIT_EXIT]
     fleet=(root/'children-packages-daily.service').read_text()
     assert 'TimeoutStartSec=infinity' in guest and 'KillMode=process' in guest
     assert 'TimeoutStopSec=infinity' in guest and 'RuntimeMaxSec=' not in guest

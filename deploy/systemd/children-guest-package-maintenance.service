@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# The browser update only waits for its open browser: continue with Brotli.
+SuccessExitStatus=75
 ExecStart=/usr/bin/python3 -B -I /opt/children-maintenance/package-selected/children_package_maintenance.py --policy /etc/children-maintenance/browser-package-policy.json --state /var/lib/children-maintenance/browser-selection --install
 ExecStart=/usr/bin/python3 -B -I /opt/children-maintenance/package-selected/children_package_maintenance.py --policy /etc/children-maintenance/brotli-package-policy.json --state /var/lib/children-maintenance/brotli-selection --install
 UMask=0077

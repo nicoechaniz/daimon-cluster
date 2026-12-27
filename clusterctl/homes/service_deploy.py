@@ -15,7 +15,7 @@ import time
 import uuid
 from urllib.parse import quote, urlsplit
 
-from ..operation_journal import JournalCapacity, JournalError, OperationJournal
+from ..operation_journal import OPEN_STATES, JournalCapacity, JournalConflict, JournalError, OperationJournal
 from ..onboarding_conversation_routes import Routes, LIMIT, configuration as route_configuration
 from .policy import validate_audience
 from .service_package import (CHUNK, DEFAULT_SERVICE_RECEIPTS, LIMIT_FIELDS, MAX_SERVICE_RECEIPTS,
@@ -33,6 +33,9 @@ ACCESS_CACHE_SECONDS = 5
 ACCESS_FLIGHT_WAIT_SECONDS = 15
 OPERATIONS_PER_SERVICE = DEFAULT_SERVICE_RECEIPTS
 MAX_JOURNAL_OPERATIONS = 4096
+COMPLETED = frozenset({'completed'})
+# Every journal state except 'compensated': closed without being applied.
+NOT_REFUSED = COMPLETED | OPEN_STATES
 
 
 @closed
@@ -121,6 +124,12 @@ def grant_matches_recorded(recorded, grant):
             if recorded == sha(canonical(dict(selected, routes=routing))):
                 return True
     return False
+
+
+def error_code(error):
+    """A closed code for the receipt; never exception text or a URL."""
+    code = str(error)
+    return code if re.fullmatch(r'[a-z][a-z0-9_]{1,79}', code) else 'service_package_unavailable'
 
 
 def runtime_call_matches(call, grant, value):
@@ -362,17 +371,47 @@ class Deployments:
                         journal_limit=MAX_JOURNAL_OPERATIONS)
                 except JournalCapacity as exc:
                     raise ValueError('service_operation_capacity') from exc
+                except JournalConflict:
+                    pending = self.journal.open_for_target(target)
+                    if not pending:
+                        raise
+                    # Name the request that holds the slot: its owner retries
+                    # that same request; nothing of this one was recorded.
+                    return {'state': 'blocked', 'request_id': value['request_id'],
+                            'digest': package['sha256'], 'error': 'service_pending_operation',
+                            'pending': {'request_id': pending['idempotency_key'].partition(':')[2],
+                                        'state': pending['state'], 'error': pending['last_error']}}
                 # The journal re-read already closes a cached slot; drop it too.
                 self.forget_access(target)
             with self.journal.mutation_lock(op['operation_id']):
                 if op['state'] == 'completed':
                     return {**op['result'], 'retained': True}
+                if op['state'] == 'compensated':
+                    # Closed without being applied; a correction is a new request.
+                    return {**self.refusal(value, 'service_request_not_applied'),
+                            **(op['result'] or {}), 'state': 'refused', 'retained': True}
                 if op['state'] == 'planned':
-                    with self.package(app, home, value, c) as raw:
-                        if not authorize():
-                            raise ValueError('service_owner_revoked')
-                        self.journal.advance(op['operation_id'], 'runtime-dispatching')
-                        observed = self.execute(g, value, raw)
+                    dispatched = False
+                    try:
+                        with self.package(app, home, value, c) as raw:
+                            if not authorize():
+                                raise ValueError('service_owner_revoked')
+                            self.journal.advance(op['operation_id'], 'runtime-dispatching')
+                            dispatched = True
+                            observed = self.execute(g, value, raw)
+                    except (ValueError, OSError) as error:
+                        if dispatched:
+                            raise
+                        refused = self.close_refused(op, value, error_code(error))
+                        if refused['error'] == 'service_owner_revoked':
+                            raise
+                        return refused
+                    if observed['state'] == 'refused':
+                        # The answer to the only dispatch this request ever had:
+                        # the receiver refused before recording or changing
+                        # anything. After an uncertain dispatch a refusal
+                        # proves nothing, so that request stays open (below).
+                        return self.close_refused(op, value, observed['error'])
                 else:
                     observed = self.execute(g, value)
                     if observed['state'] == 'absent':
@@ -399,6 +438,17 @@ class Deployments:
                 # Publication is finalized by the same owner's ordinary link/sync.
                 return {'state': 'publication-required', 'request_id': value['request_id'],
                         'digest': package['sha256'], 'url': app.homes[home]['public_url'] + g['prefix']}
+
+    @staticmethod
+    def refusal(value, code):
+        return {'state': 'refused', 'request_id': value['request_id'],
+                'digest': value['package']['sha256'], 'error': code}
+
+    def close_refused(self, op, value, code):
+        """Close a request that provably changed nothing, keeping its reason."""
+        result = self.refusal(value, code)
+        self.journal.advance(op['operation_id'], 'compensated', result=result, last_error=code)
+        return result
 
     @contextlib.contextmanager
     def package(self, app, home, value, c):
@@ -495,13 +545,23 @@ class Deployments:
             if (c['home'] != home or 's-' + key(c) != service_key
                     or (service is not None and c['service'] != service)):
                 continue
-            # The journal is read on every request, so a new (pending)
-            # deployment closes a cached slot immediately.
-            op = self.journal.latest_for_target(key(c))
+            # The journal is read on every request, so a new deployment's
+            # audience counts immediately. A closed refusal changed nothing.
+            op = self.journal.latest_for_target(key(c), states=NOT_REFUSED)
             if not op or not grant_matches_recorded(op['intent']['runtime_call']['grant'], g):
                 return 'deny'
             audience = op['intent']['runtime_call']['request']['audience']
             public = bool(app.policy.allows(audience, home=home, subject=None))
+            if op['state'] != 'completed':
+                # While a newer request is pending or uncertain the finalized
+                # publication keeps serving, only to whom BOTH audiences allow:
+                # code of either release never reaches anyone new.
+                served = self.journal.latest_for_target(key(c), states=COMPLETED)
+                if served and grant_matches_recorded(served['intent']['runtime_call']['grant'], g):
+                    if not app.policy.allows(audience, home=home, subject=subject):
+                        return 'deny'
+                    op, audience = served, served['intent']['runtime_call']['request']['audience']
+                    public = public and bool(app.policy.allows(audience, home=home, subject=None))
             if public and op['state'] == 'completed':
                 # An anonymous 'allow' means the journaled and the live entry
                 # audiences are both public, which allows any subject too.
@@ -519,7 +579,7 @@ class Deployments:
                 return 'deny'
             self.grant(app, home, owner, c['service'])
             if op['state'] != 'completed':
-                # A pending deployment still closes access until finalized.
+                # A first deployment has nothing to serve until finalized.
                 return 'unavailable' if public else 'deny'
             result = op['result']
             # One immediate re-check absorbs the committed-digest/observation

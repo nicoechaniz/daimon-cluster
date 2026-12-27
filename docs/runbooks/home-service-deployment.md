@@ -245,8 +245,8 @@ forward-auth check, and every uncached check asks the Home backend
 (0.2-0.5 s). The gateway therefore reuses a *positive* anonymous decision for a
 public slot for at most `ACCESS_CACHE_SECONDS` (5 s), in process, one entry per
 slot (at most `MAX_GRANTS` entries). The slot's newest journaled operation is
-re-read on every request and must still be the same completed operation, so a
-new (pending) deployment closes the slot immediately, inside the bound. The
+re-read on every request, so the audience of a new (pending) deployment counts
+immediately, inside the bound. The
 cached entry also serves signed-in visitors: an anonymous allow means both the
 journaled and the live App audience are public. Owner revocation, a capability
 or audience change, or an unpublished/replaced App version take effect within
@@ -324,8 +324,25 @@ tool does not invent success or automatically restore application data.
 Runtime-ready alone is not publication completion. The owner command publishes
 the ordinary own App link, then finalizes exact resource/version/URL/audience.
 An interrupted link/sync uses the existing publisher's exact idempotent retry.
-Until finalization the new route remains closed. A newer pending deployment
-also closes access rather than serving code under stale audience metadata.
+Until its finalization a first deployment remains closed. While a newer
+deployment is pending or uncertain, the last finalized publication keeps
+serving, only to those whom **both** audiences allow (the finalized one and the
+pending one). Neither release's code reaches anyone the finalized audience did
+not already admit, and a narrower pending audience applies at once.
+
+A definitive refusal closes its request. When the receiver answers `refused` to
+the only dispatch a request ever had, or the package could not be fetched and
+verified before any dispatch, nothing changed: the journal keeps the request as
+`compensated` with its reason, the owner receives `{"state":"refused","error":…}`,
+and the slot accepts the next request. Repeating the refused request returns the
+same retained reason; correct the cause and send a **new** request ID. A refusal
+that follows an uncertain dispatch proves nothing about that dispatch, so the
+request stays open: retry the **same** request. While one is open, any other
+request for that service answers `{"state":"blocked","error":"service_pending_operation"}`
+and names the pending request and its last error.
+
+Requests refused before this rule existed may still be open. Retrying the same
+request, once its cause is fixed, observes the receiver and applies it.
 No family invitation or live microphone/model is needed for technical checks.
 
 For compatible rollback, select a retained previous package with a **new** request

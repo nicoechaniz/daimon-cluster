@@ -627,14 +627,12 @@ def test_public_audience_serves_anonymous_until_pending_deployment(setup, tmp_pa
         assert access(**api) == (204, []) and len(calls) == 2
         monkeypatch.setattr(app, "publication", original)
         assert access(**api) == (204, [])
-        # A pending newer deployment closes access until it is finalized, as
-        # temporarily unavailable rather than a login prompt or 401.
+        # A pending newer deployment keeps the finalized publication serving.
         successor = dict(value, request_id="successor", previous=sha(raw))
         assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
-        assert access(**api)[0] == 503
-        assert access(**document)[0] == 503
-        assert access(**websocket)[0] == 503
-        assert access("human-one")[0] == 503
+        for headers in (document, api, websocket):
+            assert access(**headers) == (204, [])
+        assert access("human-one")[0] == 204
 
 
 def finalized_slot(setup, tmp_path, monkeypatch, visibility):
@@ -690,12 +688,86 @@ def test_public_access_cache_is_bounded_and_closed_by_a_new_deployment(setup, tm
     assert decide() == "unavailable" and decide("human-one") == "unavailable"
     monkeypatch.setattr(app, "publication", original)
     assert decide() == "allow"
-    # A new pending deployment closes the slot at once, inside the bound,
-    # from the journal re-read alone (explicit invalidation disabled here).
+    # A pending deployment with a narrower audience counts at once, inside the
+    # bound, from the journal re-read alone (explicit invalidation disabled).
     monkeypatch.setattr(deployments, "forget_access", lambda target=None: None)
-    successor = dict(value, request_id="successor", previous=sha(raw))
+    successor = dict(value, request_id="successor", previous=sha(raw),
+                     audience={"visibility": "human", "recipients": [], "tribes": []})
     assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
-    assert decide() == "unavailable" and decide("human-one") == "unavailable"
+    assert decide() == "deny" and decide("human-two") == "deny"
+    assert decide("human-one") == "allow"
+
+
+def refusing(code="service_operator_ancestry_required"):
+    return lambda g, v, raw=None: {"state": "refused", "error": code, "digest": v["package"]["sha256"]}
+
+
+def test_definitive_refusal_closes_the_request_and_keeps_the_service(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "human")
+    working = deployments.execute
+    monkeypatch.setattr(deployments, "execute", refusing())
+    refused = dict(value, request_id="refused", previous=sha(raw))
+    result = app.owner("one", "own-test-token", "service-deploy", refused)
+    assert (result["state"], result["error"]) == ("refused", "service_operator_ancestry_required")
+    # The finalized release keeps serving exactly its own audience.
+    assert decide("human-one") == "allow" and decide() == "deny" and decide("human-two") == "deny"
+    # The same request returns its retained reason and is never dispatched.
+    monkeypatch.setattr(deployments, "execute", lambda *a: pytest.fail("closed request dispatched"))
+    assert app.owner("one", "own-test-token", "service-deploy", refused) == {**result, "retained": True}
+    # A corrected request is not held back by the refused one.
+    monkeypatch.setattr(deployments, "execute", working)
+    corrected = dict(refused, request_id="corrected")
+    assert app.owner("one", "own-test-token", "service-deploy", corrected)["state"] == "publication-required"
+
+
+def test_package_failure_before_dispatch_closes_with_a_safe_reason(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "human")
+
+    def unreachable(*args, **kwargs):
+        raise OSError("http://private.example/secret")
+    monkeypatch.setattr(app.backends["one"], "open", unreachable)
+    monkeypatch.setattr(deployments, "execute", lambda *a: pytest.fail("dispatched"))
+    result = app.owner("one", "own-test-token", "service-deploy",
+                       dict(value, request_id="lost-package", previous=sha(raw)))
+    assert (result["state"], result["error"]) == ("refused", "service_package_unavailable")
+    assert deployments.journal.open_operations() == [] and decide("human-one") == "allow"
+
+
+def test_uncertain_dispatch_stays_open_names_itself_and_keeps_serving(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "public")
+    monkeypatch.setattr(deployments, "execute", lambda g, v, raw=None: {
+        "state": "uncertain", "digest": v["package"]["sha256"]})
+    lost = dict(value, request_id="lost", previous=sha(raw))
+    assert app.owner("one", "own-test-token", "service-deploy", lost)["state"] == "uncertain"
+    assert decide() == "allow" and decide("human-two") == "allow"
+    # A refusal after an uncertain dispatch proves nothing: still open.
+    monkeypatch.setattr(deployments, "execute", refusing())
+    assert app.owner("one", "own-test-token", "service-deploy", lost)["state"] == "refused"
+    assert [o["state"] for o in deployments.journal.open_operations()] == ["runtime-dispatching"]
+    blocked = app.owner("one", "own-test-token", "service-deploy", dict(lost, request_id="next"))
+    assert (blocked["state"], blocked["error"]) == ("blocked", "service_pending_operation")
+    assert blocked["pending"] == {"request_id": "lost", "state": "runtime-dispatching",
+                                  "error": "service_operator_ancestry_required"}
+    assert deployments.journal.latest_for_target(key(setup[0]))["idempotency_key"].endswith(":lost")
+
+
+def test_pending_wider_audience_never_admits_anyone_new(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "human")
+    wider = dict(value, request_id="wider", previous=sha(raw),
+                 audience={"visibility": "public", "recipients": [], "tribes": []})
+    assert app.owner("one", "own-test-token", "service-deploy", wider)["state"] == "publication-required"
+    assert decide("human-one") == "allow"
+    assert decide() == "deny" and decide("human-two") == "deny"
+
+
+def test_first_deployment_has_nothing_to_serve_until_finalized(setup, tmp_path, monkeypatch):
+    c, _, conf, raw, _, artifact, value = setup
+    app, _ = app_fixture(tmp_path, conf, raw, artifact)
+    deployments = app.service_deployments
+    monkeypatch.setattr(deployments, "execute", refusing())
+    assert app.owner("one", "own-test-token", "service-deploy", value)["state"] == "refused"
+    subject = app.authority.actor("human-one")
+    assert deployments.decision(app, "one", subject, "s-" + key(c)) == "deny"
 
 
 def test_personal_and_denied_access_decisions_are_never_cached(setup, tmp_path, monkeypatch):

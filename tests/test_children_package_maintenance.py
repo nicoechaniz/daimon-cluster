@@ -117,6 +117,26 @@ def test_browser_deferral_resumes_same_reviewed_manifest_without_reselection(tra
     assert result['phase']=='complete' and len(calls)==1
 
 
+def test_guest_wait_has_its_own_status_and_is_evaluated_again_the_same_day(transaction):
+    state,installed,services,calls,run,commit=transaction
+    with patch.object(m.selection,'select',side_effect=Deferred('browser_active')):
+        row=m.guest_run({},state,install=True,run=run,commit=commit)
+    assert row['phase']=='deferred' and m.exit_status(row)==m.BROWSER_WAIT_EXIT and not calls
+    with patch.object(m.selection,'select',return_value={'decision':'up_to_date'}):
+        row=m.guest_run({},state,install=True,run=run,commit=commit)
+    assert row['phase']=='up_to_date' and m.exit_status(row)==0 and not calls
+
+
+def test_an_older_wait_never_hides_another_failure(transaction):
+    state,installed,services,calls,run,commit=transaction
+    with patch.object(m.selection,'select',side_effect=Deferred('browser_active')):
+        m.guest_run({},state,install=True,run=run,commit=commit)
+    with patch.object(m.selection,'select',side_effect=Deferred('unreviewed_selection')):
+        with pytest.raises(Deferred,match='unreviewed_selection'):
+            m.guest_run({},state,install=True,run=run,commit=commit)
+    assert m.exit_status(json.loads((state/'transaction.json').read_text()))==2
+
+
 def test_read_only_assessment_never_calls_writer(transaction):
     state,installed,services,calls,run,commit=transaction
     with patch.object(m.selection,'select',return_value={'decision':'up_to_date'}):
@@ -204,7 +224,8 @@ def test_fleet_timeout_never_stops_or_restarts_a_running_guest(tmp_path):
         assert 'show' in argv
         return b'ActiveState=active\nLoadState=loaded\nExecMainStatus=0\n'
     row=m.fleet(tmp_path, FLEET_TARGETS,run=run,now=lambda:100,duration=0)
-    assert not row['complete'] and len(row['targets'])==1
+    assert not row['complete'] and not row['within_window']
+    assert [n for n,v in row['targets'].items() if v['error']!='guest_not_observed']==['guest-a']
     assert row['targets']['guest-a']['error']=='guest_writer_still_running_observation_ended'
 
 
@@ -276,6 +297,111 @@ def test_fleet_retry_does_not_repeat_command_failures_or_decisions(tmp_path):
         reads.append(argv);return json.dumps({'usage':{'total':8*m.GIB,'used':7*m.GIB}}).encode()
     result=m.fleet(second, FLEET_TARGETS[:1],run=low,wait=lambda seconds:None)
     assert len(reads)==1 and result['targets']['guest-a']['error']=='insufficient_root_quota_headroom'
+
+
+def _browser_open_run(reason='browser_active',phase='deferred',write=False,closed=(),status=0,library='up_to_date'):
+    today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    def run(argv,**kwargs):
+        if argv[:2]==['incus','query']:return GOOD_QUOTA
+        done=argv[2] in closed
+        if 'show' in argv:return DONE.replace(b'Status=0',b'Status=%d'%status)
+        if 'start' in argv:return b''
+        if 'brotli-selection' in argv[-1]:
+            return json.dumps({'schema':'children-package-maintenance/v1','occurrence':today,'phase':library}).encode()
+        return json.dumps({'schema':'children-package-maintenance/v1','occurrence':today,'write_requested':write,
+            **({'phase':'complete'} if done else {'phase':phase,'reason':reason})}).encode()
+    return run
+
+
+@pytest.fixture
+def own_reports(monkeypatch):
+    # The coordinator runs as root; here the test user owns the same private files.
+    original=m.private_json
+    monkeypatch.setattr(m,'private_json',lambda path,owner:original(path,m.os.getuid()))
+
+
+def _age_wait(state,seconds):
+    row=json.loads((state/'current.json').read_text())
+    for guest in row['targets'].values():guest['waiting_since']-=seconds
+    m.save(state/'current.json',row)
+
+
+@pytest.mark.parametrize('phase',['deferred','prepared'])
+def test_open_browser_waits_inside_the_window_and_fails_after_it(tmp_path,own_reports,phase):
+    run=_browser_open_run(phase=phase)
+    first=m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert first['within_window'] and not first['complete']
+    since=first['targets']['guest-a']['waiting_since']
+    second=m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert second['within_window'] and second['targets']['guest-a']['waiting_since']==since
+    _age_wait(tmp_path,m.BROWSER_WINDOW_SECONDS)
+    late=m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)
+    assert not late['within_window'] and not late['complete']
+    assert {row['error'] for row in late['targets'].values()}=={'browser_window_missed'}
+    # The wait is not restarted by having been reported once.
+    assert not m.fleet(tmp_path,FLEET_TARGETS,run=run,wait=lambda seconds:None)['within_window']
+
+
+def test_unrelated_failure_keeps_the_wait_and_an_update_ends_it(tmp_path,own_reports):
+    m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    _age_wait(tmp_path,m.BROWSER_WINDOW_SECONDS)
+    def broken(argv,**kwargs):raise subprocess.CalledProcessError(1,argv)
+    m.fleet(tmp_path,FLEET_TARGETS,run=broken,wait=lambda seconds:None)
+    late=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    assert late['targets']['guest-a']['error']=='browser_window_missed'
+    done=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(closed=[i for _,i in FLEET_TARGETS]),wait=lambda seconds:None)
+    assert done['complete'] and all('waiting_since' not in row for row in done['targets'].values())
+    assert m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)['within_window']
+
+
+@pytest.mark.parametrize('status',[1,2,75,137])
+def test_a_stopped_unit_is_never_a_wait(tmp_path,own_reports,status):
+    # 75 as the unit's own status means it lacks SuccessExitStatus: Brotli did not run.
+    result=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(status=status),wait=lambda seconds:None)
+    assert not result['within_window']
+    assert {row['error'] for row in result['targets'].values()}=={'guest_package_coverage_degraded'}
+
+
+def test_brotli_is_checked_while_the_browser_waits(tmp_path,own_reports):
+    fine=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None,include_brotli=True)
+    assert fine['within_window'] and not fine['complete']
+    broken=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(library='deferred'),wait=lambda seconds:None,include_brotli=True)
+    assert not broken['within_window']
+    assert {row['error'] for row in broken['targets'].values()}=={'guest_library_coverage_degraded'}
+    assert all('waiting' not in row and 'waiting_since' in row for row in broken['targets'].values())
+
+
+def test_a_covered_browser_ends_its_wait_even_if_brotli_fails(tmp_path,own_reports):
+    m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    _age_wait(tmp_path,m.BROWSER_WINDOW_SECONDS)
+    everyone=[i for _,i in FLEET_TARGETS]
+    broken=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(closed=everyone,library='deferred'),
+                   wait=lambda seconds:None,include_brotli=True)
+    assert not broken['within_window'] and all('waiting_since' not in row for row in broken['targets'].values())
+    assert m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)['within_window']
+
+
+def test_guests_not_reached_keep_their_wait_and_are_not_covered(tmp_path,own_reports):
+    m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    _age_wait(tmp_path,m.BROWSER_WINDOW_SECONDS)
+    clock=iter([0]+[601]*20)
+    def busy(argv,**kwargs):
+        if argv[:2]==['incus','query']:return GOOD_QUOTA
+        return b'ActiveState=active\nLoadState=loaded\nExecMainStatus=0\n'
+    cut=m.fleet(tmp_path,FLEET_TARGETS,run=busy,wait=lambda seconds:None,now=lambda:next(clock))
+    assert not cut['within_window'] and cut['targets']['guest-d']['error']=='guest_not_observed'
+    late=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(),wait=lambda seconds:None)
+    assert {row['error'] for row in late['targets'].values()}=={'browser_window_missed'}
+
+
+@pytest.mark.parametrize('reason,phase,write',[
+    ('native_index_refresh_required','deferred',False),
+    ('browser_active','commit_requested',True),
+])
+def test_only_an_unwritten_browser_wait_gets_the_window(tmp_path,reason,phase,write):
+    result=m.fleet(tmp_path,FLEET_TARGETS,run=_browser_open_run(reason,phase,write),wait=lambda seconds:None)
+    assert not result['within_window']
+    assert {row['error'] for row in result['targets'].values()}=={'guest_package_coverage_degraded'}
 
 
 def test_precommit_rechecks_plan_hold_config_and_service_health(transaction):
@@ -374,6 +500,8 @@ def test_fleet_library_failure_not_hidden_by_current_browser_receipt(tmp_path):
 def test_package_units_keep_writer_independent_of_observer_timeout():
     root=Path(__file__).resolve().parents[1]/'deploy/systemd'
     guest=(root/'children-guest-package-maintenance.service').read_text()
+    service=guest.split('[Service]',1)[1].splitlines()
+    assert [l for l in service if l.startswith('SuccessExitStatus=')]==['SuccessExitStatus=%d'%m.BROWSER_WAIT_EXIT]
     fleet=(root/'children-packages-daily.service').read_text()
     assert 'TimeoutStartSec=infinity' in guest and 'KillMode=process' in guest
     assert 'TimeoutStopSec=infinity' in guest and 'RuntimeMaxSec=' not in guest

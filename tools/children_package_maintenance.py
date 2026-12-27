@@ -37,6 +37,13 @@ GIB = 1024 ** 3
 # Only these reads are repeated; no command that starts or changes a writer is.
 READ_ATTEMPTS = 3
 READ_RETRY_SECONDS = 1
+# An open browser is never closed to update it. Waiting for it is normal inside
+# this window; reaching the end of the window without the update is a failure.
+BROWSER_WINDOW_SECONDS = 3*24*3600
+# A guest run that only waits for its browser exits with this status. The guest
+# unit lists it in SuccessExitStatus, so its next ExecStart still runs; every
+# other non-zero status stops the unit and is a failure.
+BROWSER_WAIT_EXIT = 75
 GUEST_UNIT_KEYS = ('ActiveState', 'ExecMainStatus', 'LoadState')
 
 
@@ -221,6 +228,12 @@ def retire(state, journal):
     save(state/'transaction.json', journal)
 
 
+def browser_waits(journal):
+    """Nothing was written; only the running browser holds the update back."""
+    return (journal.get('reason')=='browser_active' and journal.get('write_requested') is False
+            and journal.get('phase') in {'deferred','prepared'})
+
+
 def maintain(policy, state, *, install=False, occurrence=None, run=command, commit=writer):
     occurrence = occurrence or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     path = state/'transaction.json'
@@ -251,7 +264,8 @@ def maintain(policy, state, *, install=False, occurrence=None, run=command, comm
                 old.update(phase='deferred', reason='selection_interrupted_before_commit')
                 save(path, old)
         if prepared is None:
-            if old['occurrence'] == occurrence:
+            # A wait is evaluated again: the browser may have closed since.
+            if old['occurrence'] == occurrence and not browser_waits(old):
                 return old
             save(state/'previous-transaction.json', old)
     journal = prepared or {'schema': 'children-package-maintenance/v1', 'occurrence': occurrence,
@@ -315,9 +329,24 @@ def bounded_read(read, reason, wait=time.sleep, attempts=READ_ATTEMPTS):
             wait(READ_RETRY_SECONDS)
 
 
+def waiting_since(previous, name, started):
+    """When this guest's unfinished wait for its browser began."""
+    row = previous.get('targets', {}).get(name, {})
+    since = row.get('waiting_since', started)
+    return since if type(since) is int and 0 < since <= started else started
+
+
 def fleet(state, targets, run=command, wait=time.sleep, now=time.monotonic, duration=600, include_brotli=False):
     report = {'schema':'children-daily-packages/v1', 'at':int(time.time()), 'targets':{}}
     deadline = now()+duration
+    current=state/'current.json'
+    previous=private_json(current,0) if current.exists() else {}
+    for name, _ in targets:
+        # Every guest starts unobserved and keeps when its wait began, also when
+        # the deadline ends before its turn. Only a covered browser ends a wait.
+        report['targets'][name]={'error':'guest_not_observed'}
+        if 'waiting_since' in previous.get('targets',{}).get(name,{}):
+            report['targets'][name]['waiting_since']=waiting_since(previous,name,report['at'])
     for name, instance in targets:
         prefix = ['incus', 'exec', instance, '--']
         try:
@@ -355,34 +384,64 @@ def fleet(state, targets, run=command, wait=time.sleep, now=time.monotonic, dura
             result = json.loads(raw)
             if result.get('schema')!='children-package-maintenance/v1':
                 raise Deferred('unknown_guest_package_receipt')
-            report['targets'][name] = {k:result[k] for k in
-                ('occurrence','phase','write_requested','reason','finished') if k in result}
-            report['targets'][name]['unit_exit'] = value['ExecMainStatus']
+            row=report['targets'][name]
+            row.update({k:result[k] for k in
+                ('occurrence','phase','write_requested','reason','finished') if k in result})
+            row['unit_exit'] = value['ExecMainStatus']
             today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-            if (value['ExecMainStatus']!='0' or result['phase'] not in {'complete','up_to_date'}
-                    or result.get('occurrence')!=today):
+            fresh=result.get('occurrence')==today
+            waits=fresh and browser_waits(result)
+            if waits:
+                row['waiting_since']=waiting_since(previous,name,report['at'])
+            elif fresh and result['phase'] in {'complete','up_to_date'}:
+                row.pop('waiting_since',None)
+            # The unit's status is that of its last command: a wait lets the
+            # next one run, any other failure stops the unit there.
+            if value['ExecMainStatus']!='0' or not (waits or fresh and result['phase'] in {'complete','up_to_date'}):
                 raise Deferred('guest_package_coverage_degraded')
             if include_brotli:
                 library=json.loads(run([*prefix,'cat','/var/lib/children-maintenance/brotli-selection/transaction.json'],seconds=10,limit=256*1024))
-                report['targets'][name]['brotli']={k:library[k] for k in ('phase','occurrence','write_requested','reason','finished') if k in library}
+                row['brotli']={k:library[k] for k in ('phase','occurrence','write_requested','reason','finished') if k in library}
                 if (library.get('schema')!='children-package-maintenance/v1' or library.get('occurrence')!=today
                         or library.get('phase') not in {'complete','up_to_date'}):
                     raise Deferred('guest_library_coverage_degraded')
+            if waits:
+                if report['at']-row['waiting_since'] >= BROWSER_WINDOW_SECONDS:
+                    raise Deferred('browser_window_missed')
+                row['waiting']='browser_active'
+            del row['error']
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            report['targets'].setdefault(name,{})['error']=str(error) if isinstance(error,Deferred) else type(error).__name__
+            report['targets'][name]['error']=str(error) if isinstance(error,Deferred) else type(error).__name__
             # Other idle guests may still assess independently; an observation
             # deadline never kills a prior writer or permits another launch.
             if now() >= deadline:
                 break
-    report['complete'] = len(report['targets'])==4 and all('error' not in v for v in report['targets'].values())
+    rows=report['targets'].values()
+    report['within_window'] = len(rows)==4 and all('error' not in v for v in rows)
+    report['complete'] = report['within_window'] and all('waiting' not in v for v in rows)
     report['finished']=int(time.time())
-    current=state/'current.json'
-    if current.exists():
-        previous=private_json(current,0)
-        if previous.get('complete'):
-            save(state/'previous.json',previous)
+    if previous.get('complete'):
+        save(state/'previous.json',previous)
     save(state/'current.json',report)
     return report
+
+
+def guest_run(policy, state, **options):
+    try:
+        return maintain(policy, state, **options)
+    except Deferred as error:
+        # The receipt alone could be an older one: this run must itself have
+        # stopped at the running browser.
+        result = private_json(state/'transaction.json', 0) if str(error)=='browser_active' else {}
+        if not browser_waits(result):
+            raise
+        return result
+
+
+def exit_status(result):
+    if browser_waits(result):
+        return BROWSER_WAIT_EXIT
+    return 0 if result.get('within_window') or result.get('phase') in {'up_to_date','complete','report_only'} else 2
 
 
 def main():
@@ -410,9 +469,9 @@ def main():
             targets = [(guest['id'], guest['instance']) for guest in guests]
             result = fleet(state, targets, include_brotli=args.with_brotli)
         else:
-            result = maintain(private_json(args.policy, 0), state, install=args.install)
+            result = guest_run(private_json(args.policy, 0), state, install=args.install)
     print(json.dumps(result,sort_keys=True))
-    return 0 if result.get('complete') or result.get('phase') in {'up_to_date','complete','report_only'} else 2
+    return exit_status(result)
 
 
 if __name__=='__main__':

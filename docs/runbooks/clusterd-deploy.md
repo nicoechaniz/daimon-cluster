@@ -89,8 +89,10 @@ that the effective unit selects (`systemctl show clusterd -p WorkingDirectory
 
 System group numbers differ between hosts. Copy releases by name (rsync without
 `--numeric-ids`) or repeat the `chown` above on the receiving host: on
-2026-12-27 clusterd did not start after a reboot because its release, relocated in
-October, belonged to group `caddy`. A copy by number is the likely cause.
+2026-12-27 clusterd did not start after a reboot because its relocated release
+belonged to group `caddy`. A copy with the right group had been bind mounted over
+it by hand, and that mount was not in `/etc/fstab`. Correct the release itself
+instead of covering it with a mount.
 
 ## Update and rollback
 

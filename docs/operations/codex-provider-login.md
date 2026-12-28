@@ -132,6 +132,8 @@ runtime directory and a state directory. Each finite pass does the following:
    through the body's own maintained activity client. The helper is found in
    the working directory of one of the owner's running services. A second
    success on account and rate limits is the proof.
+6. It reads the account's granted usage-limit resets, and warns of one that ends
+   soon.
 
 Credential bytes travel only on the transport's stdin. Argv, output, logs and
 `status.json` carry metadata only. A pass starts no model turn and replays no
@@ -150,3 +152,62 @@ rate-limit confirmation. A following pass found six identical copies and no
 change. The renewer's critical-services monitor observes the job as the
 `scheduled_job` target for that timer. The target was added with
 `--extend-to`, which preserves the monitor's existing observations.
+
+### Granted resets
+
+The provider sometimes gives an account a reset of its usage limits, with an
+expiry. `resets.line` in `status.json` says how many are kept, until when each, and
+the current usage. `resets.warn` is true when one ends within 48 hours. The pass
+writes both also when the renewal failed; its exit is of the renewal alone. If the
+provider's list is missing or partial, the expiries last seen count, from
+`resets-seen.json` in the state directory.
+
+Only a person can use a reset, from Codex signed in to that account. The pass never
+does: the provider may leave out its list or give only part of it, and in review
+each version that used them by itself could still lose one in silence. **Whoever
+receives this alert puts it in Nicolás's pending list, with the line.** The alert
+does not carry the line; this prints it:
+
+```
+renew_shared_codex_login.py --config ~/.config/shared-codex-login/config.json --reset-warning
+```
+
+That mode only reads `status.json`. It exits 2 when `resets.warn` is true. It exits
+0 when the status is missing or unreadable, which the renewal's own monitor covers.
+`codex-reset-warning.service` (user) runs it, with the script and config of the
+renewal unit:
+
+```ini
+[Unit]
+Description=Warn of a granted Codex reset that ends soon
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B <release>/renew_shared_codex_login.py --config %h/.config/shared-codex-login/config.json --reset-warning
+TimeoutStartSec=60
+```
+
+`shared-codex-login-renewal.service` starts it at its end in both cases, with these
+lines in its `[Unit]` section:
+
+```ini
+OnSuccess=codex-reset-warning.service
+OnFailure=codex-reset-warning.service
+Wants=codex-reset-warning.service
+After=codex-reset-warning.service
+```
+
+The last two are for the monitor, which accepts a job without a timer of its own
+only when the timer's service wants it and waits for it. So it also runs before the
+pass, on the status of the previous one. The monitor's target is a `scheduled_job`:
+
+```json
+{"id": "codex-reset-warning-itaca", "resource_ref": "host-ovh-sys-game-2",
+ "kind": "scheduled_job", "scope": "user", "unit": "codex-reset-warning.service",
+ "timer": "shared-codex-login-renewal.timer",
+ "trigger_unit": "shared-codex-login-renewal.service",
+ "max_age_seconds": 25200, "max_run_seconds": 60}
+```
+
+It opens an incident when the job exits 2 and resolves it when it ends well. Kind
+`unit` does not fit: it reports a oneshot that ended well as inactive.

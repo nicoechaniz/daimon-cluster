@@ -18,6 +18,8 @@ One renewer body runs this finite pass on a timer:
    with a compare-and-swap on its digest. A different account is never touched.
 5. Ask each changed holder's running native daemon to reload the new file
    (guarded ``account/read``), so no process keeps a rotated refresh token.
+6. Read the account's granted usage-limit resets, and warn of one that ends soon.
+   A person uses it: nothing here does.
 
 Credentials travel only over the existing transport's stdin and never appear in
 arguments, output, logs or the status file. No model turn or input replay occurs.
@@ -278,7 +280,107 @@ def refresh_locally(raw: bytes, codex: str, runtime_dir: str) -> bytes:
     return after
 
 
-def run(config: dict, *, force_refresh=False, reload_all=False) -> dict:
+def read_usage(raw: bytes, codex: str, runtime_dir: str) -> dict:
+    """What the native app-server answers to ``account/rateLimits/read``, in a
+    private temporary Codex home. The wait and what is kept of it are bounded."""
+    login = json.loads(raw)
+    login['tokens']['refresh_token'] = ''  # this copy can never rotate the shared one
+    with tempfile.TemporaryDirectory(prefix='shared-codex-usage-', dir=runtime_dir) as home:
+        (Path(home) / 'auth.json').write_text(json.dumps(login))
+        with subprocess.Popen([codex, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, bufsize=0, cwd=home, start_new_session=True,
+                              env={'HOME': home, 'CODEX_HOME': home, 'PATH': '/usr/bin:/bin'}) as process:
+            try:
+                for message in ({'id': 1, 'method': 'initialize',
+                                 'params': {'clientInfo': {'name': 'shared-codex-login-renewal', 'version': '1'}}},
+                                {'method': 'initialized'},
+                                {'id': 2, 'method': 'account/rateLimits/read'}):
+                    process.stdin.write(json.dumps(message).encode() + b'\n')
+                deadline, rest = time.monotonic() + USAGE_WITHIN, b''
+                while (left := deadline - time.monotonic()) > 0 and len(rest) < 1 << 20:
+                    if not select.select([process.stdout], [], [], left)[0]:
+                        break
+                    if not (more := os.read(process.stdout.fileno(), 65536)):
+                        break
+                    *lines, rest = (rest + more).split(b'\n')
+                    for line in lines:
+                        try:
+                            value = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(value, dict) and value.get('id') == 2 and 'method' not in value:
+                            if isinstance(value.get('result'), dict):
+                                return value['result']
+                            raise RenewalError('usage_unreadable')
+            finally:
+                os.killpg(process.pid, signal.SIGKILL)
+    raise RenewalError('usage_unreadable')
+
+
+USAGE_WITHIN = 60
+WARN_WITHIN = 48 * 3600  # a person has to act on it
+
+
+def codex_resets(raw, config: dict):
+    """(one line on the granted resets, whether one ends soon). ``resets-seen.json``
+    keeps when each one ends: a whole list replaces it, a part of one is joined to
+    it, and with no list it is all there is. ``raw`` None: there is no login to read
+    with. Fields of the Codex 0.180.0 protocol."""
+    now = time.time()
+    path = Path(config['state_dir']) / 'resets-seen.json'
+    seen, said, usage, count = {}, [], 'could not be read', None
+
+    def dated(at):
+        return type(at) is int and at < 1 << 36
+
+    try:
+        seen = {key: at for key, at in json.loads(path.read_text()).items() if dated(at)}
+    except FileNotFoundError:
+        pass
+    except Exception:
+        said.append('those seen before could not be read')
+    try:
+        if raw is None:
+            raise RenewalError('no_login')
+        result = read_usage(raw, config['codex'], config['runtime_dir'])
+        named = result.get('accountId')
+        if named and hashlib.sha256(named.encode()).hexdigest() != config['account_sha256']:
+            raise RenewalError('usage_of_another_account')
+        try:
+            limits = (result.get('rateLimitsByLimitId') or {}).get('codex') or result['rateLimits']
+            usage = ', '.join(f"{name} {int(limits[name]['usedPercent'])}%"
+                              for name in ('primary', 'secondary') if limits.get(name)) or usage
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass
+        summary = result.get('rateLimitResetCredits') or {}
+        count, rows = summary.get('availableCount'), summary.get('credits')
+        dates, redeemed = {}, set()
+        for row in rows or []:
+            key, at = hashlib.sha256(str(row.get('id')).encode()).hexdigest()[:16], row.get('expiresAt')
+            if row.get('status') == 'redeemed':
+                redeemed.add(key)
+            elif dated(at):
+                dates[key] = min(at, dates.get(key, at))
+        # Whole: it lists as many available as the provider counts. Missing is not empty.
+        whole = rows is not None and count == sum(row.get('status') == 'available' for row in rows)
+        seen = dates if whole else {key: at for key, at in seen.items() if key not in redeemed} | dates
+        said.append(f'{count} kept' if type(count) is int else 'how many are kept is not known')
+        tmp = path.with_suffix(f'.{os.getpid()}')
+        tmp.write_text(json.dumps(seen) + '\n')
+        os.replace(tmp, path)
+    except Exception as error:  # the login renewal has its own outcome, and keeps it
+        said.append(f'not read ({error if isinstance(error, RenewalError) else type(error).__name__})')
+    ends = sorted(at for at in seen.values() if at > now)
+    said += ['until ' + time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(at)) for at in ends]
+    if type(count) is int and count > len(ends):
+        said.append(f'{count - len(ends)} with no known date')
+    soon = sum(at <= now + WARN_WITHIN for at in ends)
+    if soon:
+        said.append(f'{soon} to use by hand within 48 hours')
+    return f"Codex resets: {'; '.join(said)}; usage {usage}", bool(soon)
+
+
+def run(config: dict, *, force_refresh=False, reload_all=False):
     if config.get('schema') != SCHEMA or not config.get('holders'):
         raise RenewalError('explicit_holders_required')
     account = config['account_sha256']
@@ -326,7 +428,20 @@ def run(config: dict, *, force_refresh=False, reload_all=False) -> dict:
     report['ok'] = not failed
     if failed:
         report['failed'] = failed
-    return report
+    return report, raw
+
+
+def reset_warning(config: Path) -> int:
+    """What the last pass wrote of the resets: 2 when one ends soon. A status that
+    cannot be read is the renewal's failure, which its own monitor reports."""
+    try:
+        status = Path(json.loads(config.read_text())['state_dir']) / 'status.json'
+        resets = json.loads(status.read_text())['resets']
+        print(resets['line'])
+        return 2 if resets['warn'] is True else 0
+    except (OSError, ValueError, KeyError, TypeError):
+        print('Codex resets: no status can be read')
+        return 0
 
 
 def main(argv=None) -> int:
@@ -336,15 +451,22 @@ def main(argv=None) -> int:
                         help='refresh the shared login now even when it is recent')
     parser.add_argument('--reload-all', action='store_true',
                         help='also ask unchanged holders to reload their native login')
+    parser.add_argument('--reset-warning', action='store_true',
+                        help='only say what the last pass read of the granted resets; exit 2 when one ends soon')
     args = parser.parse_args(argv)
+    if args.reset_warning:
+        return reset_warning(args.config)
     os.umask(0o077)
     config = json.loads(args.config.read_text())
     status = Path(config['state_dir']) / 'status.json'
     status.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        report = run(config, force_refresh=args.force_refresh, reload_all=args.reload_all)
+        report, raw = run(config, force_refresh=args.force_refresh, reload_all=args.reload_all)
     except (RenewalError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         report = {'ok': False, 'reason': str(error) if isinstance(error, RenewalError) else type(error).__name__}
+        raw = None
+    line, warn = codex_resets(raw, config)
+    report['resets'] = {'line': line, 'warn': warn}  # the exit is of the renewal alone
     report['checked_at'] = int(time.time())
     tmp = status.with_suffix('.tmp')
     tmp.write_text(json.dumps(report, indent=1, sort_keys=True) + '\n')

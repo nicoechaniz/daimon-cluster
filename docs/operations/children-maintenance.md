@@ -24,6 +24,25 @@ separate states. Check package and application receipts at the receiver before
 claiming a fix. Keep paired human access, signed identity, and paused work
 under their existing owning controls.
 
+## Updating glibc in a guest
+
+The Brotli policy pins the three `libc-bin` files its library trigger runs:
+`libc-bin.triggers`, `libc-bin.postinst` and `/usr/sbin/ldconfig`. A glibc
+update changes them, and from then on the guest maintenance stops with
+`changed_library_trigger_runtime` and the daily unit fails. Refresh the pins in
+the same work as the update:
+
+1. In a guest, `apt-get download libc-bin` and compare the archive's SHA-256
+   with `apt-cache show` for the installed version.
+2. Compute the three digests from that archive (`dpkg-deb --fsys-tarfile` and
+   `--ctrl-tarfile`), never from the installed files alone, and check that each
+   guest has the same ones.
+3. When `triggers` or `postinst` changed, read the difference before accepting it.
+4. Change `trigger_runtime` in
+   `support/children-maintenance/brotli-package-policy.json`, install the
+   reviewed file as `/etc/children-maintenance/brotli-package-policy.json`
+   (root, mode 0600) in every guest, and run the daily unit once.
+
 ## Updates that wait for an open browser
 
 A browser package is never replaced while its browser runs, and maintenance

@@ -121,9 +121,10 @@ ACCOUNT_TESTS = ('tests/test_onboarding_accounts.py', 'tests/test_onboarding_sha
     'tests/test_onboarding_consent.py', 'tests/test_onboarding_actions.py',
     'tests/test_onboarding_host_ownership.py', 'tests/test_ci_scope.py', 'tests/test_ci_workflow.py')
 LOGIN_RECOVERY_FILES = {'tools/refresh_hosted_codex_login.py',
-    'tests/test_hosted_codex_login_refresh.py', 'docs/operations/codex-provider-login.md'}
+    'tests/test_hosted_codex_login_refresh.py', 'docs/operations/codex-provider-login.md',
+    'tools/renew_shared_codex_login.py', 'tests/test_shared_codex_login_renewal.py'}
 LOGIN_RECOVERY_TESTS = tuple(sorted(set(ACCOUNT_TESTS) |
-    {'tests/test_hosted_codex_login_refresh.py'}))
+    {'tests/test_hosted_codex_login_refresh.py', 'tests/test_shared_codex_login_renewal.py'}))
 WELCOME_FILES = {'clusterctl/onboarding_welcome.py', 'clusterctl/onboarding_host.py',
                  'tests/test_onboarding_welcome.py', 'tools/check_rc_types.py'}
 WELCOME_TESTS = ('tests/test_onboarding_welcome.py', 'tests/test_onboarding.py',
@@ -977,7 +978,9 @@ def select(changed: list[str], root: Path, *, base: str = '') -> tuple[str, list
             and all((root / path).is_file() for path in NATIVE_SUPERVISOR_TESTS)):
         return 'telegram', list(NATIVE_SUPERVISOR_TESTS)
     if (changed and set(changed) & {'tools/refresh_hosted_codex_login.py',
-                                   'tests/test_hosted_codex_login_refresh.py'}
+                                   'tests/test_hosted_codex_login_refresh.py',
+                                   'tools/renew_shared_codex_login.py',
+                                   'tests/test_shared_codex_login_renewal.py'}
             and set(changed) <= LOGIN_RECOVERY_FILES | CI_FILES
             and all((root / path).is_file() for path in LOGIN_RECOVERY_TESTS)):
         return 'account', list(LOGIN_RECOVERY_TESTS)

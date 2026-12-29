@@ -1,8 +1,10 @@
 """Retention excludes live, recently changed and non-cache data."""
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -143,6 +145,25 @@ class StorageHygieneTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 hygiene.clean(self.config, apply=True, now=self.future)
         self.assertTrue(self.candidate.exists())
+
+    @unittest.skipIf(os.getuid() == 0, "root reads every entry")
+    def test_scan_ignores_an_ending_process_but_not_an_unreadable_live_one(self):
+        def scan(state, threads=1):
+            with tempfile.TemporaryDirectory() as temp:
+                proc = Path(temp) / "4194999"
+                for number in range(threads):
+                    (proc / "task" / str(number)).mkdir(parents=True)
+                (proc / "stat").write_text(f"4194999 (a) b) {state} 1 1")
+                (proc / "cmdline").write_bytes(b"/kept\0")
+                (proc / "maps").write_text("")
+                (proc / "fd").mkdir(mode=0)
+                return subprocess.run([sys.executable, "-B", "-I", "-c",
+                                       hygiene.PROCESS_SCAN.replace("'/proc'", repr(temp))],
+                                      capture_output=True, text=True)
+
+        self.assertEqual(scan("Z").returncode, 0)
+        self.assertIn("PermissionError", scan("S").stderr)
+        self.assertIn("PermissionError", scan("Z", threads=2).stderr)
 
     def test_active_project_appearing_on_final_scan_is_preserved(self):
         with patch.object(hygiene, "process_paths", side_effect=[set(), {self.repo / "new-writer"}]):

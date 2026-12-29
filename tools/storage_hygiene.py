@@ -13,9 +13,20 @@ import time
 
 
 PROCESS_SCAN = """
-import json, os
+import json, os, time
 from pathlib import Path
 paths = set()
+def ended(proc):
+    # Between its last instruction and its reaping a process has no files, but
+    # its entries fail with ESRCH, or with EACCES for the root of a guest.
+    for _ in range(20):
+        try:
+            state = (proc / 'stat').read_text().rpartition(')')[2].split()[0]
+            # Other threads of a finished leader can still hold files.
+            if state in 'ZX' and len(os.listdir(proc / 'task')) == 1: return True
+        except (FileNotFoundError, ProcessLookupError): return True
+        time.sleep(.01)
+    return False
 for proc in Path('/proc').iterdir():
     if not proc.name.isdigit() or int(proc.name) == os.getpid():
         continue
@@ -35,6 +46,8 @@ for proc in Path('/proc').iterdir():
                 if value.startswith('/'): paths.add(value)
             except FileNotFoundError: pass
     except FileNotFoundError: pass
+    except (PermissionError, ProcessLookupError):
+        if not ended(proc): raise
 print(json.dumps(sorted(paths)))
 """
 
@@ -79,7 +92,7 @@ def process_paths(allow_privileged=False, proc_root=Path("/proc")):
                     paths.add(Path(os.readlink(fd)))
                 except FileNotFoundError:
                     pass
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             pass
         except PermissionError:
             raise RuntimeError("Process activity could not be checked") from None

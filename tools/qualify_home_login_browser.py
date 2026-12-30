@@ -24,7 +24,7 @@ from playwright.sync_api import sync_playwright
 
 
 @contextmanager
-def gateway(directory):
+def gateway(directory, port=0):
     app, _ = system.__wrapped__(directory)
     app.client_example = True
     class DiagnosticHandler(handler(app)):
@@ -34,7 +34,7 @@ def gateway(directory):
                 if urlsplit(self.path).path=='/access/sso/finish':
                     print(json.dumps({'context_failure':str(error),'origin':self.headers.get('Origin')}),flush=True)
                 raise
-    server = ThreadingHTTPServer(('127.0.0.1', 0), DiagnosticHandler)
+    server = ThreadingHTTPServer(('127.0.0.1', port), DiagnosticHandler)
     port = server.server_port
     for name, home in app.homes.items():
         home['public_url'] = f'https://{name}.example.test:{port}'

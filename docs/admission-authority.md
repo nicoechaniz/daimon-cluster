@@ -96,8 +96,10 @@ python -m clusterctl.onboarding_authority --config CONFIG --revoke-holder HOLDER
 
 It runs beside the service, as root on the host that serves the body, with the
 same preflight and database owner as the other local operations. The key id is
-the `holder_key_id` of the body's `admission-client.json`. The body stops at
-its next renewal and cannot start again; neither a service restart nor a new
+the `holder_key_id` of the body's `admission-client.json`. The receipt
+says that the enrollment is closed, not that the body has already stopped: a
+renewal confirmed just before may still be in flight, and the body stops when
+its next renewal is refused or its lease ends. It cannot start again; neither a service restart nor a new
 enrollment of the same key brings it back. The receipt is
 `cluster-admission-holder-revocation/v1`. Repeating the command answers
 `already_revoked: true`; a key that was never enrolled here answers
@@ -111,8 +113,9 @@ body does the second step itself when it proves its own retirement: in its first
 exchange a sibling hands it the signed history, and its parent sends
 `revoke-own-holder`. That request names no target. It is signed by the holder
 key, bound to this authority and session, and closes only the enrollment of the
-key that signed it. The command above is for the host that gets there first. A
-retired body that reaches no sibling keeps running on its own admission.
+key that signed it. The command above is for the host that gets there first. Only siblings that already applied the signed
+retirement refuse the body and hand it over; a retired body that reaches none
+of them keeps running on its own admission.
 
 ## A host that admits its own bodies
 
@@ -141,7 +144,8 @@ The new host needs:
    `runtime_gid`, `authority_key`, `authority_key_id`, `holder_registrars` and
    `port`. The service listens on `127.0.0.1` only.
 4. A holder key created on that host for each body, and its enrollment signed
-   by the registrar. An enrollment expires after at most five minutes, so do it
+   by the registrar. The signed enrollment request is valid
+   for at most five minutes (the enrollment itself does not expire), so do it
    while both hosts are connected. It binds the manifest the body was installed
    with; enrolling another body later does not require repeating it.
 5. The body's `admission-client.json` pointing to that service, as canonical

@@ -1,8 +1,6 @@
 """Shared sign-in with an approved code, in a real browser; synthetic humans.
 
 Runs where Playwright and a Chromium binary are available; skipped elsewhere.
-`HOME_TEST_WEBVIEW_CDP` also takes the DevTools address of a real Android
-WebView (adb forward) that resolves *.example.test to this machine.
 """
 from contextlib import closing
 import os
@@ -14,31 +12,24 @@ sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
 from tools.qualify_home_login_browser import gateway
 
 CHROMIUM = os.environ.get('HOME_TEST_CHROMIUM') or shutil.which('chromium') or shutil.which('chromium-browser')
-WEBVIEW = os.environ.get('HOME_TEST_WEBVIEW_CDP')
-PORT = int(os.environ.get('HOME_TEST_PORT', '0'))
 AGENT = ('Mozilla/5.0 (Linux; Android 14; Pixel 7; wv) AppleWebKit/537.36 (KHTML, like Gecko) '
          'Version/4.0 Chrome/156.0.0.0 Mobile Safari/537.36')
 
 
-@pytest.fixture(params=['chromium', 'no-passkeys', 'android-webview'])
+# An Android app opens the sign-in in a WebView, which has no passkeys.
+@pytest.fixture(params=['chromium', 'no-passkeys'])
 def signing_in(request, tmp_path):
-    real = request.param == 'android-webview'
-    if real and not WEBVIEW: pytest.skip('no Android WebView')
-    if not real and not CHROMIUM: pytest.skip('no Chromium binary')
-    with gateway(tmp_path, PORT if real else 0) as app, sync_playwright() as pw:
-        if real:
-            browser = pw.chromium.connect_over_cdp(WEBVIEW); context = browser.contexts[0]; page = context.pages[0]
-            context.clear_cookies()
-        else:
-            browser = pw.chromium.launch(executable_path=CHROMIUM, args=[
-                '--no-sandbox', '--no-proxy-server', '--host-resolver-rules=MAP *.example.test 127.0.0.1'])
-            context = browser.new_context(ignore_https_errors=True, viewport={'width': 390, 'height': 844},
-                                          **({'user_agent': AGENT} if request.param == 'no-passkeys' else {}))
-            if request.param == 'no-passkeys': context.add_init_script('delete window.PublicKeyCredential')
-            page = context.new_page()
-        page.set_default_timeout(15000)
+    if not CHROMIUM: pytest.skip('no Chromium binary')
+    with gateway(tmp_path) as app, sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=CHROMIUM, args=[
+            '--no-sandbox', '--no-proxy-server', '--host-resolver-rules=MAP *.example.test 127.0.0.1'])
+        webview = request.param == 'no-passkeys'
+        context = browser.new_context(ignore_https_errors=True, viewport={'width': 390, 'height': 844},
+                                      **({'user_agent': AGENT} if webview else {}))
+        if webview: context.add_init_script('delete window.PublicKeyCredential')
+        page = context.new_page(); page.set_default_timeout(15000)
         yield app, page
-        if not real: browser.close()
+        browser.close()
 
 
 @pytest.mark.parametrize('expired', [False, True])

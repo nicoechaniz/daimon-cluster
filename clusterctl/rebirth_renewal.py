@@ -53,7 +53,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
-from . import profile_renewal
+from . import authority_update, profile_renewal
 
 SCHEMA = 'cluster-native-profile-renewal/v1'
 RENEWAL_RESTART_EXIT = 75
@@ -442,6 +442,13 @@ def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]],
         code = str(error) if isinstance(error, RenewalSourceError) else type(error).__name__
         log({'state': 'unobservable', 'error': code})
         return None
+    # First what the being says about its bodies: a retired body renews nothing.
+    authority = authority_update.settle(source)
+    if authority == 'retired':
+        return {'runtime_root': source['runtime_root'], 'state': state, 'source': source,
+                'authority': authority}
+    if authority == 'applied':
+        reconcile_visibility(source)
     if not sdk_supported(source):
         log({'state': 'unsupported'})
         return None
@@ -455,7 +462,8 @@ def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]],
          'visibility': visibility['state'],
          **{key: outcome[key] for key in ('earliest_not_after_ms', 'next_due_ms')
             if type(outcome.get(key)) is int}})
-    return {'runtime_root': source['runtime_root'], 'state': state}
+    return {'runtime_root': source['runtime_root'], 'state': state, 'source': source,
+            'authority': authority}
 
 
 def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any] | None:
@@ -504,6 +512,10 @@ def main(argv: list[str] | None = None) -> int:
         options['admission_client_config'] = args.admission_client_config
     if args.recover_native_start is not None:
         options['recover_native_start'] = args.recover_native_start
+    if context is not None and context.get('authority') == 'retired':
+        os.close(args.password_fd)
+        return authority_update.finish_retirement(args.state_dir, args.embodiment_id,
+                                                  context['runtime_root'], args.admission_client_config)
     try:
         process, result = rebirth_host.launch_rebirth_host(
             args.state_dir, args.embodiment_id, args.password_fd, **options)
@@ -516,6 +528,12 @@ def main(argv: list[str] | None = None) -> int:
             renewal_due.set()
             rebirth_host.request_rebirth_host_shutdown(process)
 
+        authority_changed = threading.Event()
+
+        def changed() -> None:
+            authority_changed.set()
+            rebirth_host.request_rebirth_host_shutdown(process)
+
         def stop(_number: int, _frame: object) -> None:
             rebirth_host.request_rebirth_host_shutdown(process)
 
@@ -524,14 +542,26 @@ def main(argv: list[str] | None = None) -> int:
         monitor = (profile_renewal.Monitor(context['runtime_root'], context['state'], due,
                                            supported=lambda: True)
                    if context is not None else None)
+        watch = (authority_update.Watch(context['runtime_root'], changed)
+                 if context is not None and context.get('authority', 'unsupported') != 'unsupported' else None)
         if monitor is not None:
             monitor.start()
+        if watch is not None:
+            watch.start()
         try:
             return_code = process.wait()
             rebirth_host.wait_rebirth_host_shutdown(process)
         finally:
             if monitor is not None:
                 monitor.stop()
+            if watch is not None:
+                watch.stop()
+        if authority_changed.is_set() and context is not None:
+            if authority_update.status(context['source']) == 'retired':
+                return authority_update.finish_retirement(
+                    args.state_dir, args.embodiment_id, context['runtime_root'], args.admission_client_config)
+            log({'state': 'restart-for-authority-update'})
+            return RENEWAL_RESTART_EXIT
         if renewal_due.is_set():
             # Graceful stop for renewal: the next start renews before admission.
             log({'state': 'restart-for-renewal', 'child_returncode':

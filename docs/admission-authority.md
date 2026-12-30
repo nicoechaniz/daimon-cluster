@@ -106,9 +106,13 @@ enrollment of the same key brings it back. The receipt is
 Revoking an enrollment is hosting admission, not identity: which bodies a being
 has is what its root holders sign. Retiring a body therefore takes two steps,
 the signed retirement and this revocation. `apply_retirement_to_runtime_bundle`
-refuses the retired body's own bundle, so signing alone does not stop it: a
-retired body that was unreachable keeps running on its own admission until its
-enrollment is revoked. Its siblings already refuse its peer calls.
+refuses the retired body's own bundle, so signing alone does not stop it. The
+body does the second step itself when it proves its own retirement: in its first
+exchange a sibling hands it the signed history, and its parent sends
+`revoke-own-holder`. That request names no target. It is signed by the holder
+key, bound to this authority and session, and closes only the enrollment of the
+key that signed it. The command above is for the host that gets there first. A
+retired body that reaches no sibling keeps running on its own admission.
 
 ## A host that admits its own bodies
 

@@ -737,17 +737,25 @@ def test_supervisor_starts_exact_authorized_incarnation_and_restarts(short_tmp_p
 
 
 def test_rebirth_host_preserves_install_anchor_only_through_allowed_successors():
-    def epoch(previous, kind):
-        return {"successor": {"previous_manifest_hash": previous, "schema": kind}}
+    def manifest(own, sibling="s0"):
+        return {"embodiments": [{"embodiment_id": "own", "incarnation_id": own},
+                                {"embodiment_id": "sibling", "incarnation_id": sibling}]}
+
+    def epoch(previous, kind, before=manifest("i1")):
+        return {"successor": {"previous_manifest_hash": previous, "schema": kind}, "manifest": before}
 
     enrollment = "dm.we.embodiment-enrollment/v1"
     retirement = "dm.we.embodiment-retirement/v1"
     recovery = "dm.we.recovery-rebirth/v1"
-    history = [epoch("prior", recovery), epoch("install", retirement), epoch("retired", enrollment)]
+    history = [epoch("prior", recovery, manifest("i0")), epoch("install", retirement),
+               epoch("retired", enrollment)]
     predecessors = rebirth_host._verified_start_predecessors
-    assert predecessors(history) == {"install", "retired"}
-    assert not predecessors([])
-    assert not predecessors(history + [epoch("current", recovery)])
+    assert predecessors(history, manifest("i1"), "own") == {"install", "retired"}
+    assert not predecessors([], manifest("i1"), "own")
+    # This body's own recovery or restart ends the chain; a sibling's does not.
+    assert not predecessors(history + [epoch("current", recovery)], manifest("i2"), "own")
+    assert predecessors(history + [epoch("current", recovery)], manifest("i1", "s1"), "own") == {
+        "install", "retired", "current"}
 
 
 def test_supervisor_fails_closed_without_shared_admission(short_tmp_path):

@@ -7,9 +7,10 @@ Source publication and fixture success do not establish installed SDK selection,
 real two-body retrieval or model consumption. Keep those receiving gaps explicit.
 
 The regular exchange between the bodies of one being does not pass through here: each
-body brings what is new from the others when its sleep ends, and decides in a later one
+body brings what is new from the others once a day and writes the memories as they arrive
 ([DMK, `we-exchange.md`](https://github.com/AlterMundi/daimon-memory-kit/blob/main/docs/we-exchange.md)).
-This operator is for a chosen selection that also carries skills or configuration, or that
+This operator is for a chosen selection that also carries skills or configuration, which
+each body goes on choosing, or that
 needs a signed proposal and its receipt.
 
 Use the receiving operator, not an onboarding renderer, whole-database restore,

@@ -308,6 +308,19 @@ def routes(handler, app, method, data=b''):
         return ('<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link rel="stylesheet" href="/home.css"><title>'+html.escape(title)+' · Daimon Matrix</title><main>'+
             content+'</main>'+script+'</html>').encode()
+    def onward(target,cookies=()):
+        # Browsers apply form-action to every redirect of a form submission and
+        # block a hop to another origin without telling the person. A form is
+        # answered with a page that goes on by itself and shows its link.
+        link=html.escape(target,quote=True)
+        handler.respond(200,page('Continuar','<meta http-equiv="refresh" content="0;url='+link+'"><h1>Seguimos…</h1>'
+            '<p>Si esta página no avanza sola, tocá el enlace.</p><p><a href="'+link+'">Continuar</a></p>'),
+            'text/html; charset=utf-8',cookies=cookies);return True
+    def signin(request,**more):
+        return '/signin?'+urlencode({'request':request,**more}) if request else '/'
+    def claim_form(code,request):
+        return ('<form method="post" action="/access/claim"><input type="hidden" name="code" value="'+html.escape(code,quote=True)+
+            '"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Continuar después de aprobar</button></form>')
     if method=='GET':
         if path in ('/home.css','/access-client.js','/passkeys.js','/login.js','/fonts/space-grotesk-latin.woff2'):
             asset=Path(__file__).parent/'assets'/path.lstrip('/')
@@ -336,7 +349,7 @@ def routes(handler, app, method, data=b''):
             handler.respond(303,b'',cookies=tuple(headers),headers=(('Location',destination),));return True
         if path=='/access':
             grant,proof=app.sessions.request(home=sso.context,origin=sso.origin)
-            body='<h1>Entrá con tu daimon</h1><p>Para identificarte por primera vez o recuperar el acceso, enviá este código a tu propio daimon:</p><p><strong>'+grant['code']+'</strong></p><p>Si tu daimon no está disponible, pasale este código a la persona operadora que ya autorizamos para ayudarte. Mantené esta página abierta: solo este navegador puede completar el ingreso.</p><form method="post" action="/access/claim"><input type="hidden" name="code" value="'+grant['code']+'"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Continuar después de aprobar</button></form>'
+            body='<h1>Entrá con tu daimon</h1><p>Para identificarte por primera vez o recuperar el acceso, enviá este código a tu propio daimon:</p><p><strong>'+grant['code']+'</strong></p><p>Si tu daimon no está disponible, pasale este código a la persona operadora que ya autorizamos para ayudarte. Mantené esta página abierta: solo este navegador puede completar el ingreso.</p>'+claim_form(grant['code'],request)
             handler.respond(200,page('Recuperar acceso',body), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,900),));return True
         if path=='/access/operator-recovery':
             from . import operator_recovery
@@ -359,16 +372,17 @@ def routes(handler, app, method, data=b''):
             if request and actor and (again:=sso.restart(request)):
                 handler.respond(303,b'',headers=(('Location',again),));return True
             if request and actor:
-                action,secret=sso.response(request,token)
-                if passkey_offer(app,actor,token):
+                if one('later')!='1' and passkey_offer(app,actor,token):
                     body=('<h1>Guardá tu huella</h1><p>Así la próxima vez entrás solo, sin códigos ni aprobaciones. '
                         'Sirve la huella, la cara, el patrón o el PIN con que desbloqueás este teléfono.</p>'
                         '<button id="passkey-action" data-mode="register">Guardar mi huella</button>'
                         '<p id="passkey-status" role="status" aria-live="polite"></p>'
-                        '<form id="login-continue" method="post" action="'+html.escape(action,quote=True)+'"><input type="hidden" name="request" value="'+
-                        html.escape(request,quote=True)+'"><input type="hidden" name="response" value="'+secret+'"><button>Ahora no, seguir</button></form>')
+                        '<p><a id="login-continue" href="'+html.escape(signin(request,later='1'),quote=True)+'">Ahora no, seguir</a></p>')
                     handler.respond(200,page('Guardá tu huella',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'),
-                                    'text/html; charset=utf-8',form_action=action);return True
+                                    'text/html; charset=utf-8');return True
+                # Issued only when it is sent: it lasts one minute, and nobody
+                # has to read the page above in that time.
+                action,secret=sso.response(request,token)
                 body='<h1>Volviendo a tu espacio…</h1><form id="login-return" method="post" action="'+html.escape(action,quote=True)+'"><input type="hidden" name="request" value="'+html.escape(request,quote=True)+'"><input type="hidden" name="response" value="'+secret+'"><button>Continuar</button></form>'
                 handler.respond(200,page('Continuar',body,'<script src="/login.js" defer></script>'), 'text/html; charset=utf-8',form_action=action);return True
             continuation='/signin?'+urlencode({'request':request}) if request else '/'
@@ -440,13 +454,19 @@ def routes(handler, app, method, data=b''):
                 ' ya puede tocar «Continuar después de aprobar» en su navegador. El ingreso se completa solo ahí.</p>'),'text/html; charset=utf-8')
             return True
         if path=='/access/claim' and set(values)=={'code','request'}:
-            result,session=app.sessions.claim(home=sso.context,origin=sso.origin,code=values['code'][0],proof=cookie('__Host-home-proof'),current_actor=app.policy.current)
-            destination='/signin?'+urlencode({'request':values['request'][0]}) if values['request'][0] else '/'
-            if session:handler.respond(303,b'',cookies=(set_cookie('__Host-home',session,COOKIE_MAX_AGE),),headers=(('Location',destination),))
-            else:handler.respond(200,page('Esperando aprobación','<h1>Todavía falta la aprobación</h1><p>Volvé atrás y continuá cuando tu daimon haya aprobado el código.</p>'),'text/html; charset=utf-8')
+            code,wanted=values['code'][0],values['request'][0]
+            try:
+                result,session=app.sessions.claim(home=sso.context,origin=sso.origin,code=code,proof=cookie('__Host-home-proof'),current_actor=app.policy.current)
+            except ValueError as exc:
+                if str(exc)!='home_pairing_unavailable':raise
+                handler.respond(403,page('Código vencido','<h1>Ese código ya no sirve</h1><p>Venció o se pidió desde otro navegador.</p><p><a href="'+
+                    html.escape(signin(wanted),quote=True)+'">Seguir con el ingreso</a></p>'),'text/html; charset=utf-8');return True
+            if session:return onward(signin(wanted),(set_cookie('__Host-home',session,COOKIE_MAX_AGE),))
+            handler.respond(200,page('Esperando aprobación','<h1>Todavía falta la aprobación</h1><p>Tu código es <strong>'+html.escape(code)+
+                '</strong>. Cuando tu daimon lo haya aprobado, continuá desde acá.</p>'+claim_form(code,wanted)),'text/html; charset=utf-8')
             return True
         if path in ('/google/link','/google/login') and set(values)<= {'request'}:
             target,proof=sso.google_begin(path.rsplit('/',1)[-1],token,values.get('request',[''])[0] or None)
-            handler.respond(303,b'',cookies=(set_cookie('__Host-google-flow',proof,300),),headers=(('Location',target),));return True
+            return onward(target,(set_cookie('__Host-google-flow',proof,300),))
         raise ValueError('unknown_login_operation')
     return False

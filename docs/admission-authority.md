@@ -96,11 +96,11 @@ python -m clusterctl.onboarding_authority --config CONFIG --revoke-holder HOLDER
 
 It runs beside the service, as root on the host that serves the body, with the
 same preflight and database owner as the other local operations. The key id is
-the `holder_key_id` of the body's `admission-client.json`. The receipt
-says that the enrollment is closed, not that the body has already stopped: a
-renewal confirmed just before may still be in flight, and the body stops when
-its next renewal is refused or its lease ends. It cannot start again; neither a service restart nor a new
-enrollment of the same key brings it back. The receipt is
+the `holder_key_id` of the body's `admission-client.json`. The receipt says
+that the enrollment is closed, not that the body has already stopped: a renewal
+confirmed just before may still be in flight, and the body stops when its next
+renewal is refused or its lease ends. It cannot start again; neither a service
+restart nor a new enrollment of the same key brings it back. The receipt is
 `cluster-admission-holder-revocation/v1`. Repeating the command answers
 `already_revoked: true`; a key that was never enrolled here answers
 `holder-not-enrolled` and changes nothing.
@@ -109,13 +109,14 @@ Revoking an enrollment is hosting admission, not identity: which bodies a being
 has is what its root holders sign. Retiring a body therefore takes two steps,
 the signed retirement and this revocation. `apply_retirement_to_runtime_bundle`
 refuses the retired body's own bundle, so signing alone does not stop it. The
-body does the second step itself when it proves its own retirement: in its first
-exchange a sibling hands it the signed history, and its parent sends
+body does the second step itself when it proves its own retirement: in its
+first exchange a sibling hands it the signed history, and its parent sends
 `revoke-own-holder`. That request names no target. It is signed by the holder
 key, bound to this authority and session, and closes only the enrollment of the
-key that signed it. The command above is for the host that gets there first. Only siblings that already applied the signed
-retirement refuse the body and hand it over; a retired body that reaches none
-of them keeps running on its own admission.
+key that signed it. The command above is for the host that gets there first.
+Only siblings that already applied the signed retirement refuse the body and
+hand it over; a retired body that reaches none of them keeps running on its own
+admission.
 
 ## A host that admits its own bodies
 

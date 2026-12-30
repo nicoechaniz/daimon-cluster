@@ -1788,14 +1788,18 @@ class ProductionFenceStore:
 
         self._mutate(mutation)
 
-    def revoke_holder_key(self, key_id: str) -> None:
+    def revoke_holder_key(self, key_id: str) -> dict[str, Any]:
         def mutation(connection: sqlite3.Connection) -> dict[str, Any]:
             timestamp = self._trusted_time(connection)
             holder = connection.execute(
                 "SELECT public_key,state FROM holder_keys WHERE key_id=?", (key_id,)
             ).fetchone()
-            if holder is None or holder["state"] == "revoked":
-                raise FenceNotFound("holder key is absent or already revoked")
+            if holder is None:
+                raise FenceNotFound("holder key is absent")
+            if holder["state"] == "revoked":
+                # Nothing left to do: a repeated request after a lost answer
+                # is told apart from a key that was never enrolled here.
+                return {"revoked": True, "already_revoked": True, "retired_positions": 0}
             rows = connection.execute(
                 "SELECT * FROM positions WHERE current_json IS NOT NULL "
                 "AND json_extract(current_json,'$.holder_key_id')=?",
@@ -1831,9 +1835,9 @@ class ProductionFenceStore:
             ).rowcount
             if changed != 1:
                 raise FenceNotFound("holder key is absent or already revoked")
-            return {"revoked": True, "retired_positions": retired}
+            return {"revoked": True, "already_revoked": False, "retired_positions": retired}
 
-        self._mutate(mutation)
+        return self._mutate(mutation)
 
     def support_status(self) -> dict[str, Any]:
         try:

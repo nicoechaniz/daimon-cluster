@@ -108,6 +108,33 @@ def test_a_chain_received_while_serving_stops_the_body_gracefully(tmp_path, monk
     assert process.stopped.is_set() and bool(finished) == (state == 'retired')
 
 
+@pytest.mark.parametrize('left_before', [False, True])
+@pytest.mark.parametrize('state,expected', [('update', rebirth_renewal.RENEWAL_RESTART_EXIT), ('retired', 0)])
+def test_a_chain_received_during_the_startup_is_not_missed(tmp_path, monkeypatch, state, expected, left_before):
+    process = _Process(code=0)
+    _launch(monkeypatch, process, {'runtime_root': tmp_path, 'state': tmp_path / 's.json',
+                                   'source': {}, 'authority': 'failed' if left_before else 'none'})
+    pending = tmp_path / authority_update.PENDING
+    if left_before:
+        pending.write_text('{}')
+
+    def launch(*_args, **_options):
+        # The runtime already serves, and retains the chain, before launch returns.
+        replacement = tmp_path / 'new'
+        replacement.write_text('{"received":1}')
+        os.replace(replacement, pending)
+        return process, {'ok': True}
+
+    monkeypatch.setattr(rebirth_host, 'launch_rebirth_host', launch)
+    # Only the comparison made at once can see it: the next one never comes.
+    monkeypatch.setattr(authority_update.Watch.__init__, '__kwdefaults__', {'interval_s': 3600})
+    monkeypatch.setattr(authority_update, 'status', lambda source: state)
+    finished = []
+    monkeypatch.setattr(authority_update, 'finish_retirement', lambda *a: finished.append(a) or 0)
+    assert rebirth_renewal.main(ARGS) == expected
+    assert process.stopped.is_set() and bool(finished) == (state == 'retired')
+
+
 def test_a_file_left_by_a_failed_attempt_does_not_restart_the_body(tmp_path):
     (tmp_path / authority_update.PENDING).write_text('{}')
     changed = threading.Event()

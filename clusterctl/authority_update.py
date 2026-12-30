@@ -169,8 +169,10 @@ def finish_retirement(state_dir: Path, embodiment_id: str, runtime_root: Path, c
 class Watch:
     """Ask for a graceful stop once when the runtime retains a new chain.
 
-    Only a file that appears or changes after the start counts, so one that a
-    failed attempt left behind never turns into a restart loop.
+    Create it before the runtime starts and start it once the parent can stop the
+    runtime: a chain received during the startup then counts, and is seen at once.
+    A file that was already there, left by a failed attempt, never turns into a
+    restart loop.
     """
 
     def __init__(self, runtime_root: Path, on_change: Callable[[], None], *,
@@ -196,12 +198,13 @@ class Watch:
         self._stop.set()
 
     def _run(self) -> None:
-        while not self._stop.wait(self.interval_s):
+        while not self._stop.is_set():
             current = self._identity()
             if current is not None and current != self.seen:
                 log({'state': 'stop-requested'})
                 self.on_change()
                 return
+            self._stop.wait(self.interval_s)
 
 
 __all__ = ['Watch', 'finish_retirement', 'leave_notice', 'notice_path', 'revoke_own_enrollment',

@@ -516,6 +516,16 @@ def main(argv: list[str] | None = None) -> int:
         os.close(args.password_fd)
         return authority_update.finish_retirement(args.state_dir, args.embodiment_id,
                                                   context['runtime_root'], args.admission_client_config)
+    process: Any = None
+    authority_changed = threading.Event()
+
+    def changed() -> None:
+        authority_changed.set()
+        rebirth_host.request_rebirth_host_shutdown(process)
+
+    # Taken before the runtime can receive anything; started once it can be stopped.
+    watch = (authority_update.Watch(context['runtime_root'], changed)
+             if context is not None and context.get('authority', 'unsupported') != 'unsupported' else None)
     try:
         process, result = rebirth_host.launch_rebirth_host(
             args.state_dir, args.embodiment_id, args.password_fd, **options)
@@ -528,12 +538,6 @@ def main(argv: list[str] | None = None) -> int:
             renewal_due.set()
             rebirth_host.request_rebirth_host_shutdown(process)
 
-        authority_changed = threading.Event()
-
-        def changed() -> None:
-            authority_changed.set()
-            rebirth_host.request_rebirth_host_shutdown(process)
-
         def stop(_number: int, _frame: object) -> None:
             rebirth_host.request_rebirth_host_shutdown(process)
 
@@ -542,8 +546,6 @@ def main(argv: list[str] | None = None) -> int:
         monitor = (profile_renewal.Monitor(context['runtime_root'], context['state'], due,
                                            supported=lambda: True)
                    if context is not None else None)
-        watch = (authority_update.Watch(context['runtime_root'], changed)
-                 if context is not None and context.get('authority', 'unsupported') != 'unsupported' else None)
         if monitor is not None:
             monitor.start()
         if watch is not None:

@@ -114,3 +114,27 @@ Do not start the restored Telegram bot, Matrix delivery, native goals or models.
 A verified one-DB sample does not establish the whole-body recovery contract.
 Publication, repository initialization, consistent capture, offhost delivery and
 restore acceptance remain separate observed outcomes in the owning resource record.
+
+## Phones that follow a restored body
+
+The native app keeps its own copy of the conversations it follows. After a body
+goes back to a copy of its conversation store, in a recovery or in the rollback
+of an update, that copy no longer matches. For every phone that follows it, in
+this order:
+
+1. before restoring, save every draft, pending message and attachment outside
+   the app and outside the store that goes back, keeping which is a draft and
+   which is pending. Sending them to that same body is not a substitute: the
+   older copy does not hold what arrived after it, and the app drops a draft
+   once it sees it in the history;
+2. restore the store;
+3. clear the app's data on the phone, which deletes what was left there;
+4. connect the phone again; and
+5. keep drafts as drafts. Check pending messages against restored history and any
+   available receipts or effects. Do not resend confirmed items. Keep uncertain
+   ones for the person to decide; absence from the restored copy alone does not
+   prove non-delivery. Send only what the person still wants sent, with its
+   intended attachments.
+
+Tell the person before restoring, while they can still do the first step. A
+rollback that changes only the software and keeps the store does not need this.

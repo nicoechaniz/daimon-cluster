@@ -564,7 +564,7 @@ def launch_rebirth_host(
     journal = OperationJournal(state)
     target = f"rebirth-start:{embodiment_id}:{identity['activation_id']}"
     try:
-        with acquire(state, embodiment_id, "rebirth-start"):
+        with acquire(state, embodiment_id, "rebirth-start", ends_with_process=True):
             intent = {
                 "schema": "dm.cluster.rebirth-host-intent/v1",
                 "activation_id": identity["activation_id"],

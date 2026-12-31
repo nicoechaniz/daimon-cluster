@@ -162,7 +162,8 @@ def _switch(tmp_path, monkeypatch, prior, successor, *, predecessor=None):
 def _holder():
     application = _application()
     application['mailbox'] = {'address': 'sample@host-a', 'store': 'mailbox.sqlite',
-                              'listen': {'host': 'intake.example', 'port': 8740}, 'sequence_floor': 10}
+                              'listen': {'host': 'intake.example', 'port': 8740}, 'sequence_floor': 10,
+                              'routes': [{'address': 'other@host-b', 'endpoint': 'http://127.0.0.1:1/intake'}]}
     return application
 
 
@@ -172,7 +173,10 @@ def test_role_switch_repins_the_selector_and_recovers(tmp_path, monkeypatch):
     import uuid
     prior = _holder()
     successor = copy.deepcopy(prior)
-    successor['mailbox'].update(listen={'host': '127.0.0.1', 'port': 8746}, sequence_floor=500)
+    # The being gained an address on another host, and a peer's endpoint moved.
+    successor['mailbox'].update(listen={'host': '127.0.0.1', 'port': 8746}, sequence_floor=500, routes=[
+        {'address': 'other@host-b', 'endpoint': 'http://127.0.0.1:2/intake'},
+        {'address': 'sample@host-c', 'endpoint': 'http://127.0.0.1:3/intake'}])
     expected = _switch(tmp_path, monkeypatch, prior, successor)
     operation_id = str(uuid.uuid4())
     result = onboarding_peer.select_switched_tribe_application(
@@ -186,8 +190,9 @@ def test_role_switch_repins_the_selector_and_recovers(tmp_path, monkeypatch):
         object(), tmp_path, operation_id=operation_id, expected_selection_sha256=expected) == result
 
 
-@pytest.mark.parametrize('change', ['address', 'store', 'membership', 'predecessor', 'old-schema'])
-def test_role_switch_refuses_anything_but_the_listener(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize('change', ['address', 'store', 'membership', 'predecessor', 'old-schema',
+                                    'dropped-route', 'repeated-route'])
+def test_role_switch_refuses_anything_else(tmp_path, monkeypatch, change):
     import copy
     import uuid
     prior = _holder()
@@ -202,6 +207,10 @@ def test_role_switch_refuses_anything_but_the_listener(tmp_path, monkeypatch, ch
         successor['membership'] = {'changed': True}
     elif change == 'predecessor':
         predecessor = 'f' * 64
+    elif change == 'dropped-route':
+        successor['mailbox']['routes'] = [dict(successor['mailbox']['routes'][0], address='sample@host-c')]
+    elif change == 'repeated-route':
+        successor['mailbox']['routes'] *= 2
     else:
         successor['schema'] = 'dm.messaging.application/v3'
     expected = _switch(tmp_path, monkeypatch, prior, successor, predecessor=predecessor)

@@ -436,8 +436,8 @@ def select_switched_tribe_application(hosted, group_root: Path, *, operation_id:
 
     Matrix `configure_group_mailbox` on a v4 tribe application publishes one
     signed successor that differs from the selected application only in its
-    mailbox `listen`, `sequence_floor` or `echo` (specs/tribe-membership.md
-    §6.3). Run under the runtime writer with the unit stopped, after that
+    mailbox `listen`, `sequence_floor` or `echo`, or in `routes` that keep every
+    address routed before (specs/tribe-membership.md §6.3). Run under the runtime writer with the unit stopped, after that
     switch. The previous v3 selector is authenticated within its history and
     must pin exactly the successor's retained predecessor; everything else in
     the selector is kept. A retained exact operation recovers a lost reply.
@@ -477,7 +477,8 @@ def select_switched_tribe_application(hosted, group_root: Path, *, operation_id:
         application, metadata = read_publication(hosted, group_root / 'application')
         publication = read_document(group_root / 'application' / 'publication.json')
         prior = read_document(Path(metadata) / 'predecessor.json')
-        switchable = {'listen', 'sequence_floor', 'echo'}
+        switchable = {'listen', 'sequence_floor', 'echo', 'routes'}
+        routed = [row['address'] for row in application['mailbox'].get('routes', [])]
         if (application.get('schema') != TRIBE_APPLICATION_SCHEMA
                 or publication['body']['predecessor_sha256'] != previous['application_sha256']
                 or digest(prior) != previous['application_sha256']
@@ -485,7 +486,9 @@ def select_switched_tribe_application(hosted, group_root: Path, *, operation_id:
                     != {k: v for k, v in prior.items() if k != 'mailbox'}
                 or any(application['mailbox'].get(key) != prior['mailbox'].get(key)
                        for key in set(application['mailbox']) | set(prior['mailbox'])
-                       if key not in switchable)):
+                       if key not in switchable)
+                or len(set(routed)) != len(routed)
+                or not {row['address'] for row in prior['mailbox'].get('routes', [])} <= set(routed)):
             raise OnboardingError('onboarding_tribe_role_switch_required')
         document = dict(previous, application_sha256=digest(application))
         if retained is None:

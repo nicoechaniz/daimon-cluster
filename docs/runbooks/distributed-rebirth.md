@@ -220,7 +220,8 @@ clusterctl --state-dir TARGET_STATE rebirth-target-admit \
 ### A predecessor that does not answer
 
 The holders' signatures make the enrollment valid, not the acknowledgements. When
-an active predecessor cannot be reached, name it; the others acknowledge as usual:
+an active predecessor cannot be reached, name it; the others acknowledge as usual. The
+owner decided on 2026-12-31 that such a body may confirm when it returns:
 
 ```sh
 clusterctl --state-dir TARGET_STATE rebirth-target-admit \
@@ -243,9 +244,11 @@ clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
 ```
 
 If every predecessor was named absent, no body holds the enrollment yet and none can
-hand it over: the new one and those that return refuse each other. The command says
-`awaiting-distribution` until one has confirmed it. Apply the rollout on the first that returns,
-as in phase 4; the others then receive it from that one. The target keeps the rollout:
+hand it over: the new one and those that return refuse each other. The admission says
+`awaiting-distribution` at once, and `rebirth-target-confirmations` repeats it until one
+has confirmed. Keep the rollout and apply it on the first that returns, as in phase 4;
+the others then receive it from that one. Where the bodies exchange daily, the age notice
+of that exchange covers a forgotten one. The target also keeps the rollout:
 
 ```sh
 clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \

@@ -646,6 +646,12 @@ def run(argv=None, adapter=None) -> int:
                 if args.json
                 else f"{result['admission_id']} admitted"
             )
+            if not result["acknowledgements"]:
+                print(
+                    "awaiting-distribution: no active participant has this enrollment;"
+                    " apply the rollout on the first that returns",
+                    file=sys.stderr,
+                )
             return EXIT_OK
 
         if args.command == "rebirth-target-confirmations":

@@ -51,11 +51,11 @@ hace falta para copiar; el archivo también sirve si lo tenés en otro lado.
 
    Ahora copiá estas cinco juntas de esta hoja, pegalas y apretá Enter:
 
-    d=$(mktemp -d -p .) &&
+    [ ! -e abierta ] && d=$(mktemp -d -p .) &&
     gpg --no-symkey-cache -o $d/a.tar -d @ARCHIVO@ &&
     tar -xf $d/a.tar -C $d &&
     mv -T $d/abierta abierta &&
-    rm -r $d && echo ABIERTO BIEN || echo NO SE ABRIO
+    echo ABIERTO BIEN || echo NO SE ABRIO; rm -rf "$d"
 
    Aparece un recuadro que pide la contraseña del archivo. Si no aparece, no la
    escribas: quedaría a la vista. Apretá Ctrl+C, escribí
@@ -63,8 +63,8 @@ hace falta para copiar; el archivo también sirve si lo tenés en otro lado.
    Tiene que terminar con ABIERTO BIEN. Entonces queda una carpeta nueva,
    "abierta". Las llaves de adentro siguen cerradas con la misma contraseña.
    Si dice NO SE ABRIO, no sigas: la contraseña no es esa o el archivo está
-   dañado. Si lo que dice es que "abierta" ya existe, es de otra vez: cambiale
-   el nombre a esa y volvé a pegar las cinco líneas.
+   dañado. Si no llegó a pedir la contraseña, ya había una carpeta "abierta" de
+   otra vez: cambiale el nombre a esa y volvé a pegar las cinco líneas.
    Si dice que no existe gpg, instalá el paquete gnupg.
 4. Escribí:
 

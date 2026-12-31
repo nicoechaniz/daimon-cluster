@@ -32,6 +32,7 @@ from .rebirth import (
     _owner_directory,
     _read_json,
     _sha,
+    package_sources,
 )
 
 ROLLOUT_SCHEMA: Final = "dm.cluster.distributed-rebirth-rollout/v1"
@@ -638,10 +639,7 @@ def install_distributed_target(
     rollout = _load_rollout(rollout_value)
     if create_rollout_bundle(package) != rollout:
         raise DistributedRebirthError("distributed_target_package_mismatch")
-    runtime_source = _owner_directory(package / "runtime")
-    host_clients = _owner_directory(runtime_source / "host-clients")
-    client_source = _owner_directory(host_clients / "status")
-    curator_client_source = _owner_directory(host_clients / "curator")
+    runtime_source, client_source, curator_client_source = package_sources(package)
     target = rollout["target"]
     embodiment_id = target["embodiment_id"]
     journal_target = f"rebirth:{target['being_ref']}:{rollout['activation_id']}"

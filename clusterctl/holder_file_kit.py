@@ -25,6 +25,8 @@ from . import holder_file
 FAILED: Final = ("No se pudo. Puede ser que hayan pasado más de 24 horas o que se haya mezclado con un intento "
                  "anterior: empezá de nuevo desde el paso 1.")
 DAMAGED: Final = "El cuerpo de {} está incompleto o dañado. No cambié nada: pedí ayuda antes de seguir."
+CLIENT: Final = {"client.json", "capability.key"}
+PACKAGE: Final = ({"runtime.json", "custody.json", "transport-custody.json", "client.json", "client.key"}, CLIENT, CLIENT)
 HOST: Final = Path("/etc/holder-file/host.json")
 OWN: Final = Path("/root/cuerpo-nuevo")
 TTL: Final = "86400"
@@ -374,11 +376,15 @@ class Kit:
 
     def activar(self, _arguments: argparse.Namespace) -> None:
         """On the new computer: turn the signature into the body's package."""
+        from daimon_matrix.operator_rebirth import ACTIVATION_SCHEMA, RECOVERY_ACTIVATION_SCHEMA
         mode = json.loads(self.paper("tramite.json").read_bytes())
+        signed = json.loads(self.paper("activation.json").read_bytes())["schema"]
+        if signed != (RECOVERY_ACTIVATION_SCHEMA if mode["recuperacion"] else ACTIVATION_SCHEMA):
+            raise KitError("La carpeta tramite mezcla papeles de un alta y de una recuperación. No cambié nada: empezá "
+                           "de nuevo desde el paso 1.")
         package = self.own / "paquete"
         if os.path.lexists(package):
-            self.same_operation(package)
-            print("El cuerpo nuevo ya estaba hecho, con este mismo trámite: no lo toco.")
+            print("El cuerpo nuevo ya estaba hecho. No lo toco: compruebo que esté entero y que sea de este trámite.")
         else:
             try:
                 password = (self.own / "clave").read_bytes()
@@ -388,36 +394,36 @@ class Kit:
                       "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
                       "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
                       "--output", package, password=password)
-        if not mode["recuperacion"]:
-            from .distributed_rebirth import DistributedRebirthError, create_rollout_bundle
-            try:
-                rollout = create_rollout_bundle(package)
-            except DistributedRebirthError as error:
-                raise KitError(DAMAGED.format(package)) from error
+        rollout = self.checked(package, mode["recuperacion"])
+        if rollout is not None:
             self.publish(self.document("rollout.json", rollout))
         print(f"Paso 4 listo. El cuerpo nuevo quedó en {self.own}. Falta encenderlo: seguí la hoja.")
         if mode["recuperacion"]:
             print("También falta repartir las llaves raíz nuevas y hacer otro archivo de llaves: está en la hoja.")
 
-
-    def same_operation(self, package: Path) -> None:
-        """The package of an earlier try serves only when it is whole and came from these papers."""
-        from daimon_matrix.canonical import canonical_bytes
+    def checked(self, package: Path, recovery: bool) -> dict[str, Any] | None:
+        """The package is what the installers accept and came from these papers. Its rollout, for an enrollment."""
+        from .distributed_rebirth import create_rollout_bundle
+        from .rebirth import _directory_manifest, _read_json, _sha, package_sources
         papers = {name: json.loads(self.paper(name).read_bytes()) for name in ("request.json", "activation.json")}
         try:
-            mine = {name: json.loads((package / name).read_bytes()) for name in papers}
-            receipt = json.loads((package / "receipt.json").read_bytes())
-            runtime = json.loads((package / "runtime/runtime.json").read_bytes())
-            whole = (receipt["request_id"] == mine["request.json"]["request_id"]
+            mine = {name: _read_json(package / name) for name in papers}
+            receipt, profile = _read_json(package / "receipt.json"), _read_json(package / "target-profile.json")
+            sources = [set(_directory_manifest(path)) for path in package_sources(package)]
+            whole = (all(needed <= found for needed, found in zip(PACKAGE, sources, strict=True))
+                     and profile["schema"] == "dm.operator.rebirth-target-profile/v1"
+                     and receipt["request_id"] == mine["request.json"]["request_id"]
                      and receipt["activation_id"] == mine["activation.json"]["activation_id"]
-                     and receipt["runtime_sha256"] == hashlib.sha256(canonical_bytes(runtime)).hexdigest())
-        except (OSError, ValueError, KeyError, TypeError) as error:
+                     and receipt["runtime_sha256"] == _sha(_read_json(package / "runtime/runtime.json")))
+            rollout = create_rollout_bundle(package) if whole and not recovery and mine == papers else None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
             raise KitError(DAMAGED.format(package)) from error
         if not whole:
             raise KitError(DAMAGED.format(package))
         if mine != papers:
             raise KitError(f"En {package} hay un cuerpo de otro trámite. No cambié nada: fijate si trajiste la carpeta "
                            "tramite correcta. Si querés hacer otro cuerpo, empezá de nuevo desde el paso 1.")
+        return rollout
 
 
 def main(argv: list[str] | None = None) -> int:

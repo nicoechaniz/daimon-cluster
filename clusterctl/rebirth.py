@@ -230,6 +230,18 @@ def _install_directory(source: Path, target: Path) -> dict[str, str]:
     return expected
 
 
+def package_sources(package: Path) -> tuple[Path, Path, Path]:
+    """The runtime, status client and curator client that every installer copies."""
+
+    runtime = _owner_directory(package / "runtime")
+    host_clients = _owner_directory(runtime / "host-clients")
+    return (
+        runtime,
+        _owner_directory(host_clients / "status"),
+        _owner_directory(host_clients / "curator"),
+    )
+
+
 def _existing_result(
     journal: OperationJournal,
     idempotency_key: str,
@@ -267,10 +279,7 @@ def install_rebirth_package(
 
     state = _owner_directory(Path(state_dir), create=True)
     package = _owner_directory(Path(package_dir))
-    runtime_source = _owner_directory(package / "runtime")
-    host_clients = _owner_directory(runtime_source / "host-clients")
-    client_source = _owner_directory(host_clients / "status")
-    curator_client_source = _owner_directory(host_clients / "curator")
+    runtime_source, client_source, curator_client_source = package_sources(package)
     receipt = _read_json(package / "receipt.json")
     request = _read_json(package / "request.json")
     activation = _read_json(package / "activation.json")

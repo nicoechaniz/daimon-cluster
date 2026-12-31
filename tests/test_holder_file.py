@@ -379,18 +379,20 @@ def test_every_language_has_every_message():
     ('cat good.tar >"$3"; exit 2', False, False),  # everything came out, and then it failed
     ('head -c 700 good.tar >"$3"', False, False),
     ('cat good.tar >"$3"', True, False),
+    ('cat good.tar >"$3"', None, False),  # an empty one is also somebody's
 ])
 def test_the_lines_of_the_sheet_open_only_after_a_good_decryption(tmp_path, gpg, old, opens):
     import re
     import subprocess
     sheet = (Path(W.__file__).parent / "holder_file_kit/LEEME.txt").read_text()
-    lines = re.search(r"^    d=\$\(mktemp.*?NO SE ABRIO$", sheet, re.M | re.S)[0]
+    lines = re.search(r'^    \[ ! -e abierta.*?rm -rf "\$d"$', sheet, re.M | re.S)[0]
     with W.tarfile.open(tmp_path / "good.tar", "w") as tar:
         info = W.tarfile.TarInfo("abierta/llave.sh")
         info.size = 2000
         tar.addfile(info, io.BytesIO(b"n" * 2000))
-    if old:
+    if old is not False:
         (tmp_path / "abierta").mkdir()
+    if old:
         (tmp_path / "abierta/old").write_text("old")
     stub = tmp_path / "bin/gpg"
     stub.parent.mkdir()
@@ -401,6 +403,7 @@ def test_the_lines_of_the_sheet_open_only_after_a_good_decryption(tmp_path, gpg,
     assert done.stdout.split("\n")[-2] == ("ABIERTO BIEN" if opens else "NO SE ABRIO")
     found = sorted(x.name for x in (tmp_path / "abierta").glob("*"))
     assert found == (["llave.sh"] if opens else ["old"] if old else [])
+    assert (tmp_path / "abierta").exists() == (opens or old is not False) and not list(tmp_path.glob("tmp.*"))
 
 
 @pytest.fixture
@@ -449,24 +452,27 @@ def test_the_papers_are_written_as_the_person_who_ran_sudo(kit, monkeypatch):
         K.as_person(lambda: (kit.work / "none/x").write_text(""))
 
 
-def test_a_cut_after_the_activation_only_publishes_what_is_missing(kit, monkeypatch):
-    from clusterctl import distributed_rebirth, holder_file_kit as K
-    kit.new_papers()
-    kit.publish(kit.document("tramite.json", {"recuperacion": False}), kit.document("base-runtime.json", {}),
-                kit.document("request.json", {"request_id": "r"}), kit.document("activation.json", {"activation_id": "a"}))
-    (kit.own / "clave").write_text("x")
+@pytest.fixture
+def activated(kit, tmp_path, monkeypatch):
+    """A real enrollment, with its package lost to a cut before the rollout was published."""
+    import shutil
+
+    from tests.test_rebirth import _ceremony
+    ceremony = tmp_path / "ceremony"
+    ceremony.mkdir(mode=0o700)
+    made = _ceremony(ceremony, provision_visibility=False)["package"]
     package, steps = kit.own / "paquete", []
 
     def step(command, *_arguments, password=None):
         steps.append(command)
-        (package / "runtime").mkdir(parents=True)
-        for name in ("request.json", "activation.json"):
-            (package / name).write_bytes((kit.papers / name).read_bytes())
-        (package / "runtime/runtime.json").write_text("{}")
-        (package / "receipt.json").write_text(json.dumps(
-            {"request_id": "r", "activation_id": "a", "runtime_sha256": K.hashlib.sha256(b"{}").hexdigest()}))
+        shutil.copytree(made, package)
     monkeypatch.setattr(kit, "step", step)
-    monkeypatch.setattr(distributed_rebirth, "create_rollout_bundle", lambda _package: {"rollout": 1})
+    kit.own.chmod(0o700)
+    (kit.own / "clave").write_text("x")
+    kit.new_papers()
+    kit.publish(kit.document("tramite.json", {"recuperacion": False}), kit.document("base-runtime.json", {}),
+                made / "request.json", made / "activation.json")
+    from clusterctl import holder_file_kit as K
     put = K.put
 
     def fail(*_arguments):
@@ -474,17 +480,46 @@ def test_a_cut_after_the_activation_only_publishes_what_is_missing(kit, monkeypa
     monkeypatch.setattr(K, "put", fail)
     with pytest.raises(OSError):
         kit.activar(None)
-    assert package.exists() and not (kit.papers / "rollout.json").exists()
     monkeypatch.setattr(K, "put", put)
+    assert package.exists() and not (kit.papers / "rollout.json").exists() and steps == ["activate"]
+    yield package
+    assert steps == ["activate"]  # never repeated
+
+
+def test_a_cut_after_the_activation_only_publishes_what_is_missing(kit, activated, tmp_path):
+    import uuid
+
+    from clusterctl.distributed_rebirth import create_rollout_bundle, install_distributed_target
     for _ in range(2):
         kit.activar(None)
-        assert (kit.papers / "rollout.json").read_text() == '{"rollout":1}'
-    assert steps == ["activate"] and len(list(kit.papers.iterdir())) == 5
-    (kit.papers / "rollout.json").unlink()
-    (kit.papers / "activation.json").write_text('{"activation_id":"other"}')
-    with pytest.raises(K.KitError, match="otro trámite"):
-        kit.activar(None)
-    (package / "receipt.json").unlink()
+        assert json.loads((kit.papers / "rollout.json").read_text()) == create_rollout_bundle(activated)
+    assert len(list(kit.papers.iterdir())) == 5
+    (tmp_path / "state").mkdir(mode=0o700)
+    assert install_distributed_target(tmp_path / "state", activated, json.loads((kit.papers / "rollout.json").read_text()),
+                                      idempotency_key=str(uuid.uuid4()))["embodiment_id"]
+
+
+@pytest.mark.parametrize("lost", ["runtime/host-clients", "runtime/host-clients/curator/capability.key",
+                                  "runtime/custody.json", "target-profile.json", "receipt.json"])
+def test_a_package_that_no_installer_accepts_is_not_declared_done(kit, activated, tmp_path, capsys, lost):
+    from clusterctl import holder_file_kit as K
+    (activated / lost).rename(tmp_path / "lost")
     with pytest.raises(K.KitError, match="incompleto"):
         kit.activar(None)
-    assert not (kit.papers / "rollout.json").exists()
+    assert not (kit.papers / "rollout.json").exists() and "Paso 4 listo" not in capsys.readouterr().out
+    (tmp_path / "lost").rename(activated / lost)
+    kit.activar(None)
+    assert (kit.papers / "rollout.json").exists()
+
+
+@pytest.mark.parametrize(("name", "value", "reason"), [
+    ("tramite.json", {"recuperacion": True}, "mezcla"),
+    ("request.json", {"request_id": "other"}, "otro trámite"),
+])
+def test_mixed_papers_do_not_change_the_handoff(kit, activated, capsys, name, value, reason):
+    from clusterctl import holder_file_kit as K
+    (kit.papers / name).write_text(json.dumps(value))
+    with pytest.raises(K.KitError, match=reason):
+        kit.activar(None)
+    said = capsys.readouterr().out
+    assert not (kit.papers / "rollout.json").exists() and "listo" not in said and "raíz" not in said

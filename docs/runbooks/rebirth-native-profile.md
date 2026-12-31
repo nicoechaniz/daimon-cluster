@@ -165,3 +165,24 @@ automatic renewal replaced, then loads the runtime with it exactly as the start
 does. Any other mismatch is logged as `unrelated` and left for the start to
 refuse. The parent must ship `renewal_visibility.py` beside
 `rebirth_renewal.py`.
+
+## What the being says about its bodies
+
+A body that was away learns from a sibling's refusal which bodies its being has
+now (Matrix, *A body that was away*). The runtime verifies the signed chain and
+retains it; this same parent acts on it (`clusterctl/authority_update.py`, which
+must ship beside `rebirth_renewal.py`). While the body serves, it watches for
+that one local file and asks for the ordinary graceful stop. Then, before
+admission:
+
+- **Still a body of the being:** it runs the SDK's `apply-authority-update`,
+  re-attests the visibility installation and starts. The process exits 75, so
+  `Restart=on-failure` brings it back within seconds.
+- **Retired by the holders:** it revokes its own enrollment, writes one notice in
+  `<state-dir>/authority-notices/<runtime>.json` (`embodiment_retired`, no
+  text: each surface words it) and exits 0. Every later start ends the same way
+  before admission. Its files stay. If admission cannot be reached it exits 1 and
+  the service manager tries again; the runtime does not start in the meantime.
+- **Chain not applicable:** nothing changes, it is logged, and the body starts.
+
+An SDK without the command is `unsupported` and the body works as before.

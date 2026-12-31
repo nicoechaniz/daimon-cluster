@@ -318,12 +318,12 @@ def test_profile_selection_is_exclusive(argv):
         rebirth_renewal.main(argv)
 
 
-def _renewal_tree(tmp_path, monkeypatch, *, previous, current, installed):
+def _renewal_tree(tmp_path, monkeypatch, *, previous, current, installed, prefix='.profile-renewal-'):
     monkeypatch.setattr(renewal_visibility, 'digest', lambda value: value['id'])
     root = tmp_path / 'state' / 'rt'
     root.mkdir(parents=True)
     (root / 'runtime.json').write_text(json.dumps({'id': current}))
-    transaction = tmp_path / 'state' / ('.rt' + renewal_visibility.RENEWAL_PREFIX + '1796600000000-0a0b0c0d')
+    transaction = tmp_path / 'state' / ('.rt' + prefix + '1796600000000-0a0b0c0d')
     (transaction / 'checkpoint').mkdir(parents=True)
     (transaction / 'checkpoint' / 'runtime.json').write_text(json.dumps({'id': previous}))
     (transaction / 'published.json').write_text('{}')
@@ -348,8 +348,10 @@ def test_visibility_helper_refuses_a_mismatch_no_renewal_explains(tmp_path, monk
     assert json.loads(capsys.readouterr().out)['state'] == 'unrelated'
 
 
-def test_visibility_helper_traces_the_installation_to_a_published_renewal(tmp_path, monkeypatch):
-    root, installation, fd = _renewal_tree(tmp_path, monkeypatch, previous='a', current='b', installed='a')
+@pytest.mark.parametrize('prefix', ['.profile-renewal-', '.authority-update-'])
+def test_visibility_helper_traces_the_installation_to_a_published_change(tmp_path, monkeypatch, prefix):
+    root, installation, fd = _renewal_tree(tmp_path, monkeypatch, previous='a', current='b', installed='a',
+                                           prefix=prefix)
     os.close(fd)
     assert renewal_visibility.renewed_from(root, 'a')
     assert not renewal_visibility.renewed_from(root, 'b')
@@ -421,6 +423,7 @@ def test_prestart_reinstalls_host_clients_after_renewal(tmp_path, monkeypatch, c
         tmp_path, installed={'status': 'old-status'}, renewed={'status': 'new-status'})
     order = []
     monkeypatch.setattr(rebirth_renewal, 'sdk_supported', lambda source: True)
+    monkeypatch.setattr(rebirth_renewal.authority_update, 'settle', lambda source: 'none')
     monkeypatch.setattr(rebirth_renewal, 'sdk_renewal', lambda source: None)
     monkeypatch.setattr(rebirth_renewal, 'reconcile_visibility', lambda source: {'state': 'current'})
     monkeypatch.setattr(profile_renewal, 'maintain',

@@ -1489,6 +1489,19 @@ class ProductionFenceStore:
             if "connection" in locals():
                 connection.close()
 
+    def holder_public_key(self, key_id: Any) -> str | None:
+        """The enrolled public key of one holder in any state, or None."""
+        if not isinstance(key_id, str) or not key_id:
+            return None
+        connection = self._read_connection()
+        try:
+            row = connection.execute(
+                "SELECT public_key FROM holder_keys WHERE key_id=?", (key_id,)
+            ).fetchone()
+            return None if row is None else str(row["public_key"])
+        finally:
+            connection.close()
+
     def holder_binding(self, key_id: str) -> dict[str, Any]:
         if not isinstance(key_id, str) or not key_id:
             raise FenceError("holder key id is invalid")

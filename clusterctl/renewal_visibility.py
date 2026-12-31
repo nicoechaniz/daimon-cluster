@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 SCHEMA = 'cluster-renewal-visibility/v1'
-RENEWAL_PREFIX = '.profile-renewal-'
+RENEWAL_PREFIXES = ('.profile-renewal-', '.authority-update-')
 MAX_DOCUMENT = 4 * 1024 * 1024
 UNRELATED_EXIT = 3
 
@@ -40,8 +40,8 @@ def digest(value):
 
 
 def renewed_from(root, installed_sha256):
-    """The installation names the bundle a published automatic renewal replaced."""
-    prefix = '.' + root.name + RENEWAL_PREFIX
+    """The installation names the bundle a published automatic change replaced."""
+    prefix = tuple('.' + root.name + item for item in RENEWAL_PREFIXES)
     for entry in sorted(root.parent.iterdir(), key=lambda item: item.name, reverse=True):
         if not entry.name.startswith(prefix) or entry.is_symlink() or not entry.is_dir():
             continue

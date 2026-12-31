@@ -67,6 +67,7 @@ SOURCE_SCHEMA = 'cluster-onboarding-source/v1'
 SDK_MODULE = 'daimon_matrix.operator_runtime_upgrade'
 VISIBILITY_HELPER = Path(__file__).resolve().with_name('renewal_visibility.py')
 VISIBILITY_UNRELATED_EXIT = 3
+TRIBE_HELPER = Path(__file__).resolve().with_name('renewal_tribe.py')
 CUSTODY_LOCK = '.custody.json.lock'
 _LAUNCHER = '''import sys,runpy
 sys.prefix = sys.exec_prefix = sys.argv.pop(1)
@@ -149,6 +150,11 @@ def _selected_sdk(value: dict[str, Any]) -> dict[str, Any]:
     return {'venv': venv, 'imports': venv.parent / 'runtime-imports', 'code': code}
 
 
+def _selected_tribe(root: Path) -> Path | None:
+    """The tribe root whose selector this body serves, if it has one."""
+    return root if root.is_absolute() and (root / 'selection.json').is_file() else None
+
+
 def resolve(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any]:
     """Resolve the selected runtime root, SDK and password file of a native profile.
 
@@ -174,11 +180,12 @@ def resolve(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any
     except Exception as error:
         raise RenewalSourceError('profile_renewal_source_rejected') from error
     return {'runtime_root': root, 'password_file': password_file, **selected,
-            'visibility': None if visibility is None else Path(visibility), 'visibility_sdk': 'selected'}
+            'visibility': None if visibility is None else Path(visibility), 'visibility_sdk': 'selected',
+            'tribe': _selected_tribe(Path(settings['outputs']) / 'tribe') if 'outputs' in settings else None}
 
 
 def resolve_host(state_dir: Path, embodiment_id: str, sdk_profile: Path, password_fd: int,
-                 visibility: Path | None = None) -> dict[str, Any]:
+                 visibility: Path | None = None, tribe: Path | None = None) -> dict[str, Any]:
     """Resolve a matrix-host body's runtime root, renewal SDK and password descriptor.
 
     The renewal SDK profile names sealed code and the home of its installed
@@ -200,7 +207,8 @@ def resolve_host(state_dir: Path, embodiment_id: str, sdk_profile: Path, passwor
     except Exception as error:
         raise RenewalSourceError('profile_renewal_source_rejected') from error
     return {'runtime_root': root, 'password_fd': password_fd, **selected,
-            'visibility': None if visibility is None else Path(visibility), 'visibility_sdk': 'parent'}
+            'visibility': None if visibility is None else Path(visibility), 'visibility_sdk': 'parent',
+            'tribe': None if tribe is None else _selected_tribe(Path(tribe))}
 
 
 def sdk_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
@@ -210,15 +218,19 @@ def sdk_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
             str(source['imports']), str(source['code']), SDK_MODULE, *arguments]
 
 
-def visibility_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
-    """Run the visibility helper with the SDK that verifies the installation at start."""
+def helper_command(source: dict[str, Any], helper: Path, arguments: list[str]) -> list[str]:
+    """Run a signing helper with the SDK that verifies its result at start."""
     if source['visibility_sdk'] == 'selected':
         venv = Path(source['venv'])
         return [str(venv / 'bin/python'), '-B', '-I', '-S', '-c', _SCRIPT_LAUNCHER, str(venv),
-                str(source['imports']), str(source['code']), str(VISIBILITY_HELPER), *arguments]
+                str(source['imports']), str(source['code']), str(helper), *arguments]
     paths = [path for path in os.environ.get('PYTHONPATH', '').split(os.pathsep) if os.path.isabs(path)]
     return [sys.executable, '-B', '-I', '-c', _PARENT_LAUNCHER, json.dumps(paths),
-            str(VISIBILITY_HELPER), *arguments]
+            str(helper), *arguments]
+
+
+def visibility_command(source: dict[str, Any], arguments: list[str]) -> list[str]:
+    return helper_command(source, VISIBILITY_HELPER, arguments)
 
 
 def _with_password(password: bytes, call: Callable[[int], Any]) -> Any:
@@ -337,28 +349,45 @@ def reconcile_visibility(source: dict[str, Any], *, run: Callable[..., Any] = su
     installation = source.get('visibility')
     if installation is None:
         return {'state': 'none'}
+    command = visibility_command(source, ['--source', str(source['runtime_root']),
+                                          '--installation', str(installation)])
+    return _reconcile(source, 'visibility', command, {(0, 'current'), (0, 'reissued'),
+                      (VISIBILITY_UNRELATED_EXIT, 'unrelated')}, run=run, timeout_s=timeout_s)
+
+
+def reconcile_tribe(source: dict[str, Any], *, run: Callable[..., Any] = subprocess.run,
+                    timeout_s: float = VISIBILITY_TIMEOUT_S) -> dict[str, Any]:
+    """Keep the body's tribe mailbox signed under its being's current manifest. Never raises."""
+    tribe = source.get('tribe')
+    if tribe is None:
+        return {'state': 'none'}
+    command = helper_command(source, TRIBE_HELPER, ['--source', str(source['runtime_root']),
+                                                    '--tribe-root', str(tribe)])
+    return _reconcile(source, 'tribe', command, {(0, 'current'), (0, 'reissued')},
+                      run=run, timeout_s=timeout_s)
+
+
+def _reconcile(source: dict[str, Any], name: str, command: list[str], expected: set[tuple[int, str]],
+               *, run: Callable[..., Any], timeout_s: float) -> dict[str, Any]:
+    """Run one signing helper with the body's password; report its closed outcome."""
     password = bytearray()
     try:
         password = password_reader(source)()
 
         def call(read_end: int) -> Any:
-            command = visibility_command(source, ['--source', str(source['runtime_root']),
-                                                  '--installation', str(installation),
-                                                  '--password-fd', str(read_end)])
             try:
-                return run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                           pass_fds=(read_end,), timeout=timeout_s, check=False)
+                return run([*command, '--password-fd', str(read_end)], stdin=subprocess.DEVNULL,
+                           capture_output=True, pass_fds=(read_end,), timeout=timeout_s, check=False)
             except subprocess.TimeoutExpired:
-                raise ValueError('renewal_visibility_timeout') from None
+                raise ValueError(f'renewal_{name}_timeout') from None
 
         completed = _with_password(bytes(password), call)
         outcome = _result(completed.stdout)
         state = outcome.get('state')
-        if (completed.returncode, state) not in {(0, 'current'), (0, 'reissued'),
-                                                 (VISIBILITY_UNRELATED_EXIT, 'unrelated')}:
+        if (completed.returncode, state) not in expected:
             error = outcome.get('error')
             raise ValueError(error if isinstance(error, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,119}', error)
-                             else 'renewal_visibility_rejected')
+                             else f'renewal_{name}_rejected')
         result = {'state': state}
         if type(outcome.get('installation_generation')) is int:
             result['installation_generation'] = outcome['installation_generation']
@@ -368,7 +397,7 @@ def reconcile_visibility(source: dict[str, Any], *, run: Callable[..., Any] = su
     finally:
         password[:] = b'\x00' * len(password)
     if result['state'] != 'current':
-        log({'visibility': result})
+        log({name: result})
     return result
 
 
@@ -449,6 +478,8 @@ def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]],
                 'authority': authority}
     if authority == 'applied':
         reconcile_visibility(source)
+    # Also after a rollout applied by hand, and whether or not a profile is due.
+    reconcile_tribe(source)
     if not sdk_supported(source):
         log({'state': 'unsupported'})
         return None
@@ -472,10 +503,10 @@ def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, An
 
 
 def prestart_host(state_dir: Path, embodiment_id: str, sdk_profile: Path, password_fd: int,
-                  visibility: Path | None = None) -> dict[str, Any] | None:
+                  visibility: Path | None = None, tribe: Path | None = None) -> dict[str, Any] | None:
     """Renew a matrix-host body's due profiles before admission. Never raises."""
     return _prestart(state_dir, lambda: resolve_host(state_dir, embodiment_id, sdk_profile,
-                                                     password_fd, visibility), embodiment_id)
+                                                     password_fd, visibility, tribe), embodiment_id)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -506,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.recover_native_start is not None:
             parser.error('--recover-native-start requires --native-source-profile')
         context = prestart_host(args.state_dir, args.embodiment_id, args.renewal_sdk_profile,
-                                args.password_fd, args.visibility_installation)
+                                args.password_fd, args.visibility_installation, args.tribe_root)
         options = {'admission_body_observer': args.admission_body_observer}
         if args.visibility_installation is not None:
             options['visibility_installation'] = args.visibility_installation
@@ -592,5 +623,5 @@ if __name__ == '__main__':
 
 
 __all__ = ['RENEWAL_RESTART_EXIT', 'ensure_custody_lock', 'main', 'prestart', 'prestart_host',
-           'reconcile_visibility', 'resolve', 'resolve_host', 'sdk_command', 'sdk_renewal',
+           'helper_command', 'reconcile_tribe', 'reconcile_visibility', 'resolve', 'resolve_host', 'sdk_command', 'sdk_renewal',
            'sdk_supported', 'state_path', 'visibility_command']

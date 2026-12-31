@@ -125,12 +125,10 @@ def test_tampered_group_is_refused_before_private_custody(group_source, monkeypa
         source._load(signed=False)
 
 
-def advance_group_owner(source, target, peer):
-    """Enroll a genuine synthetic sibling; retain the published selector."""
-    from daimon_matrix import native_egress, runtime
+def enroll_sibling(source, target):
+    """Enroll a genuine synthetic sibling; nothing signed before it changes."""
     from daimon_matrix.canonical import canonical_bytes
     from daimon_matrix.keystore import EncryptedKeystore
-    from daimon_matrix.operator_messaging import republish
     from daimon_matrix.operator_rebirth import (
         apply_activation_to_runtime_bundle, authority_from_runtime_bundle,
         authorize_enrollment_request, create_enrollment_request,
@@ -152,6 +150,13 @@ def advance_group_owner(source, target, peer):
     successor = apply_activation_to_runtime_bundle(bundle, activation, base,
         target_endpoint='http://127.0.0.1:45999/dm-peer/v1')
     (source.root / 'runtime.json').write_bytes(canonical_bytes(successor))
+
+
+def advance_group_owner(source, target, peer):
+    """Enroll a sibling and republish; retain the published selector."""
+    from daimon_matrix import native_egress, runtime
+    from daimon_matrix.operator_messaging import republish
+    enroll_sibling(source, target)
     def clock():
         return time.time_ns() // 1_000_000
     current = runtime.load_runtime(source.root, 'runtime.json', target._reader,
@@ -738,3 +743,68 @@ def test_v4_group_accepts_only_an_exact_verified_descendant_of_the_approved_peer
     assert not _known_peer_descendant(known, altered)
     # A predecessor is never a descendant of its successor.
     assert not _known_peer_descendant(adopted, known)
+
+
+def test_the_tribe_mailbox_is_signed_again_after_an_enrollment(group_source, monkeypatch, capsys):
+    """The parent finishes it before the start, also when it was cut half-way."""
+    from clusterctl import onboarding_peer, renewal_tribe
+    from daimon_matrix import operator_messaging
+    from daimon_matrix.canonical import b64url
+    from daimon_matrix.messaging_config import APPLICATION_SCHEMA_V4
+    from daimon_matrix.operator_rebirth import AUTHORITY_SCHEMA
+    from daimon_matrix.tribe_membership import sign_policy
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    source, target, *_ = group_source
+    base, bundle = source._load(signed=False), target.document_bundle()
+    steward = Ed25519PrivateKey.generate()
+    reference, public = 'dm:tribe:v1:signed-again', steward.public_key().public_bytes_raw()
+    origin, key = base.service.origin, base.service.signer.key_id
+    policy = sign_policy(tribe_ref=reference, steward=steward.sign, steward_public=public,
+        co_signer_being_ref=bundle['manifest']['being_ref'],
+        co_signer=(origin['embodiment_id'], lambda data: base.peer_context.custody.sign(key, data)),
+        issued_at_ms=base.service.clock())
+    document = dict(schema=AUTHORITY_SCHEMA, **{name: bundle[name] for name in
+        ('control_artifacts', 'control_head', 'credentials', 'incarnations', 'manifest')})
+    group = source.outputs.parent / 'mailbox'
+    group.mkdir(mode=0o700)
+    operator_messaging.prepare(base, group / 'application', dict(schema=APPLICATION_SCHEMA_V4,
+        relationship_mode=dict(mode='shared', runtime_id=bundle['runtime_id'],
+            state_root=str(base.state_root), store_filename=bundle['relationships']['store_filename']),
+        tribe=dict(channel_id='tribe', tribe_ref=reference),
+        membership=dict(steward=b64url(public), policies=[policy], store='membership.sqlite',
+            co_signers=[dict(document=document, history=[])]),
+        mailbox=dict(address='owner@test', listen=dict(host='127.0.0.1', port=48676),
+            store='mailbox.sqlite', outbox_store='mailbox-outbox.sqlite',
+            bindings='mailbox-bindings.json')), secret_sources={})
+    onboarding_peer.select_new_tribe_application(base, group, operation_id=str(uuid.uuid4()))
+
+    def run():
+        descriptor = os.open(target.root / 'body.unlock', os.O_RDONLY)
+        code = renewal_tribe.main(['--source', str(source.root), '--tribe-root', str(group),
+                                   '--password-fd', str(descriptor)])
+        return code, json.loads(capsys.readouterr().out)
+
+    def start_check():
+        return onboarding_peer.approved_group_authorities(
+            source.root, group, being_seed._read(source.root / 'runtime.json', limit=being_seed.MAX_SELECTION))
+
+    assert run() == (0, dict(schema=renewal_tribe.SCHEMA, state='current'))
+    enroll_sibling(source, target)
+    with pytest.raises(Exception, match='binding'):
+        start_check()
+    select = onboarding_peer.republish_group_selection
+    with monkeypatch.context() as cut:
+        cut.setattr(onboarding_peer, 'republish_group_selection',
+                    lambda *args, **values: (_ for _ in ()).throw(OSError('cut')))
+        assert run() == (1, dict(schema=renewal_tribe.SCHEMA, state='failed', error='cut'))
+    code, result = run()
+    assert (code, result['state'], result['application']) == (0, 'reissued', 'current')
+    start_check()
+    assert run()[1]['state'] == 'current'
+    assert select is onboarding_peer.republish_group_selection
+
+    selection = being_seed._read(group / 'selection.json')
+    selection['document']['socket'] = 'other.sock'
+    selection['binding']['body']['manifest_hash'] = '0' * 64
+    being_seed._write(group / 'selection.json', selection)
+    assert run() == (1, dict(schema=renewal_tribe.SCHEMA, state='failed', error='messaging_binding_rejected'))

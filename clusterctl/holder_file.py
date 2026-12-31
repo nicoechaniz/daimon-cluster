@@ -147,12 +147,22 @@ def answer(line: bytes, holders: Mapping[str, tuple[bytes, str]], state: dict[st
         return {"ok": False, "code": "holder_file_request_invalid"}
 
 
-def serve(channel_in: Any, channel_out: Any, holders: Mapping[str, tuple[bytes, str]], being: str) -> str | None:
-    """Answer until the file was read back or the person cancelled; None if the channel closed."""
+def serve(channel_in: Any, channel_out: Any, holders: Mapping[str, tuple[bytes, str]], being: str,
+          settle: Callable[[str], None]) -> str | None:
+    """Answer until the file was read back or the person cancelled; None if the channel closed.
+
+    The end is kept with `settle` before it is answered: a reply that gets lost does not reopen it.
+    """
     state: dict[str, Any] = {}
     while line := channel_in.readline(MAXIMUM_LINE):
-        channel_out.write(json.dumps(answer(line, holders, state, being)).encode() + b"\n")
-        channel_out.flush()
+        reply = answer(line, holders, state, being)
+        if state.get("end"):
+            settle(str(state["end"]))
+        try:
+            channel_out.write(json.dumps(reply).encode() + b"\n")
+            channel_out.flush()
+        except BrokenPipeError:
+            return state.get("end")
         if state.get("end"):
             return str(state["end"])
     return None
@@ -213,15 +223,23 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
         print(error if isinstance(error, HolderFileError) else "holder_file_io_failed", file=sys.stderr)
         return 2
     command = arguments.channel[1:] if arguments.channel[:1] == ["--"] else arguments.channel
+
+    def settle(end: str) -> None:
+        fresh = arguments.record.with_name(arguments.record.name + ".new")
+        with open(fresh, "w") as stream:
+            stream.write(json.dumps({"schema": OFFER, "state": end,
+                                     "keys": {role: holders[role][1] for role in ROLES}}) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        fresh.replace(arguments.record)
+
     end = None
     if left > 0:
         process = popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         timer = threading.Timer(left, process.kill)
         timer.start()
         try:
-            end = serve(process.stdout, process.stdin, holders, arguments.being)
-        except BrokenPipeError:
-            pass
+            end = serve(process.stdout, process.stdin, holders, arguments.being, settle)
         finally:
             timer.cancel()
             try:
@@ -232,8 +250,8 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
             process.wait()
     if end is None and time.time() < arguments.until:
         return 1
-    arguments.record.write_text(json.dumps({"schema": OFFER, "state": end or "expired",
-                                            "keys": {role: holders[role][1] for role in ROLES}}) + "\n")
+    if end is None:
+        settle("expired")
     return 0
 
 

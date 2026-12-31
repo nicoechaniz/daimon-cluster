@@ -23,7 +23,8 @@
     "cancelled": "Cancelado: las llaves dejaron de esperar. Para hacerlo otro día, avisale a tu daimon.",
     "refused": "No pude preparar las llaves ({0}). Avisale a tu daimon.",
     "failed": "No se pudo copiar al celular. Fijate que esté desbloqueado, en «Transferencia de archivos» y con lugar libre, y probá de nuevo.",
-    "untold": "Se cortó la conexión antes de avisar que terminó: contáselo a tu daimon. El archivo del celular está bien."
+    "untold": "Se cortó la conexión antes de avisar que terminó: contáselo a tu daimon. El archivo del celular está bien.",
+    "cancel_untold": "Cancelado: no se guardó ninguna llave. Pero no pude avisar que cancelaste, así que quizás sigan esperando: contáselo a tu daimon."
   },
   "en": {
     "root": "Write the line from your usual account, with sudo in front.",
@@ -49,6 +50,7 @@
     "cancelled": "Cancelled: the keys are no longer waiting. To do it another day, tell your daimon.",
     "refused": "The keys could not be prepared ({0}). Tell your daimon.",
     "failed": "It could not be copied to the phone. Check that it is unlocked, in “File transfer” and with free space, and try again.",
-    "untold": "The connection was cut before the end was reported: tell your daimon. The file on the phone is good."
+    "untold": "The connection was cut before the end was reported: tell your daimon. The file on the phone is good.",
+    "cancel_untold": "Cancelled: no key was saved. But the cancellation could not be reported, so they may still be waiting: tell your daimon."
   }
 }

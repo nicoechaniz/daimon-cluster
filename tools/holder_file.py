@@ -260,7 +260,7 @@ def write(kit, say, phone, ask=input, secret=getpass.getpass):
         try:
             offer.ask(op="cancel")
         except (Stop, OSError):
-            pass
+            raise Stop("cancel_untold") from error
         raise Cancelled from error
 
 

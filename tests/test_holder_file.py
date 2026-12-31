@@ -88,7 +88,7 @@ def test_a_request_that_is_not_understood_gets_a_fixed_code(holders, line):
 
 
 def test_a_closed_channel_is_not_a_delivery(holders):
-    assert H.serve(io.BytesIO(b'{"op":"hello"}\n'), io.BytesIO(), holders, "synthetic") is None
+    assert H.serve(io.BytesIO(b'{"op":"hello"}\n'), io.BytesIO(), holders, "synthetic", pytest.fail) is None
 
 
 def test_a_package_for_a_host_is_owner_only_and_never_overwritten(tmp_path):
@@ -291,6 +291,35 @@ def test_an_offer_has_one_end_and_is_not_reopened(tmp_path, far, ends):
     assert run(now + (60 if ends == "cancelled" else 3)) == 0
     assert json.loads(record.read_text())["state"] == ends
     assert run(now + 60, "raise SystemExit('reopened')") == 0
+
+
+def test_an_end_survives_a_reply_that_is_lost(tmp_path):
+    """The decision is kept before it is answered, and the same command does not open it again."""
+    import sys
+    import time
+    tmp_path.chmod(0o700)
+    rows = [source(tmp_path, "root", 1), source(tmp_path, "recovery", 2)]
+    record = tmp_path / "record.json"
+    far = "import os; os.close(0); print('{\"op\": \"cancel\"}', flush=True)"
+    command = ([x for row in rows for x in ("--source", str(row[0]), str(row[1]))]
+               + ["offer", "--being", "synthetic", "--record", str(record), "--until", str(int(time.time()) + 60), "--"])
+    assert H.main([*command, sys.executable, "-c", far]) == 0
+    assert json.loads(record.read_text())["state"] == "cancelled"
+    assert H.main([*command, sys.executable, "-c", "raise SystemExit('reopened')"],
+                  popen=lambda *_a, **_k: pytest.fail("reopened")) == 0
+
+
+def test_a_cancellation_that_was_not_heard_is_said(desk, tmp_path, monkeypatch):
+    write, _, _, _ = desk
+
+    class Deaf(W.Offer):
+        def ask(self, **request):
+            if request["op"] == "cancel":
+                raise W.Stop("no_offer")
+            return super().ask(**request)
+    monkeypatch.setattr(W, "Offer", Deaf)
+    with pytest.raises(W.Stop, match="cancel_untold"):
+        write(FakePhone(tmp_path), word="no")
 
 
 def test_the_code_names_one_request_and_one_operation(tmp_path):

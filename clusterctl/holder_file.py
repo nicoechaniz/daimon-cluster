@@ -40,15 +40,20 @@ class HolderFileError(ValueError):
 
 
 def open_source(directory: Path, password: bytes) -> tuple[str, bytes, dict[str, Any]]:
-    """Role, seed and public key of a stored holder, checked against its descriptor."""
+    """Role, seed and public key of a stored holder, checked against its descriptor.
+
+    The descriptor keeps the control head of the day it was written, while the stored
+    holder is bound again as the being advances: the key ties them, not the head. The
+    keystore's own high-water mark still refuses an older copy.
+    """
     from daimon_matrix.keystore import EncryptedKeystore, KeystoreError
     from daimon_matrix.operator_rebirth import signing_descriptor
 
     try:
         public = json.loads((directory / "public-descriptor.json").read_bytes())
-        role, key, head = public["role"], public["key"], public["control_head"]
+        role, key = public["role"], public["key"]
         contents = EncryptedKeystore(directory / "holder.json").open(
-            lambda: bytearray(password), minimum_counter=1, required_control_head=head,
+            lambda: bytearray(password), minimum_counter=1,
         )
         (slot, seed), = contents.secrets.items()
     except (KeystoreError, OSError, KeyError, TypeError, ValueError) as error:

@@ -58,6 +58,31 @@ def test_one_root_and_one_recovery_holder_are_required(tmp_path):
         H.load_sources([root])
 
 
+def test_a_stored_holder_bound_to_a_later_state_is_still_a_source(tmp_path):
+    from daimon_matrix.keystore import EncryptedKeystore
+    tmp_path.chmod(0o700)
+    root, recovery = source(tmp_path, "root", 1), source(tmp_path, "recovery", 2)
+    before = H.load_sources([root, recovery])
+    old = (root[0] / "holder.json").read_bytes()
+    for number, (directory, _) in enumerate((root, recovery), 1):
+        password = b"stored-password-%d" % number
+        EncryptedKeystore(directory / "holder.json").rotate(
+            lambda password=password: bytearray(password), lambda password=password: bytearray(password),
+            expected_counter=1, control_head="dm:identity:v1:later")
+    assert H.load_sources([root, recovery]) == before
+    (root[0] / "holder.json").write_bytes(old)
+    with pytest.raises(H.HolderFileError, match="holder_source_unavailable"):
+        H.load_sources([root, recovery])
+
+
+def test_a_stored_holder_of_another_key_is_refused(tmp_path):
+    tmp_path.chmod(0o700)
+    root, other, recovery = source(tmp_path, "root", 1), source(tmp_path, "root", 3), source(tmp_path, "recovery", 2)
+    (root[0] / "public-descriptor.json").write_bytes((other[0] / "public-descriptor.json").read_bytes())
+    with pytest.raises(H.HolderFileError, match="holder_source_mismatch"):
+        H.load_sources([root, recovery])
+
+
 def test_the_offer_gives_only_sealed_packages_and_ends_when_they_were_read_back(holders, tmp_path):
     state = {}
     assert ask(holders, state, op="done", digest="x") == {"ok": False, "code": "holder_file_not_read_back"}

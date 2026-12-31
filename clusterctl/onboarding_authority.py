@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import being_seed, onboarding_release
 from .admission import AdmissionAuthority, AdmissionTCPServer
-from .fences import Ed25519Signer, FenceError
+from .fences import Ed25519Signer, FenceError, FenceNotFound
 from .onboarding import OnboardingError
 from .production_fences import DATABASE_SCHEMA, ed25519_fingerprint
 
@@ -124,6 +124,23 @@ def compact_storage(authority: AdmissionAuthority, seconds: int) -> dict:
         return dict(schema='resource-fence-storage-compaction/v1', compacted=False, error=error)
 
 
+def revoke_holder(authority: AdmissionAuthority, holder_key_id: str) -> dict:
+    """Close one enrollment for good. The body it admitted stops at its next renewal.
+
+    This is hosting admission on this host only: it says nothing about which
+    bodies the being has, which stays with the being's root holders.
+    """
+    result = dict(schema='cluster-admission-holder-revocation/v1', holder_key_id=holder_key_id,
+                  revoked=False, already_revoked=False, retired_positions=0, error=None)
+    try:
+        result.update(authority._store.revoke_holder_key(holder_key_id))
+    except FenceNotFound:
+        result['error'] = 'holder-not-enrolled'
+    except FenceError:
+        result['error'] = 'revocation-unavailable'
+    return result
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
@@ -131,6 +148,7 @@ def main(argv=None) -> int:
     operation.add_argument('--check', action='store_true')
     operation.add_argument('--retire-history', action='store_true')
     operation.add_argument('--compact-storage', action='store_true')
+    operation.add_argument('--revoke-holder', metavar='HOLDER_KEY_ID')
     parser.add_argument('--retirement-seconds', type=int, default=30)
     args = parser.parse_args(argv)
     if not 1 <= args.retirement_seconds <= 60:
@@ -147,6 +165,10 @@ def main(argv=None) -> int:
             result = compact_storage(owned_authority(value, signer), args.retirement_seconds)
             print(json.dumps(result))
             return 0 if result['error'] is None else 1
+        elif args.revoke_holder is not None:
+            result = revoke_holder(owned_authority(value, signer), args.revoke_holder)
+            print(json.dumps(result))
+            return 0 if result['revoked'] else 1
         else:
             serve(value, signer)
         return 0

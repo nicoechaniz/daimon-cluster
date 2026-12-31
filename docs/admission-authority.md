@@ -88,6 +88,67 @@ tokens, and a physical trial needs a purpose-built shared authority with
 independent failure handling. A state-directory-local database is not a global
 authority and must not be presented as one.
 
+## Revoking one enrollment
+
+```sh
+python -m clusterctl.onboarding_authority --config CONFIG --revoke-holder HOLDER_KEY_ID
+```
+
+It runs beside the service, as root on the host that serves the body, with the
+same preflight and database owner as the other local operations. The key id is
+the `holder_key_id` of the body's `admission-client.json`. The body stops at
+its next renewal and cannot start again; neither a service restart nor a new
+enrollment of the same key brings it back. The receipt is
+`cluster-admission-holder-revocation/v1`. Repeating the command answers
+`already_revoked: true`; a key that was never enrolled here answers
+`holder-not-enrolled` and changes nothing.
+
+Revoking an enrollment is hosting admission, not identity: which bodies a being
+has is what its root holders sign. Retiring a body therefore takes two steps,
+the signed retirement and this revocation. `apply_retirement_to_runtime_bundle`
+refuses the retired body's own bundle, so signing alone does not stop it: a
+retired body that was unreachable keeps running on its own admission until its
+enrollment is revoked. Its siblings already refuse its peer calls.
+
+## A host that admits its own bodies
+
+A host can serve admission for the bodies it runs, so they do not stop when
+another host is unreachable. This is a cooperative guard against copies and
+mistakes, not a defence against root on that host.
+
+Rules:
+
+- Enroll each embodiment in **one** service, the one of its own host. Two
+  services share no database, so a body enrolled in both can run twice.
+- Keep the registrar private key off that host. The service only needs the
+  public half. A host that holds the private half can enroll a revoked body
+  again under a new key.
+- Do not copy an authority key or a fence database between hosts.
+
+The new host needs:
+
+1. An authority key created there, `0600` and owned by root, and an empty
+   state directory, `0700`, owned by the unprivileged runtime user.
+2. The database, initialized once by constructing `AdmissionAuthority` with
+   that directory, key and registrar public key. The service verifies an
+   existing database and never creates one.
+3. The root-owned `0600` configuration
+   `cluster-onboarding-admission-service/v1`: `state_dir`, `runtime_uid`,
+   `runtime_gid`, `authority_key`, `authority_key_id`, `holder_registrars` and
+   `port`. The service listens on `127.0.0.1` only.
+4. A holder key created on that host for each body, and its enrollment signed
+   by the registrar. An enrollment expires after at most five minutes, so do it
+   while both hosts are connected. It binds the manifest the body was installed
+   with; enrolling another body later does not require repeating it.
+5. The body's `admission-client.json` pointing to that service, as canonical
+   JSON (sorted keys, no spaces).
+6. A body unit that keeps retrying (`Restart=on-failure`,
+   `StartLimitIntervalSec=0`). After a power loss the previous lease must expire
+   before the body is admitted again, up to `lease_ttl_s`.
+
+The service refuses to work while the host clock is behind the last time it
+recorded.
+
 ## Current admitted-body inventory
 
 An already-running holder can explicitly call `AdmissionClient.inventory()`.

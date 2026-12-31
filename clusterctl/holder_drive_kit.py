@@ -1,0 +1,315 @@
+"""Use the holders of a drive: check them, or authorize one new body with a second holder.
+
+The drive carries the public papers between the two computers in its `tramite`
+folder. Private keys of the new body stay on the new computer; this drive's
+holders stay sealed on the drive and are opened only in memory.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Final
+
+from . import holder_drive
+
+HOST: Final = Path("/etc/holder-drive/host.json")
+OWN: Final = Path("/root/cuerpo-nuevo")
+TTL: Final = "86400"
+AUTHORITY: Final = ("manifest", "control_artifacts", "control_head", "credentials", "incarnations")
+
+
+class KitError(RuntimeError):
+    """A reason told to the person."""
+
+
+class Kit:
+    def __init__(self, drive: Path, work: Path, host: Path, own: Path, password_stdin: bool = False) -> None:
+        self.drive, self.work, self.host, self.own = drive, work, host, own
+        self.papers = drive / "tramite"
+        self.password_stdin = password_stdin
+        self.count = 0
+
+    def fresh(self, name: str) -> Path:
+        self.count += 1
+        directory = self.work / f"paso-{self.count}"
+        directory.mkdir(mode=0o700)
+        return directory / name
+
+    def private(self, source: Path) -> Path:
+        """USB drives have no owners: the commands get an owner-only copy in memory."""
+        target = self.fresh(source.name)
+        try:
+            data = source.read_bytes()
+        except OSError as error:
+            raise KitError(f"Falta {source.name} en el pendrive: hacé antes el paso anterior.") from error
+        target.write_bytes(data)
+        return target
+
+    def paper(self, name: str) -> Path:
+        return self.private(self.papers / name)
+
+    def document(self, name: str, value: Any) -> Path:
+        from daimon_matrix.canonical import canonical_bytes
+        target = self.fresh(name)
+        target.write_bytes(canonical_bytes(value))
+        return target
+
+    def publish(self, *files: Path) -> None:
+        for file in files:
+            target = self.papers / file.name
+            with open(target, "wb") as stream:
+                stream.write(file.read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+
+    def step(self, command: str, *arguments: Any, password: bytes | None = None) -> None:
+        """One published daimon-rebirth command."""
+        from daimon_matrix import operator_rebirth
+        row = [command, *map(str, arguments)]
+        read = None
+        if password is not None:
+            secret = self.fresh("clave")
+            secret.write_bytes(password)
+            read = os.open(secret, os.O_RDONLY)
+            secret.unlink()
+            row += ["--password-fd", str(read)]
+        saved = sys.stdout, sys.stderr
+        try:
+            with open(os.devnull, "w") as quiet:
+                sys.stdout = sys.stderr = quiet
+                code = operator_rebirth.main(row)
+        except SystemExit as error:
+            code = error.code
+        except operator_rebirth.RebirthError as error:
+            raise KitError(f"El paso «{command}» no se pudo hacer ({error}).") from error
+        finally:
+            sys.stdout, sys.stderr = saved
+            if read is not None:
+                try:
+                    os.close(read)
+                except OSError:
+                    pass
+        if code:
+            raise KitError(f"El paso «{command}» no se pudo hacer.")
+
+    def own_holders(self) -> tuple[dict[str, Path], bytes]:
+        password = (sys.stdin.buffer.readline().rstrip(b"\n") if self.password_stdin
+                    else getpass.getpass("Contraseña del pendrive (no se ve mientras escribís): ").encode())
+        found = {}
+        for role in holder_drive.ROLES:
+            directory = self.fresh(role)
+            directory.mkdir(mode=0o700)
+            for name in holder_drive.FILES:
+                (directory / name).write_bytes((self.drive / "llaves" / role / name).read_bytes())
+            try:
+                if holder_drive.check_sealed(directory, password)[0] != role:
+                    raise KitError("Las llaves del pendrive están mezcladas.")
+            except holder_drive.HolderDriveError as error:
+                raise KitError("Las llaves no abren: la contraseña no es esa o el pendrive está dañado.") from error
+            found[role] = directory
+        return found, password
+
+    def settings(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.host.read_bytes())
+        except (OSError, ValueError) as error:
+            raise KitError("Esta computadora no tiene la otra llave: este paso va en la que ya tiene un cuerpo "
+                           "que funciona y su propia llave.") from error
+
+    def host_holders(self, settings: dict[str, Any]) -> tuple[dict[str, Path], bytes]:
+        base = Path(settings["holders"])
+        password = Path(settings["password"]).read_bytes().strip()
+        return {role: base / role for role in holder_drive.ROLES}, password
+
+    # -- the steps ---------------------------------------------------------------
+
+    def probar(self, _arguments: argparse.Namespace) -> None:
+        self.own_holders()
+        print("Las dos llaves del pendrive abren con esa contraseña.")
+
+    def pedir(self, arguments: argparse.Namespace) -> None:
+        """On the computer with a living body: put its public state on the drive."""
+        from daimon_matrix.operator_rebirth import AUTHORITY_SCHEMA
+        settings = self.settings()
+        runtime = json.loads(Path(settings["runtime"]).read_bytes())
+        origin = runtime["local_origin"]
+        active = {row["embodiment_id"] for row in runtime["manifest"]["embodiments"] if row["status"] == "active"}
+        if origin["embodiment_id"] not in active:
+            raise KitError("El cuerpo de esta computadora está dado de baja: su estado no sirve para esto.")
+        authority = self.document("authority.json", {"schema": AUTHORITY_SCHEMA, **{k: runtime[k] for k in AUTHORITY}})
+        base = self.document("base-runtime.json", runtime)
+        mode: dict[str, Any] = {"recuperacion": bool(arguments.recuperar), "de": origin["body_ref"],
+                                "targets": self.targets(runtime, settings, active)}
+        files = [authority, base]
+        if arguments.recuperar:
+            word = "REEMPLAZAR"
+            print("Esto cambia las llaves raíz y da de baja a TODOS los cuerpos de hoy, también al de esta computadora.")
+            if not arguments.si and input(f"Para seguir escribí {word}: ").strip() != word:
+                raise KitError("Cancelado.")
+            files.append(self.replace_root(authority, settings))
+        shutil.rmtree(self.papers, ignore_errors=True)
+        self.papers.mkdir()
+        self.publish(*files, self.document("tramite.json", mode))
+        print("Paso 1 listo. Llevá el pendrive a la computadora nueva y hacé el paso 2 (preparar).")
+
+    @staticmethod
+    def targets(runtime: dict[str, Any], settings: dict[str, Any], active: set[str]) -> list[dict[str, Any]]:
+        peer = runtime["peer_transport"]
+        rows = {row["embodiment_id"]: row for row in peer["targets"] if row["embodiment_id"] in active}
+        me = runtime["local_origin"]["embodiment_id"]
+        rows[me] = {"embodiment_id": me, "timeout_ms": 5000, "endpoint": settings.get("endpoint")
+                    or f"http://{peer['listen_host']}:{peer['listen_port']}/dm-peer/v1"}
+        return [rows[key] for key in sorted(rows)]
+
+    def replace_root(self, authority: Path, settings: dict[str, Any]) -> Path:
+        """Two recovery holders replace the root with three new root holders, kept on this host."""
+        theirs, password = self.own_holders()
+        ours, host_password = self.host_holders(settings)
+        base = Path(settings["holders"]).parent / "raiz-nueva"
+        if base.exists():
+            raise KitError(f"Ya hay un reemplazo empezado en {base}. No lo piso: pedí ayuda antes de seguir.")
+        base.mkdir(mode=0o700)
+        new = [base / str(number) for number in range(1, 4)]
+        for directory in new:
+            self.step("create-replacement-root-holder", "--authority", authority, "--output", directory,
+                      password=host_password)
+        intent, recovery = self.fresh("intent.json"), self.fresh("recovery.json")
+        descriptors = [x for d in new for x in ("--holder-descriptor", d / "descriptor.json")]
+        self.step("create-recovery-intent", "--authority", authority, *descriptors, "--threshold", 2,
+                  "--output", intent, "--ttl-seconds", TTL)
+        shares: list[Any] = []
+        for holder, secret in [(theirs["recovery"], password), (ours["recovery"], host_password),
+                               *((d, host_password) for d in new)]:
+            share = self.fresh("share.json")
+            self.step("recovery-share", "--authority", authority, "--intent", intent, "--holder", holder,
+                      "--output", share, password=secret)
+            shares += ["--share", share]
+        self.step("aggregate-recovery", "--authority", authority, "--intent", intent, *shares, "--output", recovery)
+        return recovery
+
+    def preparar(self, arguments: argparse.Namespace) -> None:
+        """On the new computer: make the new body's own keys and its request."""
+        mode = json.loads(self.paper("tramite.json").read_bytes())
+        if self.own.exists():
+            raise KitError(f"Ya existe {self.own}: hay un cuerpo empezado acá. No lo piso.")
+        label = arguments.nombre or input("Nombre corto para esta computadora (letras minúsculas, sin espacios): ").strip()
+        address = arguments.direccion or input("Dirección de red de esta computadora (por ejemplo 10.0.0.5): ").strip()
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", label) or not re.fullmatch(r"[A-Za-z0-9.:-]{3,120}", address):
+            raise KitError("Ese nombre o esa dirección no sirven.")
+        being = mode["de"].rsplit(":", 1)[-1]
+        profile = {"schema": "dm.operator.rebirth-target-profile/v1", "label": label,
+                   "body_ref": f"cluster:{label}:{being}", "principal_id": f"{being}@{label}",
+                   "listen_host": address, "listen_port": arguments.puerto,
+                   "advertised_endpoint": f"http://{address}:{arguments.puerto}/dm-peer/v1",
+                   "targets": [] if mode["recuperacion"] else mode["targets"]}
+        self.own.mkdir(mode=0o700)
+        password = os.urandom(32).hex().encode()
+        secret = self.own / "clave"
+        secret.write_bytes(password)
+        try:
+            row = ["--authority", self.paper("authority.json"), "--profile", self.document("profile.json", profile),
+                   "--output", self.own / "preparacion", "--ttl-seconds", TTL]
+            if mode["recuperacion"]:
+                self.step("prepare-recovery", "--recovery", self.paper("recovery.json"), *row, password=password)
+            else:
+                self.step("prepare", *row, password=password)
+        except KitError:
+            if not (self.own / "preparacion").exists():
+                secret.unlink()
+                self.own.rmdir()
+            raise
+        self.publish(self.own / "preparacion/request.json")
+        print("Paso 2 listo. Volvé con el pendrive a la primera computadora y hacé el paso 3 (firmar).")
+
+    def firmar(self, _arguments: argparse.Namespace) -> None:
+        """Back on the first computer: this drive and that host sign together."""
+        settings = self.settings()
+        mode = json.loads(self.paper("tramite.json").read_bytes())
+        authority, request = self.paper("authority.json"), self.paper("request.json")
+        print("Se va a autorizar este cuerpo nuevo:", json.loads(request.read_bytes())["body"]["origin"]["body_ref"])
+        theirs, password = self.own_holders()
+        ours, host_password = self.host_holders(settings)
+        intent, activation = self.fresh("intent.json"), self.fresh("activation.json")
+        if mode["recuperacion"]:
+            new = Path(settings["holders"]).parent / "raiz-nueva"
+            common = ["--authority", authority, "--recovery", self.paper("recovery.json"), "--request", request]
+            names = ("create-recovery-authorization-intent", "recovery-authorization-share",
+                     "aggregate-recovery-authorization")
+            signers = [(new / "1", host_password), (new / "2", host_password)]
+        else:
+            common = ["--authority", authority, "--request", request]
+            names = ("create-enrollment-intent", "enrollment-share", "aggregate-enrollment")
+            signers = [(theirs["root"], password), (ours["root"], host_password)]
+        self.step(names[0], *common, "--output", intent, "--ttl-seconds", TTL)
+        shares: list[Any] = []
+        for holder, secret in signers:
+            share = self.fresh("share.json")
+            self.step(names[1], *common, "--intent", intent, "--holder", holder, "--output", share, password=secret)
+            shares += ["--share", share]
+        self.step(names[2], *common, "--intent", intent, *shares, "--output", activation)
+        self.publish(activation)
+        print("Paso 3 listo. Llevá el pendrive a la computadora nueva y hacé el paso 4 (activar).")
+
+    def activar(self, _arguments: argparse.Namespace) -> None:
+        """On the new computer: turn the signature into the body's package."""
+        mode = json.loads(self.paper("tramite.json").read_bytes())
+        package = self.own / "paquete"
+        if package.exists():
+            raise KitError(f"Este paso ya se hizo: el cuerpo nuevo está en {package}.")
+        try:
+            password = (self.own / "clave").read_bytes()
+        except OSError as error:
+            raise KitError("En esta computadora no se hizo el paso 2.") from error
+        self.step("activate-recovery" if mode["recuperacion"] else "activate",
+                  "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
+                  "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
+                  "--output", package, password=password)
+        if not mode["recuperacion"]:
+            from .distributed_rebirth import create_rollout_bundle
+            self.publish(self.document("rollout.json", create_rollout_bundle(package)))
+        print(f"Paso 4 listo. El cuerpo nuevo quedó en {self.own}. Falta encenderlo: seguí la hoja.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="llave.sh", description="Llaves en un pendrive: ver LEEME.txt")
+    parser.add_argument("--drive", type=Path, required=True, help=argparse.SUPPRESS)
+    parser.add_argument("--work", type=Path, required=True, help=argparse.SUPPRESS)
+    parser.add_argument("--host", type=Path, default=HOST, help=argparse.SUPPRESS)
+    parser.add_argument("--own", type=Path, default=OWN, help=argparse.SUPPRESS)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--password-stdin", action="store_true", help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("probar", parents=[common], help="comprobar que las llaves abren")
+    ask = commands.add_parser("pedir", parents=[common], help="paso 1, en la computadora que tiene un cuerpo")
+    ask.add_argument("--recuperar", action="store_true", help="además cambia las llaves raíz: ver la hoja")
+    ask.add_argument("--si", action="store_true", help=argparse.SUPPRESS)
+    new = commands.add_parser("preparar", parents=[common], help="paso 2, en la computadora nueva")
+    new.add_argument("--nombre")
+    new.add_argument("--direccion")
+    new.add_argument("--puerto", type=int, default=22686)
+    commands.add_parser("firmar", parents=[common], help="paso 3, en la primera computadora")
+    commands.add_parser("activar", parents=[common], help="paso 4, en la computadora nueva")
+    arguments = parser.parse_args(argv)
+    os.umask(0o077)
+    kit = Kit(arguments.drive, arguments.work, arguments.host, arguments.own, arguments.password_stdin)
+    if arguments.command != "probar" and os.geteuid():
+        print("Este paso necesita permisos de administrador: escribí la línea con sudo adelante.", file=sys.stderr)
+        return 2
+    try:
+        getattr(kit, arguments.command)(arguments)
+        return 0
+    except KitError as error:
+        print(error, file=sys.stderr)
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelado.", file=sys.stderr)
+    except OSError as error:
+        print(f"No se pudo leer o escribir ({error.strerror}).", file=sys.stderr)
+    except (KeyError, TypeError, ValueError):
+        print("Un archivo del pendrive no se entiende: empezá de nuevo desde el paso 1.", file=sys.stderr)
+    return 1

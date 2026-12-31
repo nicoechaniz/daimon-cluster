@@ -1,0 +1,100 @@
+LLAVES DE UN DAIMON
+===================
+
+Qué es esto
+-----------
+Este pendrive guarda dos llaves: una RAÍZ y una de RECUPERACIÓN. Están cerradas
+con la contraseña que eligió su dueño. Sin esa contraseña no abren, y nadie
+puede recuperarla si se olvida.
+
+Solas no alcanzan. Para hacer algo hacen falta dos personas o computadoras que
+tengan llaves: este pendrive y otra que ya guarde las suyas.
+
+  Dos llaves raíz          suman un cuerpo nuevo. Los demás siguen igual.
+  Dos de recuperación      cambian las llaves raíz y dejan UN solo cuerpo,
+                           nuevo. TODOS los anteriores quedan de baja.
+
+Qué hace falta
+--------------
+Una computadora con Linux de 64 bits (Intel o AMD) y permisos de administrador.
+No se instala nada: los programas vienen en el pendrive y corren en memoria.
+
+Cómo abrir una terminal en el pendrive
+--------------------------------------
+Enchufá el pendrive y abrilo en el explorador de archivos. Clic derecho en un
+lugar vacío y "Abrir en una terminal". Si no aparece esa opción, abrí una
+terminal, escribí   cd    (con un espacio al final), arrastrá el pendrive
+adentro y apretá Enter.
+
+Todas las líneas de esta hoja se escriben ahí, tal cual, y terminan con Enter.
+
+Comprobar que las llaves andan (no cambia nada)
+-----------------------------------------------
+    bash llave.sh probar
+
+Pide la contraseña y tiene que contestar que las dos llaves abren.
+
+
+SUMAR UN CUERPO NUEVO
+=====================
+Sirve, por ejemplo, si se perdió una computadora y el daimon tiene que seguir
+en otra. Hacen falta dos computadoras:
+
+  A = la que todavía tiene un cuerpo que funciona y guarda sus propias llaves.
+  B = la nueva.
+
+El pendrive va y viene entre las dos. Entre el paso 2 y el paso 4 no pueden
+pasar más de 24 horas; si pasan, hay que empezar de nuevo.
+
+Si un paso falla no avances: leé lo que dice. Repetirlo no hace daño.
+Los pasos 1 y 3 piden la contraseña del pendrive cuando la necesitan.
+
+Paso 1, en A:
+    sudo bash llave.sh pedir
+
+Paso 2, en B:
+    sudo bash llave.sh preparar
+
+    Pregunta un nombre corto para B, sin espacios (por ejemplo: taller), y su
+    dirección en la red que comparten las computadoras del daimon.
+    Las llaves propias del cuerpo nuevo quedan en B y no salen de ahí.
+
+Paso 3, en A:
+    sudo bash llave.sh firmar
+
+    Muestra el nombre del cuerpo que va a autorizar. Fijate que sea el tuyo.
+
+Paso 4, en B:
+    sudo bash llave.sh activar
+
+    El cuerpo nuevo queda en /root/cuerpo-nuevo. Está autorizado, pero todavía
+    apagado.
+
+Encenderlo:
+    Esto lo hace el daimon desde A, u otra persona que sepa administrar
+    servidores. Decile: "el cuerpo nuevo está en /root/cuerpo-nuevo de B y la
+    hoja de alta está en el pendrive, en tramite/rollout.json. La guía es
+    guias/distributed-rebirth.md, desde Phase 3".
+
+
+SI SE PERDIERON O ROBARON LAS LLAVES RAÍZ
+=========================================
+Cuidado: esto da de baja a TODOS los cuerpos que hay hoy, también al de A.
+Usalo solo si ya no se puede confiar en las llaves raíz, o si no quedan dos.
+
+Son los mismos cuatro pasos, pero el primero se escribe así:
+
+    sudo bash llave.sh pedir --recuperar
+
+Pide escribir una palabra para confirmar. Después seguí con los pasos 2, 3 y 4.
+Las llaves raíz nuevas quedan en A, en una carpeta que se llama raiz-nueva, y
+la RAÍZ de este pendrive deja de servir: hay que hacer un pendrive nuevo.
+Para encenderlo, la guía es guias/distributed-rebirth.md, en
+"Recovery-quorum rebirth".
+
+
+Cuidarlo
+--------
+Guardalo en un lugar seguro, lejos de las computadoras del daimon, y no anotes
+la contraseña en el mismo lugar. Conviene probarlo una vez por año.
+Si lo perdés, avisá: se puede dejar sin efecto.

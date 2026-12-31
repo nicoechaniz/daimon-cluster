@@ -1,0 +1,162 @@
+"""The offer, the sealed packages and the writer's refusals, with synthetic keys."""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import io
+import json
+import socket
+import threading
+from pathlib import Path
+
+import pytest
+
+from clusterctl import holder_drive as H
+
+pytest.importorskip("daimon_matrix.operator_rebirth")
+SPEC = importlib.util.spec_from_file_location(
+    "holder_drive_writer", Path(__file__).resolve().parents[1] / "tools/holder_drive.py")
+W = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(W)
+PASSWORD = "cuatro palabras sueltas acá".encode()
+
+
+def source(base: Path, role: str, number: int) -> tuple[Path, Path]:
+    from daimon_matrix.keystore import EncryptedKeystore
+    from daimon_matrix.operator_rebirth import signing_descriptor
+    seed, password, head = bytes([number]) * 32, b"stored-password-%d" % number, "dm:identity:v1:synthetic"
+    directory = base / f"{role}-{number}"
+    directory.mkdir(mode=0o700)
+    EncryptedKeystore.create(directory / "holder.json", lambda: bytearray(password), control_head=head,
+                             secrets={f"{role}.signing.v1:{number}": seed})
+    (directory / "public-descriptor.json").write_text(json.dumps(
+        {"role": role, "key": signing_descriptor(seed), "control_head": head, "counter": 1}))
+    file = base / f"{role}-{number}.password"
+    file.write_bytes(password + b"\n")
+    return directory, file
+
+
+@pytest.fixture
+def holders(tmp_path):
+    tmp_path.chmod(0o700)
+    return H.load_sources([source(tmp_path, "root", 1), source(tmp_path, "recovery", 2)])
+
+
+def ask(holders, state, **request):
+    return H.answer(json.dumps(request).encode(), holders, state)
+
+
+def test_one_root_and_one_recovery_holder_are_required(tmp_path):
+    tmp_path.chmod(0o700)
+    root, other = source(tmp_path, "root", 1), source(tmp_path, "root", 3)
+    with pytest.raises(H.HolderDriveError, match="holder_source_repeated"):
+        H.load_sources([root, other])
+    with pytest.raises(H.HolderDriveError, match="holder_source_incomplete"):
+        H.load_sources([root])
+    root[1].write_text("another password")
+    with pytest.raises(H.HolderDriveError, match="holder_source_unavailable"):
+        H.load_sources([root])
+
+
+def test_the_offer_gives_only_sealed_packages_and_ends_when_they_were_read_back(holders, tmp_path):
+    state = {}
+    assert ask(holders, state, op="done", digest="x") == {"ok": False, "code": "holder_drive_not_read_back"}
+    assert ask(holders, state, op="seal", password=base64.b64encode(b"short").decode())["code"] == "holder_password_too_short"
+    reply = ask(holders, state, op="seal", password=base64.b64encode(PASSWORD).decode())
+    shown = json.dumps(reply)
+    for seed, _ in holders.values():
+        for form in (seed.hex(), base64.b64encode(seed).decode(), base64.urlsafe_b64encode(seed).decode().rstrip("=")):
+            assert form not in shown
+    files = {role: {name: base64.b64decode(data) for name, data in row.items()} for role, row in reply["files"].items()}
+    for role, row in files.items():
+        directory = tmp_path / ("drive-" + role)
+        directory.mkdir(mode=0o700)
+        for name, data in row.items():
+            (directory / name).write_bytes(data)
+            (directory / name).chmod(0o600)
+        assert H.check_sealed(directory, PASSWORD) == (role, holders[role][1])
+        with pytest.raises(H.HolderDriveError, match="holder_package_unreadable"):
+            H.check_sealed(directory, b"not that password")
+    assert ask(holders, state, op="done", digest="x")["ok"] is False and not state.get("done")
+    assert ask(holders, state, op="done", digest=H.digest(files)) == {"ok": True} and state["done"]
+
+
+@pytest.mark.parametrize("line", [b"", b"[]", b"{}", b'{"op":"open"}', b'{"op":"seal","password":"%"}', b'{"op":"seal"}'])
+def test_a_request_that_is_not_understood_gets_a_fixed_code(holders, line):
+    reply = H.answer(line, holders, {})
+    assert reply["ok"] is False and reply["code"] in {"holder_drive_request_invalid", "holder_drive_request_unknown"}
+
+
+def test_a_closed_channel_is_not_a_delivery(holders):
+    assert H.serve(io.BytesIO(b'{"op":"hello"}\n'), io.BytesIO(), holders) is False
+
+
+def test_a_package_for_a_host_is_owner_only_and_never_overwritten(tmp_path):
+    tmp_path.chmod(0o700)
+    password = tmp_path / "host.password"
+    password.write_bytes(b"a-random-host-password\n")
+    rows = [source(tmp_path, "root", 1), source(tmp_path, "recovery", 2)]
+    H.write_package(tmp_path / "own", rows, password)
+    assert {p.stat().st_mode & 0o777 for p in (tmp_path / "own").rglob("*.json")} == {0o600}
+    with pytest.raises(FileExistsError):
+        H.write_package(tmp_path / "own", rows, password)
+
+
+def test_the_channel_reaches_one_local_client_and_ends_with_the_far_end(tmp_path):
+    near, far = socket.socketpair()
+    path = tmp_path / "run/offer.sock"
+    ends = near.makefile("rb"), near.makefile("wb")
+    thread = threading.Thread(target=W.wait, args=(*ends, path))
+    thread.start()
+    while not path.exists():
+        pass
+    stream = far.makefile("rwb")
+    for text in ("one", "two"):
+        client = socket.socket(socket.AF_UNIX)
+        client.connect(str(path))
+        with client, client.makefile("rwb") as local:
+            local.write(text.encode() + b"\n")
+            local.flush()
+            assert stream.readline() == text.encode() + b"\n"
+            stream.write(b"reply\n")
+            stream.flush()
+            assert local.readline() == b"reply\n"
+    stream.close()
+    far.shutdown(socket.SHUT_RDWR)
+    thread.join(10)
+    assert not thread.is_alive() and not path.exists()
+    for item in (*ends, near, far):
+        item.close()
+
+
+def test_only_a_removable_usb_disk_is_a_candidate():
+    row = {"path": "/dev/sdz", "size": 10**9, "type": "disk", "tran": "usb", "rm": True}
+    others = [{**row, "tran": "sata"}, {**row, "tran": "mmc"}, {**row, "rm": False}, {**row, "size": 0},
+              {**row, "type": "part"}, {**row, "tran": None}]
+    assert W.drives([row, *others]) == [row]
+
+
+def test_what_a_system_leaves_by_itself_is_not_content(tmp_path):
+    (tmp_path / "lost+found").mkdir()
+    (tmp_path / "System Volume Information").mkdir()
+    (tmp_path / "System Volume Information/IndexerVolumeGuid").touch()
+    assert W.contents(tmp_path) == []
+    (tmp_path / "lost+found/#12").touch()
+    (tmp_path / ".Trash-1000").mkdir()
+    assert W.contents(tmp_path) == [".Trash-1000", "lost+found"]
+
+
+def test_noise_without_a_format_is_not_empty(tmp_path):
+    image = tmp_path / "image"
+    image.write_bytes(bytes(8 * 1024 * 1024))
+    assert W.blank(image, image.stat().st_size)
+    for offset in (3 * 1024 * 1024, 8 * 1024 * 1024 - 1):
+        data = bytearray(8 * 1024 * 1024)
+        data[offset] = 1
+        image.write_bytes(data)
+        assert not W.blank(image, len(data))
+
+
+def test_every_language_has_every_message():
+    catalog = json.loads((Path(W.__file__).parent / "holder_drive_messages.json").read_text())
+    assert len({frozenset(table) for table in catalog.values()}) == 1

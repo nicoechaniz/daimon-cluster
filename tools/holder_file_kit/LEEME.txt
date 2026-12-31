@@ -27,10 +27,12 @@ CUIDARLO
 - Se rompió, lo perdiste u olvidaste la contraseña: avisale a @DAIMON@. Mientras
   exista la computadora que guarda las originales, te puede dar otro archivo con
   otra contraseña. La contraseña olvidada no se puede recuperar.
-- Lo perdiste y alguien puede saber la contraseña: decíselo también. Un archivo
-  nuevo NO deja sin efecto el anterior, porque adentro están las mismas llaves.
-  Quien lo abra todavía necesita la llave de otra computadora: con @DAIMON@ hay
-  que cuidar esa y decidir si conviene cambiar las llaves.
+- Un archivo perdido HOY NO SE PUEDE ANULAR. Uno nuevo lleva las mismas llaves,
+  así que el viejo sigue sirviendo. Para usarlo, quien lo encuentre necesita las
+  tres cosas: el archivo, la contraseña y la llave que guarda otra computadora
+  de @DAIMON@. Por eso conviene una contraseña larga: cinco palabras al azar.
+  Si creés que alguien la sabe, avisale enseguida a @DAIMON@, para cuidar esa
+  otra llave.
 - No guardes la contraseña en el mismo celular.
 - Conviene comprobarlo una vez por año.
 

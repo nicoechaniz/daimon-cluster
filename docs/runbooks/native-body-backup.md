@@ -122,10 +122,14 @@ goes back to a copy of its conversation store, in a recovery or in the rollback
 of an update, that copy no longer matches. For every phone that follows it, in
 this order:
 
-1. send, or save elsewhere, what the app still holds unsent: the next step
-   deletes it;
-2. clear the app's data on the phone; and
-3. connect the phone again.
+1. before restoring, save every draft, pending message and attachment outside
+   the app and outside the store that goes back. Sending them to that same body
+   is not a substitute: the older copy does not hold what arrived after it, and
+   the app drops a draft once it sees it in the history;
+2. restore the store;
+3. clear the app's data on the phone, which deletes what was left there;
+4. connect the phone again; and
+5. send again what was saved.
 
 Tell the person before restoring, while they can still do the first step. A
 rollback that changes only the software and keeps the store does not need this.

@@ -14,12 +14,13 @@ import pytest
 from clusterctl import locks
 
 HOLD = ("import sys,time\nfrom clusterctl import locks\n"
-        "with locks.acquire(sys.argv[1], 'body', 'rebirth-start'):\n print('held', flush=True); time.sleep(60)")
+        "with locks.acquire(sys.argv[1], 'body', sys.argv[2], ends_with_process=sys.argv[2] == 'rebirth-start'):\n print('held', flush=True); time.sleep(60)")
 
 
 @pytest.fixture
-def held(tmp_path):
-    process = subprocess.Popen([sys.executable, "-c", HOLD, str(tmp_path)], stdout=subprocess.PIPE, text=True,
+def held(tmp_path, request):
+    operation = getattr(request, "param", "rebirth-start")
+    process = subprocess.Popen([sys.executable, "-c", HOLD, str(tmp_path), operation], stdout=subprocess.PIPE, text=True,
                                cwd=Path(locks.__file__).parents[1])
     assert process.stdout.readline() == "held\n"
     yield process
@@ -37,6 +38,18 @@ def test_a_start_that_was_killed_does_not_hold_the_next_one(tmp_path, held):
     with locks.acquire(tmp_path, "body", "rebirth-start") as taken:
         assert taken.stale_holder["pid"] == held.pid
     assert not (tmp_path / "locks/body.lock").exists()
+
+
+@pytest.mark.parametrize("held", ["park"], indirect=True)
+def test_what_an_ended_command_dispatched_keeps_its_grace_period(tmp_path, held):
+    """Its child may still be working: only the age releases it."""
+    held.kill()
+    held.wait()
+    with pytest.raises(locks.LockConflict):
+        with locks.acquire(tmp_path, "body", "wake", ends_with_process=True):
+            pass
+    with locks.acquire(tmp_path, "body", "wake", stale_ms=-1) as taken:
+        assert taken.stale_holder["operation"] == "park"
 
 
 def test_a_process_nobody_collected_yet_has_ended(tmp_path, held):

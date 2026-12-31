@@ -3,17 +3,20 @@
 A mutation on instance ``<name>`` must hold
 ``<state_dir>/locks/<name>.lock`` for its whole duration. The lock file
 is created atomically (``O_CREAT|O_EXCL``) and contains JSON:
-``{"operation", "pid", "ts_ms", "process"}``.
+``{"operation", "pid", "ts_ms"}``, and ``"process"`` for some holders.
 
 - Concurrent mutation on the same name -> ``LockConflict`` (CLI: exit 6,
   holder info in the error JSON).
 - A lock older than ``STALE_MS`` (10 min) is considered abandoned: it is
   broken and the operation proceeds; the previous holder is reported so
   the caller can note the break in the audit event.
-- So is a younger one whose holder process has ended, for example a start
-  that was stopped half-way. ``process`` names it exactly (boot, PID
-  namespace, PID and start time), so a reused PID is not taken for it. When
-  that cannot be told, only the age counts.
+- A holder that leaves no work behind when its process ends says so with
+  ``ends_with_process``: a body start, whose child is bound to it and holds
+  its own writer lock. A younger lock of such a holder is broken as soon as
+  that process has ended. ``process`` names it exactly (boot, PID namespace,
+  PID and start time), so a reused PID is not taken for it. For any other
+  operation, or when that cannot be told, only the age counts: what it
+  dispatched may still be running.
 """
 
 from __future__ import annotations
@@ -113,7 +116,14 @@ def _deciding(locks_dir: Path):
 
 
 @contextlib.contextmanager
-def acquire(state_dir: str | Path, name: str, operation: str, stale_ms: int = STALE_MS):
+def acquire(
+    state_dir: str | Path,
+    name: str,
+    operation: str,
+    stale_ms: int = STALE_MS,
+    *,
+    ends_with_process: bool = False,
+):
     """Acquire the per-instance lock; yields an ``AcquiredLock``.
 
     Raises ``LockConflict`` when a fresh lock is held by another operation.
@@ -122,14 +132,14 @@ def acquire(state_dir: str | Path, name: str, operation: str, stale_ms: int = ST
     locks_dir.mkdir(parents=True, exist_ok=True)
     path = locks_dir / f"{name}.lock"
     stale_holder = None
-    payload = json.dumps(
-        {
-            "operation": operation,
-            "pid": os.getpid(),
-            "ts_ms": int(time.time() * 1000),
-            "process": _self_process(),
-        }
-    )
+    record: dict[str, object] = {
+        "operation": operation,
+        "pid": os.getpid(),
+        "ts_ms": int(time.time() * 1000),
+    }
+    if ends_with_process:
+        record["process"] = _self_process()
+    payload = json.dumps(record)
     with _deciding(locks_dir):
         while True:
             try:

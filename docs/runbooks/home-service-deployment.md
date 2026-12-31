@@ -479,7 +479,7 @@ recovers it without operator repair, when all of this holds: the operation is
 still `prepared` (it never reached a reload), its retained candidate selects the
 same name and route, the current file is neither its preimage nor its candidate,
 and the gateway runs exactly the current file, checked again after authorization.
-The old operation stays as `stale-<preimage digest>.json`, within the same receipt
+The old operation stays as `stale-<operation digest>.json`, within the same receipt
 bound. If the current file already holds the route, it is recorded as complete
 without a reload; otherwise it is prepared again under the current guards. A
 different route or name, a file that is not the loaded one, a dry run, revoked

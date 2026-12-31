@@ -24,6 +24,8 @@ from .onboarding_custody import document
 from .onboarding_release import regular
 
 LIMIT = 65536
+# Private copies of the shared file; every other state entry is a small record.
+COPIES = {'before.caddyfile', 'candidate.caddyfile', 'observed.caddyfile'}
 
 
 def configuration(value):
@@ -175,7 +177,7 @@ class Routes:
         entries = list(self.state.iterdir())
         if (len(entries) > 24 or any(p.is_symlink() or not p.is_file() for p in entries)
                 or sum(p.stat().st_size for p in entries) > 512*1024
-                or any(p.stat().st_size > (LIMIT if p.name in {'before.caddyfile', 'candidate.caddyfile'} else 4096)
+                or any(p.stat().st_size > (LIMIT if p.name in COPIES else 4096)
                        for p in entries)):
             raise OnboardingError('conversation_route_capacity')
 
@@ -351,11 +353,9 @@ class Routes:
             return active
         if not authorize():
             raise OnboardingError('host_authorization_required')
-        record = self.state/('stale-'+active['before']+'.json')
-        if record.exists():
-            if operation(document(record)) != active:
-                raise OnboardingError('conversation_route_checkpoint_changed')
-        else:
+        # Named by its whole content: another route over the same preimage keeps its own.
+        record = self.state/('stale-'+digest(active)+'.json')
+        if not record.exists():
             if len(list(self.state.glob('*.json'))) >= 16:
                 raise OnboardingError('conversation_route_capacity')
             self._save(record, active)

@@ -24,7 +24,9 @@ from . import holder_file
 
 FAILED: Final = ("No se pudo. Puede ser que hayan pasado más de 24 horas o que se haya mezclado con un intento "
                  "anterior: empezá de nuevo desde el paso 1.")
-DAMAGED: Final = "El cuerpo de {} está incompleto o dañado. No cambié nada: pedí ayuda antes de seguir."
+DAMAGED: Final = "El cuerpo de {} está incompleto o dañado. No lo uses: pedí ayuda antes de seguir."
+EXISTS: Final = ("Ya hay un cuerpo nuevo en {}. No lo toqué y no sé si está completo. Si este paso ya te había dicho "
+                 "«Paso 4 listo», seguí la hoja. Si se cortó, pedí ayuda: no empieces de nuevo ni borres nada.")
 HOST: Final = Path("/etc/holder-file/host.json")
 OWN: Final = Path("/root/cuerpo-nuevo")
 TTL: Final = "86400"
@@ -382,38 +384,28 @@ class Kit:
                            "de nuevo desde el paso 1.")
         package = self.own / "paquete"
         if os.path.lexists(package):
-            print("El cuerpo nuevo ya estaba hecho. No lo toco: compruebo que esté entero y que sea de este trámite.")
-        else:
-            try:
-                password = (self.own / "clave").read_bytes()
-            except OSError as error:
-                raise KitError("En esta computadora no se hizo el paso 2 (preparar).") from error
-            self.step("activate-recovery" if mode["recuperacion"] else "activate",
-                      "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
-                      "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
-                      "--output", package, password=password)
-        rollout = self.checked(package, mode["recuperacion"])
+            raise KitError(EXISTS.format(package))
+        try:
+            password = (self.own / "clave").read_bytes()
+        except OSError as error:
+            raise KitError("En esta computadora no se hizo el paso 2 (preparar).") from error
+        self.step("activate-recovery" if mode["recuperacion"] else "activate",
+                  "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
+                  "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
+                  "--output", package, password=password)
+        # The answer of the installers, for the package that was just made from these papers.
+        from .distributed_rebirth import create_rollout_bundle
+        from .rebirth import installable_package
+        try:
+            installable_package(package)
+            rollout = None if mode["recuperacion"] else create_rollout_bundle(package)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+            raise KitError(DAMAGED.format(package)) from error
         if rollout is not None:
             self.publish(self.document("rollout.json", rollout))
         print(f"Paso 4 listo. El cuerpo nuevo quedó en {self.own}. Falta encenderlo: seguí la hoja.")
         if mode["recuperacion"]:
             print("También falta repartir las llaves raíz nuevas y hacer otro archivo de llaves: está en la hoja.")
-
-    def checked(self, package: Path, recovery: bool) -> dict[str, Any] | None:
-        """The package is what the installers accept and came from these papers. Its rollout, for an enrollment."""
-        from .distributed_rebirth import create_rollout_bundle
-        from .rebirth import installable_package
-        papers = {name: json.loads(self.paper(name).read_bytes()) for name in ("request.json", "activation.json")}
-        try:
-            made = installable_package(package)
-            mine = {"request.json": made.request, "activation.json": made.activation}
-            rollout = create_rollout_bundle(package) if not recovery and mine == papers else None
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
-            raise KitError(DAMAGED.format(package)) from error
-        if mine != papers:
-            raise KitError(f"En {package} hay un cuerpo de otro trámite. No cambié nada: fijate si trajiste la carpeta "
-                           "tramite correcta. Si querés hacer otro cuerpo, empezá de nuevo desde el paso 1.")
-        return rollout
 
 
 def main(argv: list[str] | None = None) -> int:

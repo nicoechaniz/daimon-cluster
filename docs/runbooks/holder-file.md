@@ -91,8 +91,11 @@ What to know:
 
 The sheet has the four steps to add a body; the programs do them without installing
 anything. They write the papers as the person who ran `sudo` and keep whatever had the
-same name. The last step can be repeated after an interruption: it checks the package
-it finds against the papers and only publishes what is missing. The steps produce an authorized package and `rollout.json`; starting the body
+same name. The last step runs once. If it finds a package already there, for example
+after an interruption, it leaves it alone, says that it cannot tell whether it is
+complete and sends the person for help: check it with `rebirth-rollout-create` for an
+enrollment, or with `rebirth-recovery-restore` for a recovery. The steps produce an
+authorized package and, for an enrollment, `rollout.json`; starting the body
 continues in [distributed rebirth](distributed-rebirth.md) from phase 3.
 
 ## Losing one

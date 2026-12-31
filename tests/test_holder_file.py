@@ -385,7 +385,7 @@ def test_the_lines_of_the_sheet_open_only_after_a_good_decryption(tmp_path, gpg,
     import re
     import subprocess
     sheet = (Path(W.__file__).parent / "holder_file_kit/LEEME.txt").read_text()
-    lines = re.search(r'^    \[ ! -e abierta.*?rm -rf "\$d"$', sheet, re.M | re.S)[0]
+    lines = re.search(r'^    \(\[ ! -e abierta.*?echo NO SE ABRIO$', sheet, re.M | re.S)[0]
     with W.tarfile.open(tmp_path / "good.tar", "w") as tar:
         info = W.tarfile.TarInfo("abierta/llave.sh")
         info.size = 2000
@@ -399,7 +399,7 @@ def test_the_lines_of_the_sheet_open_only_after_a_good_decryption(tmp_path, gpg,
     stub.write_text("#!/bin/sh\n" + gpg)
     stub.chmod(0o755)
     done = subprocess.run(["bash", "-c", lines], cwd=tmp_path, capture_output=True, text=True,
-                          env={"PATH": f"{stub.parent}:/usr/bin:/bin"})
+                          env={"PATH": f"{stub.parent}:/usr/bin:/bin", "d": "abierta"})
     assert done.stdout.split("\n")[-2] == ("ABIERTO BIEN" if opens else "NO SE ABRIO")
     found = sorted(x.name for x in (tmp_path / "abierta").glob("*"))
     assert found == (["llave.sh"] if opens else ["old"] if old else [])
@@ -453,69 +453,81 @@ def test_the_papers_are_written_as_the_person_who_ran_sudo(kit, monkeypatch):
 
 
 @pytest.fixture
-def activated(kit, tmp_path, monkeypatch):
-    """A real enrollment, with its package lost to a cut before the rollout was published."""
+def signed(kit, tmp_path, monkeypatch):
+    """The papers of a real enrollment, ready for the last step. `spoil` changes the package as it is made."""
     import shutil
 
     from tests.test_rebirth import _ceremony
     ceremony = tmp_path / "ceremony"
     ceremony.mkdir(mode=0o700)
     made = _ceremony(ceremony, provision_visibility=False)["package"]
-    package, steps = kit.own / "paquete", []
+    kit.package, kit.steps, kit.spoil = kit.own / "paquete", [], lambda: None
 
     def step(command, *_arguments, password=None):
-        steps.append(command)
-        shutil.copytree(made, package)
+        kit.steps.append(command)
+        shutil.copytree(made, kit.package)
+        kit.spoil()
     monkeypatch.setattr(kit, "step", step)
     kit.own.chmod(0o700)
     (kit.own / "clave").write_text("x")
     kit.new_papers()
     kit.publish(kit.document("tramite.json", {"recuperacion": False}), kit.document("base-runtime.json", {}),
                 made / "request.json", made / "activation.json")
-    from clusterctl import holder_file_kit as K
-    put = K.put
-
-    def fail(*_arguments):
-        raise OSError(5, "I/O")
-    monkeypatch.setattr(K, "put", fail)
-    with pytest.raises(OSError):
-        kit.activar(None)
-    monkeypatch.setattr(K, "put", put)
-    assert package.exists() and not (kit.papers / "rollout.json").exists() and steps == ["activate"]
-    yield package
-    assert steps == ["activate"]  # never repeated
+    return kit
 
 
-def test_a_cut_after_the_activation_only_publishes_what_is_missing(kit, activated, tmp_path):
+def test_the_last_step_hands_over_what_the_installer_takes(signed, tmp_path, capsys):
     import uuid
 
     from clusterctl.distributed_rebirth import create_rollout_bundle, install_distributed_target
-    for _ in range(2):
-        kit.activar(None)
-        assert json.loads((kit.papers / "rollout.json").read_text()) == create_rollout_bundle(activated)
-    assert len(list(kit.papers.iterdir())) == 5
+    signed.activar(None)
+    assert "Paso 4 listo" in capsys.readouterr().out
+    rollout = json.loads((signed.papers / "rollout.json").read_text())
+    assert rollout == create_rollout_bundle(signed.package)
     (tmp_path / "state").mkdir(mode=0o700)
-    assert install_distributed_target(tmp_path / "state", activated, json.loads((kit.papers / "rollout.json").read_text()),
+    assert install_distributed_target(tmp_path / "state", signed.package, rollout,
                                       idempotency_key=str(uuid.uuid4()))["embodiment_id"]
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+def test_a_package_that_was_already_there_is_left_alone_and_never_called_ready(signed, capsys, monkeypatch, recovery):
+    from clusterctl import holder_file_kit as K
+    from clusterctl.rebirth import _directory_manifest
+
+    def cut(*_arguments):
+        raise OSError(5, "I/O")
+    with monkeypatch.context() as broken:
+        broken.setattr(K, "put", cut)
+        with pytest.raises(OSError):
+            signed.activar(None)
+    if recovery:
+        from daimon_matrix.operator_rebirth import RECOVERY_ACTIVATION_SCHEMA
+        (signed.papers / "tramite.json").write_text('{"recuperacion": true}')
+        (signed.papers / "activation.json").write_text(json.dumps({"schema": RECOVERY_ACTIVATION_SCHEMA}))
+    before, papers = _directory_manifest(signed.package), sorted(signed.papers.iterdir())
+    capsys.readouterr()
+    for _ in range(2):
+        with pytest.raises(K.KitError, match="no sé si está completo.*pedí ayuda"):
+            signed.activar(None)
+    assert _directory_manifest(signed.package) == before and sorted(signed.papers.iterdir()) == papers
+    assert not (signed.papers / "rollout.json").exists() and "listo" not in capsys.readouterr().out
+    assert signed.steps == ["activate"]
 
 
 @pytest.mark.parametrize("lost", ["runtime/host-clients", "runtime/host-clients/curator/capability.key",
                                   "runtime/custody.json", "target-profile.json", "receipt.json"])
-def test_a_package_that_no_installer_accepts_is_not_declared_done(kit, activated, tmp_path, capsys, lost):
+def test_a_package_that_no_installer_accepts_is_not_declared_done(signed, tmp_path, capsys, lost):
     from clusterctl import holder_file_kit as K
     from clusterctl.rebirth import RebirthInstallError, install_rebirth_package
-    (activated / lost).rename(tmp_path / "lost")
-    with pytest.raises(RebirthInstallError):
-        install_rebirth_package(tmp_path / "state", activated, {}, idempotency_key="lost")
+    signed.spoil = lambda: (signed.package / lost).rename(tmp_path / "lost")
     with pytest.raises(K.KitError, match="incompleto"):
-        kit.activar(None)
-    assert not (kit.papers / "rollout.json").exists() and "Paso 4 listo" not in capsys.readouterr().out
-    (tmp_path / "lost").rename(activated / lost)
-    kit.activar(None)
-    assert (kit.papers / "rollout.json").exists()
+        signed.activar(None)
+    assert not (signed.papers / "rollout.json").exists() and "listo" not in capsys.readouterr().out
+    with pytest.raises(RebirthInstallError):
+        install_rebirth_package(tmp_path / "state", signed.package, {}, idempotency_key="lost")
 
 
-def test_the_last_step_asks_the_same_function_as_the_installers(kit, activated, tmp_path, monkeypatch):
+def test_the_last_step_asks_the_same_function_as_the_installers(signed, tmp_path, monkeypatch):
     from clusterctl import distributed_rebirth, rebirth
     from clusterctl import holder_file_kit as K
 
@@ -523,24 +535,19 @@ def test_the_last_step_asks_the_same_function_as_the_installers(kit, activated, 
         raise rebirth.RebirthInstallError("a_new_requirement")
     monkeypatch.setattr(rebirth, "installable_package", refused)
     monkeypatch.setattr(distributed_rebirth, "installable_package", refused)
-    for install in (lambda: rebirth.install_rebirth_package(tmp_path / "state", activated, {}, idempotency_key="new"),
-                    lambda: distributed_rebirth.install_distributed_target(tmp_path / "state", activated, {},
-                                                                           idempotency_key="new")):
+    with pytest.raises(K.KitError, match="incompleto"):
+        signed.activar(None)
+    for install in (lambda: rebirth.install_rebirth_package(tmp_path / "state", signed.package, {}, idempotency_key="n"),
+                    lambda: distributed_rebirth.install_distributed_target(tmp_path / "state", signed.package, {},
+                                                                           idempotency_key="n")):
         with pytest.raises(rebirth.RebirthInstallError, match="a_new_requirement"):
             install()
-    with pytest.raises(K.KitError, match="incompleto"):
-        kit.activar(None)
-    assert not (kit.papers / "rollout.json").exists()
+    assert not (signed.papers / "rollout.json").exists()
 
 
-@pytest.mark.parametrize(("name", "value", "reason"), [
-    ("tramite.json", {"recuperacion": True}, "mezcla"),
-    ("request.json", {"request_id": "other"}, "otro trámite"),
-])
-def test_mixed_papers_do_not_change_the_handoff(kit, activated, capsys, name, value, reason):
+def test_papers_of_another_operation_do_not_reach_the_activation(signed, capsys):
     from clusterctl import holder_file_kit as K
-    (kit.papers / name).write_text(json.dumps(value))
-    with pytest.raises(K.KitError, match=reason):
-        kit.activar(None)
-    said = capsys.readouterr().out
-    assert not (kit.papers / "rollout.json").exists() and "listo" not in said and "raíz" not in said
+    (signed.papers / "tramite.json").write_text('{"recuperacion": true}')
+    with pytest.raises(K.KitError, match="mezcla"):
+        signed.activar(None)
+    assert not signed.steps and not signed.package.exists() and "listo" not in capsys.readouterr().out

@@ -51,11 +51,11 @@ hace falta para copiar; el archivo también sirve si lo tenés en otro lado.
 
    Ahora copiá estas cinco juntas de esta hoja, pegalas y apretá Enter:
 
-    [ ! -e abierta ] && d=$(mktemp -d -p .) &&
-    gpg --no-symkey-cache -o $d/a.tar -d @ARCHIVO@ &&
-    tar -xf $d/a.tar -C $d &&
-    mv -T $d/abierta abierta &&
-    echo ABIERTO BIEN || echo NO SE ABRIO; rm -rf "$d"
+    ([ ! -e abierta ] && d=$(mktemp -d -p .) && trap 'rm -rf "$d"' EXIT &&
+    gpg --no-symkey-cache -o "$d/a.tar" -d @ARCHIVO@ &&
+    tar -xf "$d/a.tar" -C "$d" &&
+    mv -T "$d/abierta" abierta) &&
+    echo ABIERTO BIEN || echo NO SE ABRIO
 
    Aparece un recuadro que pide la contraseña del archivo. Si no aparece, no la
    escribas: quedaría a la vista. Apretá Ctrl+C, escribí
@@ -140,7 +140,8 @@ Paso 4, en B:
     sudo bash llave.sh activar
 
     El cuerpo nuevo queda en /root/cuerpo-nuevo. Está autorizado, pero todavía
-    apagado. Si este paso se corta, se puede repetir: sigue desde donde quedó.
+    apagado. Este paso se hace una sola vez: si se corta y después dice que ya
+    hay un cuerpo nuevo, no borres nada ni empieces de nuevo. Pedí ayuda.
 
 Encenderlo:
     Llevá "tramite" de B a A una vez más. Lo que sigue lo hace el daimon desde

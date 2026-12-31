@@ -90,8 +90,10 @@ Entre una y otra viaja la carpeta "tramite". Aparece dentro de
 @CARPETA@, al lado de "abierta", y no tiene nada secreto. Llevarla es
 copiarla al celular (o a un pendrive), dentro de la carpeta @CARPETA@,
 y de ahí a @CARPETA@ de la otra computadora. Si ya hay una "tramite"
-vieja en el destino, borrala antes de copiar la nueva. No la lleves vacía: al
-terminar el paso 1 tiene tres archivos, y cada paso le suma alguno.
+vieja en el destino, borrala antes de copiar la nueva. Copiala con el
+explorador de archivos, no desde la terminal. Después abrí la copia y fijate que
+estén todos los archivos: al terminar el paso 1 son tres, y cada paso puede
+sumar alguno.
 
 Entre el paso 2 y el paso 4 no pueden pasar más de 24 horas; si pasan, hay que
 empezar de nuevo. Si un paso falla no avances: leé lo que dice. Si repetís un
@@ -108,6 +110,7 @@ Paso 2, en B:
     Pregunta un nombre corto para B, sin espacios (por ejemplo: taller).
     Después muestra la dirección de A y las de B, y hay que escribir la de B
     que esté en la misma red: casi siempre empieza con los mismos números.
+    Si aparece una sola, es esa.
     Al final muestra un código de doce números. Anotalo: lo pide el paso 3.
     Las llaves propias del cuerpo nuevo quedan en B y no salen de ahí.
 

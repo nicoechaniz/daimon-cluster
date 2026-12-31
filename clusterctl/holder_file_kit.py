@@ -81,7 +81,8 @@ class Kit:
         try:
             data = source.read_bytes()
         except OSError as error:
-            raise KitError(f"Todavía falta el paso {STEP.get(source.name, source.name)}.") from error
+            raise KitError(f"Todavía falta el paso {STEP.get(source.name, source.name)}, o la carpeta tramite no se copió "
+                           f"entera: no está {source.name}.") from error
         target.write_bytes(data)
         return target
 

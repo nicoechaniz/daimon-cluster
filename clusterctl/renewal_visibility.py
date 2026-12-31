@@ -4,7 +4,8 @@ A visibility installation is signed over the exact runtime bundle digest. An
 automatic operator-profile renewal publishes a successor bundle, so the body's
 next signed start refuses the installation unless the owner re-attests it. This
 helper re-issues it with the SDK that serves the runtime, only when the
-installation was bound to the bundle that a published automatic renewal replaced.
+installation was bound to the bundle that a published automatic renewal replaced,
+or was signed under a manifest that an enrollment or retirement has since replaced.
 Every other mismatch is left alone and reported.
 """
 from __future__ import annotations
@@ -53,6 +54,17 @@ def renewed_from(root, installed_sha256):
     return False
 
 
+def signed_before_enrollment(bundle, envelope):
+    """The being gained or lost a body since: the installation names an earlier manifest.
+
+    A rollout applied by hand retains no replaced bundle beside the runtime. The
+    signature itself is verified in the runtime's own history before signing again.
+    """
+    named = envelope.get('binding', {}).get('body', {}).get('manifest_hash')
+    return isinstance(named, str) and any(
+        digest(epoch['manifest']) == named for epoch in bundle.get('authority_history', []))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True)
@@ -62,12 +74,14 @@ def main(argv=None):
     root, installation = args.source, args.installation
     password = bytearray()
     try:
-        bundle_sha256 = digest(read_document(root / 'runtime.json'))
-        installed = read_document(installation)['document']['application_sha256']
+        bundle = read_document(root / 'runtime.json')
+        bundle_sha256 = digest(bundle)
+        envelope = read_document(installation)
+        installed = envelope['document']['application_sha256']
         if installed == bundle_sha256:
             emit({'state': 'current'})
             return 0
-        if not renewed_from(root, installed):
+        if not (renewed_from(root, installed) or signed_before_enrollment(bundle, envelope)):
             emit({'state': 'unrelated'})
             return UNRELATED_EXIT
         with os.fdopen(os.dup(args.password_fd), 'rb') as stream:

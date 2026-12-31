@@ -287,6 +287,33 @@ def test_reconcile_reports_unrelated_and_failed_installations(tmp_path, capsys):
     assert rebirth_renewal.reconcile_visibility({'visibility': None}) == {'state': 'none'}
 
 
+def test_the_tribe_mailbox_is_reconciled_with_the_sdk_that_serves_it(tmp_path, capsys):
+    source = {**_host_source(tmp_path), 'tribe': tmp_path / 'tribe'}
+    seen = []
+
+    def run(command, **options):
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0, b'{"state": "reissued"}\n', b'')
+
+    try:
+        assert rebirth_renewal.reconcile_tribe(source, run=run) == {'state': 'reissued'}
+    finally:
+        os.close(source['password_fd'])
+    assert str(rebirth_renewal.TRIBE_HELPER) in seen[0] and str(tmp_path / 'tribe') in seen[0]
+    assert '"tribe": {"state": "reissued"}' in capsys.readouterr().err
+    assert rebirth_renewal.reconcile_tribe({'tribe': None}) == {'state': 'none'}
+    assert rebirth_renewal._selected_tribe(tmp_path / 'tribe') is None
+
+
+def test_visibility_signed_before_an_enrollment_is_recognized():
+    manifest = {'revision': 1}
+    bundle = {'authority_history': [{'manifest': manifest}]}
+    named = {'binding': {'body': {'manifest_hash': renewal_visibility.digest(manifest)}}}
+    assert renewal_visibility.signed_before_enrollment(bundle, named)
+    assert not renewal_visibility.signed_before_enrollment({}, named)
+    assert not renewal_visibility.signed_before_enrollment(bundle, {'document': {}})
+
+
 def test_matrix_host_start_keeps_its_observer_and_visibility(monkeypatch, capsys):
     process = _Process(code=0)
     process.stopped.set()
@@ -302,7 +329,7 @@ def test_matrix_host_start_keeps_its_observer_and_visibility(monkeypatch, capsys
     monkeypatch.setattr(rebirth_host, 'wait_rebirth_host_shutdown', lambda p: None)
     monkeypatch.setattr(rebirth_renewal.signal, 'signal', lambda *a: None)
     assert rebirth_renewal.main(HOST_ARGS) == 0
-    assert seen['prestart'][2:] == (Path('/r.json'), 9, Path('/v/installation.json'))
+    assert seen['prestart'][2:] == (Path('/r.json'), 9, Path('/v/installation.json'), None)
     assert seen['options'] == {'admission_body_observer': True,
                                'visibility_installation': Path('/v/installation.json')}
 

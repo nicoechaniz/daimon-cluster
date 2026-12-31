@@ -616,7 +616,7 @@ def run(argv=None, adapter=None) -> int:
                 runtime_root=args.runtime_root,
             )
             print(
-                json.dumps(result, indent=2)
+                rebirth.canonical_bytes(result).decode()  # rebirth-target-admit reads it as is
                 if args.json
                 else f"{result['embodiment_id']} {result['state']}"
             )

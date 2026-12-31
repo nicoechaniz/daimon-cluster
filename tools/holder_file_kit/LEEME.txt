@@ -50,7 +50,10 @@ hace falta para copiar; el archivo también sirve si lo tenés en otro lado.
     cd ~/@CARPETA@
     gpg --no-symkey-cache -d @ARCHIVO@ | tar -x
 
-   Pide la contraseña del archivo. Queda una carpeta nueva, "abierta". Las
+   Aparece un recuadro que pide la contraseña del archivo. Si no aparece, no la
+   escribas: quedaría a la vista. Apretá Ctrl+C, escribí
+   gpgconf --kill gpg-agent    y repetí la segunda línea.
+   Al terminar queda una carpeta nueva, "abierta". Las
    llaves de adentro siguen cerradas con la misma contraseña.
    Si dice que no existe gpg, instalá el paquete gnupg.
 4. Escribí:

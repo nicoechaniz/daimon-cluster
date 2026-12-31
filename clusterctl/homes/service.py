@@ -1787,6 +1787,11 @@ def handler(app, *, owner=False):
                         if parts[3].startswith('style-') and str(error) in (
                                 'design_revision_conflict','design_selection_conflict','design_operation_conflict'):
                             self.respond(409,{'error':str(error)});return
+                        # The authenticated owner learns the closed reason of its
+                        # own deployment; anything else stays a plain denial.
+                        if (parts[3] in ('service-deploy', 'service-finalize')
+                                and re.fullmatch(r'service_[a-z0-9_]{1,72}', str(error))):
+                            self.respond(409,{'error':str(error)});return
                         raise
                     self.respond(200,result)
                     return

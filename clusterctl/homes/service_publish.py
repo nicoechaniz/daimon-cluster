@@ -9,22 +9,64 @@ import argparse
 import importlib.util
 import json
 import os
-import signal
 from pathlib import Path
+import re
+import signal
+import stat
 import time
 from types import SimpleNamespace
+import urllib.error
 import urllib.request
 from urllib.parse import quote, urlsplit
 
 from ..onboarding_release import regular
 from .service_package import request
+from .service_routes import reason
+
+
+class NotSent(Exception):
+    """Refused here, before any request left: nothing can have changed."""
+
+
+def local(step, *args, **options):
+    try:
+        return step(*args, **options)
+    except (ValueError, KeyError, OSError) as error:
+        raise NotSent(reason(error)) from None
+
+
+def owner_file(path, limit):
+    """An owner's file, naming the permission that must change when that is the cause."""
+    try:
+        return regular(path, uid=os.geteuid(), limit=limit)
+    except ValueError as error:
+        try:
+            mode = os.stat(path, follow_symlinks=False).st_mode
+        except OSError as missing:
+            raise NotSent(f'{path.name}: {reason(missing)}') from None
+        if stat.S_ISREG(mode) and mode & 0o022:
+            raise NotSent(f'{path.name}: permissions {stat.S_IMODE(mode):04o}, 0600 required') from None
+        raise NotSent(f'{path.name}: {reason(error)}') from None
+    except OSError as error:
+        raise NotSent(f'{path.name}: {reason(error)}') from None
+
+
+def refusal(error):
+    """The owner adapter's own closed reason; never its URL, headers or other text."""
+    try:
+        code = json.loads(error.read(4096))['error'] if error.code == 409 else ''
+    except (ValueError, KeyError, TypeError, OSError):
+        code = ''
+    return code if re.fullmatch(r'service_[a-z0-9_]{1,72}', str(code)) else 'service_owner_adapter_refused'
 
 
 def publish(publisher, binding, value, *, seconds=480):
-    request(value)
+    local(request, value)
     deadline = time.monotonic() + seconds
 
-    def owner_call(selected_binding, operation, payload):
+    sent = False
+
+    def prepare(selected_binding, operation, payload):
         access = selected_binding['access']
         destination = urlsplit(access['owner_url'])
         if (destination.scheme != 'http' or destination.hostname != '127.0.0.1'
@@ -36,9 +78,19 @@ def publish(publisher, binding, value, *, seconds=480):
             raise TimeoutError('service_publication_deadline')
         url = access['owner_url'].rstrip('/') + '/owner/' + quote(access['home_ref'], safe='') + '/' + operation
         token = publisher.private_token(access['owner_token_file'])
-        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                    headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
-        with urllib.request.build_opener(publisher.NoRedirect).open(req, timeout=remaining) as response:
+        return urllib.request.Request(url, data=json.dumps(payload).encode(),
+                    headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}), remaining
+
+    def owner_call(*call):
+        # Only what fails before the first request may say that nothing left.
+        nonlocal sent
+        req, remaining = prepare(*call) if sent else local(prepare, *call)
+        sent = True
+        try:
+            response = urllib.request.build_opener(publisher.NoRedirect).open(req, timeout=remaining)
+        except urllib.error.HTTPError as error:
+            raise ValueError(refusal(error)) from None
+        with response:
             raw = response.read(65537)
             if len(raw) > 65536:
                 raise ValueError('service_result_capacity')
@@ -85,20 +137,24 @@ def main():
     # plus the existing publisher's file lock and local I/O.
     signal.alarm(480)
     try:
-        regular(args.publisher, uid=os.geteuid(), limit=256*1024)
+        owner_file(args.publisher, 256*1024)
         spec = importlib.util.spec_from_file_location('own_home_publisher', args.publisher)
         if spec is None or spec.loader is None:
-            raise ValueError('service_existing_publisher_required')
+            raise NotSent('service_existing_publisher_required')
         publisher = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(publisher)
-        value = json.loads(regular(args.request, uid=os.geteuid(), limit=65536))
-        result = publish(publisher, publisher.read_binding(args.binding), value)
+        value = local(json.loads, owner_file(args.request, 65536))
+        result = publish(publisher, local(publisher.read_binding, args.binding), value)
         print(json.dumps(result))
         if result['state'] != 'complete':
             raise SystemExit(2)
-    except (ValueError, KeyError, OSError, TimeoutError):
-        # Do not print credential-bearing HTTP exceptions or provider output.
-        print(json.dumps({'state': 'unconfirmed', 'action': 'inspect the retained request; retry the same request only'}))
+    except NotSent as error:
+        print(json.dumps({'state': 'not-sent', 'error': str(error),
+                          'action': 'nothing was sent; correct the cause and run it again'}))
+        raise SystemExit(3) from None
+    except (ValueError, KeyError, OSError, TimeoutError) as error:
+        # Only a closed code; never credential-bearing HTTP or provider text.
+        print(json.dumps({'state': 'unconfirmed', 'error': reason(error), 'action': 'inspect the retained request; retry the same request only'}))
         raise SystemExit(2) from None
 
 

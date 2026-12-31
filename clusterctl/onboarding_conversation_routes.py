@@ -24,6 +24,8 @@ from .onboarding_custody import document
 from .onboarding_release import regular
 
 LIMIT = 65536
+# Private copies of the shared file; every other state entry is a small record.
+COPIES = {'before.caddyfile', 'candidate.caddyfile', 'observed.caddyfile'}
 
 
 def configuration(value):
@@ -175,7 +177,7 @@ class Routes:
         entries = list(self.state.iterdir())
         if (len(entries) > 24 or any(p.is_symlink() or not p.is_file() for p in entries)
                 or sum(p.stat().st_size for p in entries) > 512*1024
-                or any(p.stat().st_size > (LIMIT if p.name in {'before.caddyfile', 'candidate.caddyfile'} else 4096)
+                or any(p.stat().st_size > (LIMIT if p.name in COPIES else 4096)
                        for p in entries)):
             raise OnboardingError('conversation_route_capacity')
 
@@ -310,6 +312,66 @@ class Routes:
         self._save(self.state/'active.json', active)
         return active
 
+    def _loaded(self, process, raw):
+        """The gateway runs exactly these bytes, and the shared file still holds them.
+
+        A private copy is adapted, so an edit made and undone meanwhile cannot
+        stand in for the bytes that the caller composed with.
+        """
+        copy = self.state/'observed.caddyfile'
+        atomic(copy, raw, mode=0o600)
+        return self._adapt(process, copy) == self._live(process) and self._read() == raw
+
+    def _same_route(self, active, request, block):
+        """The retained candidate selects this same name and route."""
+        if active['name'] != request['name']:
+            return False
+        candidate = regular(self.state/'candidate.caddyfile', uid=os.geteuid(), limit=LIMIT)
+        if hashlib.sha256(candidate).hexdigest() != active['after']:
+            raise OnboardingError('conversation_route_checkpoint_changed')
+        try:
+            # Composing over an own block accepts it, or its known predecessor,
+            # and refuses any other one.
+            self.compose(candidate, request, block, self.value['anchor'])
+        except ValueError:
+            return False
+        return True
+
+    def _release_stale(self, active, request, block, pins, before, after, process, *, apply, authorize):
+        """Close a candidate that a later edit of the shared file made impossible.
+
+        `prepared` precedes every reload. When the same route is selected again,
+        the file is neither its preimage nor its candidate, and the gateway runs
+        exactly that file, this candidate can never be published. Its record
+        stays. A route that the edit kept and loaded is recorded as complete;
+        otherwise it is prepared again over the current file.
+        """
+        if (not active or not apply or active['phase'] != 'prepared'
+                or hashlib.sha256(before).hexdigest() in (active['before'], active['after'])
+                or not self._same_route(active, request, block)
+                or not self._loaded(process, before)):
+            return active
+        if not authorize():
+            raise OnboardingError('host_authorization_required')
+        # Named by its whole content: another route over the same preimage keeps its own.
+        record = self.state/('stale-'+digest(active)+'.json')
+        if not record.exists():
+            if len(list(self.state.glob('*.json'))) >= 16:
+                raise OnboardingError('conversation_route_capacity')
+            self._save(record, active)
+        # Authorization can take long: prove the same bytes again before release.
+        if not self._loaded(process, before):
+            raise OnboardingError('conversation_route_runtime_unconfirmed')
+        if before != after:
+            (self.state/'active.json').unlink()
+            return None
+        now = hashlib.sha256(before).hexdigest()
+        done = dict(active, pins=pins, phase='complete', before=now, after=now,
+                    adapted=self._adapt(process, self.state/'observed.caddyfile'), loaded_process=process)
+        self._save(self.state/(request['name']+'.json'), done)
+        self._save(self.state/'active.json', done)
+        return done
+
     def reconcile(self, request, listener, home_backend, *, apply, authorize):
         block = self.render(request, listener, home_backend)
         pins = digest(dict(request=request, listener=listener, home_backend=home_backend,
@@ -320,6 +382,8 @@ class Routes:
             process = self._process()
             before = self._read()
             after = self.compose(before, request, block, self.value['anchor'])
+            active = self._release_stale(active, request, block, pins, before, after, process,
+                                         apply=apply, authorize=authorize)
             if active and active.get('phase') != 'complete' and active.get('pins') != pins:
                 if self._finish(active, process):
                     active = None
@@ -336,7 +400,7 @@ class Routes:
                     # exact selected route stays loaded. Observe that no-op;
                     # preserve the original receipt and never reload it again.
                     if (recorded['phase'] == 'complete' and before == after
-                            and self._adapt(process, self.path) == self._live(process)):
+                            and self._loaded(process, before)):
                         return {'state':'complete', 'route_loaded':True}
                     raise OnboardingError('existing_conversation_route_preserved')
             if active and active.get('pins') == pins and active.get('phase') != 'complete':
@@ -345,13 +409,13 @@ class Routes:
                 if active['phase'] == 'reload-intent':
                     return {'state':'waiting', 'reason':'conversation_route_reload_unconfirmed'}
             elif before == after:
-                if self._adapt(process, self.path) != self._live(process):
+                if not self._loaded(process, before):
                     return {'state':'waiting', 'reason':'conversation_route_runtime_unconfirmed'}
                 return {'state':'complete', 'route_loaded':True}
             elif not apply:
                 return {'state':'absent'}
             else:
-                if self._adapt(process, self.path) != self._live(process):
+                if not self._loaded(process, before):
                     raise OnboardingError('conversation_route_runtime_unconfirmed')
                 receipts = [p for p in self.state.glob('*.json') if p.name != 'active.json']
                 if not receipt.exists() and len(receipts) >= 16:

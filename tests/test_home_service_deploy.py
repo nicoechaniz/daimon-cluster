@@ -1,6 +1,7 @@
 """Own HTTP deployment: real file/registry/HTTP boundaries, simulated system manager."""
 
 from copy import deepcopy
+import json
 import io
 import os
 from pathlib import Path
@@ -1091,6 +1092,116 @@ def test_one_command_uses_existing_link_sync_and_exact_completed_retry(
         assert publish(publisher, binding, value)["retained"]
     assert publisher.owner_request is None
     assert worker.restarts == 1 and len(links) == 1
+
+
+def run_publish(monkeypatch, capsys, *argv):
+    import sys
+    from clusterctl.homes import service_publish
+
+    monkeypatch.setattr(sys, "argv", ["daimon-home-service", *map(str, argv)])
+    with pytest.raises(SystemExit) as stopped:
+        service_publish.main()
+    return stopped.value.code, json.loads(capsys.readouterr().out)
+
+
+def owner_files(tmp_path, value, url="http://127.0.0.1:9"):
+    """The smallest real publisher module, binding and request an owner holds."""
+    publisher, binding, manifest = (tmp_path / n for n in ("home.py", "binding.json", "deployment.json"))
+    publisher.write_text(
+        "import json, urllib.request\nfrom pathlib import Path\n"
+        "NoRedirect = urllib.request.HTTPRedirectHandler\nowner_request = None\n"
+        "def private_token(_): return 'own-test-token'\n"
+        "def read_binding(path): return json.loads(Path(path).read_text())\n"
+    )
+    binding.write_text(json.dumps({"access": {"owner_url": url, "home_ref": "one", "owner_token_file": "unused"}}))
+    manifest.write_text(json.dumps(value))
+    for file in (publisher, binding, manifest):
+        file.chmod(0o600)
+    return ["--publisher", publisher, "--binding", binding, "--request", manifest], manifest
+
+
+@pytest.mark.parametrize("case", ["permissions", "invalid", "missing", "adapter", "token"])
+def test_a_local_refusal_says_that_nothing_was_sent(setup, tmp_path, monkeypatch, capsys, case):
+    value = setup[-1]
+    argv, manifest = owner_files(tmp_path, dict(value, schema="other") if case == "invalid" else value)
+    if case == "permissions":
+        manifest.chmod(0o664)
+    if case == "missing":
+        manifest.unlink()
+    if case == "adapter":
+        argv, _ = owner_files(tmp_path, value, "https://elsewhere.example")
+    if case == "token":
+        publisher = argv[1]
+        publisher.write_text(publisher.read_text().replace(
+            "return 'own-test-token'", "return Path('/nonexistent/token').read_text()"))
+    code, answer = run_publish(monkeypatch, capsys, *argv)
+    assert code == 3 and answer["state"] == "not-sent"
+    if case == "permissions":
+        assert answer["error"] == "deployment.json: permissions 0664, 0600 required"
+
+
+def test_an_owner_refusal_after_sending_keeps_its_closed_reason(setup, tmp_path, monkeypatch, capsys):
+    _, _, conf, raw, _, artifact, value = setup
+    app, _ = app_fixture(tmp_path, conf, raw, artifact)
+    unknown = dict(value, package=dict(value["package"], version="f" * 64))
+    with serving(handler(app, owner=True)) as url:
+        argv, _ = owner_files(tmp_path, unknown, url)
+        code, answer = run_publish(monkeypatch, capsys, *argv)
+    assert code == 2 and answer["state"] == "unconfirmed"
+    assert answer["error"] == "service_own_committed_package_required"
+
+
+def test_a_local_failure_after_sending_stays_uncertain(setup, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import urllib.request
+    from clusterctl.homes import service_publish
+
+    _, _, conf, raw, _, artifact, value = setup
+    app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    monkeypatch.setattr(app.service_deployments, "deploy", lambda *a, **k: {
+        "state": "publication-required", "url": "https://one.example/workshop/"})
+    tokens = iter(["own-test-token"])
+
+    def token(_):
+        try:
+            return next(tokens)
+        except StopIteration:
+            raise ValueError("private_token_gone") from None
+
+    publisher = SimpleNamespace(
+        owner_request=None, NoRedirect=urllib.request.HTTPRedirectHandler, private_token=token,
+        publish=lambda binding, args: publisher.owner_request(binding, "sync", {}),
+        submitted_state=lambda _: broker.state_value)
+    with serving(handler(app, owner=True)) as url:
+        binding = {"access": {"owner_url": url, "home_ref": "one", "owner_token_file": "unused"}}
+        with pytest.raises(ValueError, match="private_token_gone"):
+            service_publish.publish(publisher, binding, value)
+
+
+def test_route_executor_logs_its_closed_reason_only_for_its_operator(setup, tmp_path, monkeypatch, capsys):
+    import io
+    import sys
+    from types import SimpleNamespace
+    from clusterctl.homes import service_routes
+
+    config = service_routes.declaration(setup[1], "https://one.example")
+    file = tmp_path / "route.json"
+    file.write_text(json.dumps(config))
+    file.chmod(0o600)
+    call = {"schema": "dm.home-service-route-call/v1", "capability": sha(canonical(config))}
+    for error, logged in ((ValueError("conversation_route_maintenance_unavailable"),
+                           "conversation_route_maintenance_unavailable"),
+                          (OSError("/private/path unreadable"), "OSError")):
+        def refuse(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(ServiceRoutes, "reconcile", refuse)
+        monkeypatch.setattr(sys, "argv", ["service_routes", "--config", str(file)])
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(canonical(call))))
+        with pytest.raises(SystemExit) as stopped:
+            service_routes.main()
+        out = capsys.readouterr()
+        assert stopped.value.code == 2 and json.loads(out.out) == {"state": "unconfirmed"}
+        assert out.err == "service_route_refused: " + logged + "\n"
 
 
 def test_route_helper_accepts_only_operator_declaration_digest(setup, monkeypatch):

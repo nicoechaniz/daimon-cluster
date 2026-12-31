@@ -288,3 +288,176 @@ def test_published_file_with_prepared_checkpoint_cannot_rotate_metadata(tmp_path
         writer.reconcile(*args, apply=True, authorize=lambda: True)
     assert being_seed._read(writer.state/'active.json') == original
     assert 'reload' not in calls and not list(writer.state.glob('prepared-*.json'))
+
+
+def stale_prepared(tmp_path, *, loaded=True):
+    """A prepared route whose shared file somebody else edited, and loaded, later."""
+    writer, args, state, calls, before = assembled(tmp_path)
+    with pytest.raises(OnboardingError, match='host_authorization_required'):
+        writer.reconcile(*args, apply=True, authorize=lambda: False)
+    original = being_seed._read(writer.state/'active.json')
+    assert original['phase'] == 'prepared'
+    edited = before+b'# later operator edit\n'
+    writer.path.write_bytes(edited)
+    if loaded:
+        state['loaded'] = digest({'file':edited.decode()})
+    return writer, args, state, calls, edited, original
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_stale_prepared_route_is_prepared_again_over_the_current_file(tmp_path, legacy):
+    writer, args, _, calls, edited, original = stale_prepared(tmp_path)
+    if legacy:
+        original = retain_legacy_route_pins(writer, args)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert writer.path.read_bytes().replace(routes.render(*args), b'') == edited
+    assert being_seed._read(writer.state/('stale-'+digest(original)+'.json')) == original
+    assert calls.count('reload') == 1
+
+
+def test_stale_prepared_route_already_loaded_by_its_operator_is_observed(tmp_path):
+    writer, args, state, calls, edited, _ = stale_prepared(tmp_path)
+    current = routes.compose(edited, args[0], routes.render(*args), writer.value['anchor'])
+    writer.path.write_bytes(current)
+    state['loaded'] = digest({'file':current.decode()})
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True) == {'state':'complete','route_loaded':True}
+    assert 'reload' not in calls and writer.path.read_bytes() == current
+
+
+@pytest.mark.parametrize('case', ['not-loaded', 'dry-run', 'revoked'])
+def test_stale_prepared_route_stays_without_proof_or_authority(tmp_path, case):
+    writer, args, _, calls, edited, original = stale_prepared(tmp_path, loaded=case != 'not-loaded')
+    run = lambda: writer.reconcile(*args, apply=case != 'dry-run', authorize=lambda: case != 'revoked')
+    if case == 'dry-run':
+        assert run() == {'state':'waiting'}
+    else:
+        with pytest.raises(OnboardingError):
+            run()
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == edited and 'reload' not in calls
+
+
+def interrupted_after_publish(tmp_path, monkeypatch):
+    """The candidate reached the file, no reload was requested, then an edit kept and loaded it."""
+    writer, args, state, calls, before = assembled(tmp_path)
+    original_atomic = routes.atomic
+    def lost(path, raw, **options):
+        original_atomic(path, raw, **options)
+        if path == writer.path:
+            raise TimeoutError('Fixture operator lost after candidate file write')
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, 'atomic', lost)
+        with pytest.raises(TimeoutError):
+            writer.reconcile(*args, apply=True, authorize=lambda: True)
+    edited = writer.path.read_bytes()+b'# later operator edit\n'
+    writer.path.write_bytes(edited)
+    state['loaded'] = digest({'file':edited.decode()})
+    return writer, args, state, calls, before, being_seed._read(writer.state/'active.json')
+
+
+def test_an_edit_that_kept_the_route_is_recorded_without_a_reload(tmp_path, monkeypatch):
+    writer, args, _, calls, _, original = interrupted_after_publish(tmp_path, monkeypatch)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert 'reload' not in calls
+    own = being_seed._read(writer.state/(args[0]['name']+'.json'))
+    assert own['phase'] == 'complete' and own == being_seed._read(writer.state/'active.json')
+    assert being_seed._read(writer.state/('stale-'+digest(original)+'.json')) == original
+
+
+def test_another_edit_during_authorization_is_never_reported_as_loaded(tmp_path, monkeypatch):
+    writer, args, state, calls, before, original = interrupted_after_publish(tmp_path, monkeypatch)
+    def authorize():
+        writer.path.write_bytes(before)
+        state['loaded'] = digest({'file':before.decode()})
+        return True
+    with pytest.raises(OnboardingError, match='conversation_route_runtime_unconfirmed'):
+        writer.reconcile(*args, apply=True, authorize=authorize)
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == before and 'reload' not in calls
+
+
+def test_a_change_undone_during_the_check_cannot_stand_in_for_the_composed_file(tmp_path):
+    writer, args, state, _, before = assembled(tmp_path)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    state['loaded'] = digest({'file':before.decode()})
+    selected, live = writer.path.read_bytes(), writer._live
+    def swapped(process):
+        writer.path.write_bytes(selected)
+        return live(process)
+    adapt = writer._adapt
+    def before_adapt(process, path):
+        writer.path.write_bytes(before)
+        return adapt(process, path)
+    writer._adapt, writer._live = before_adapt, swapped
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'waiting'
+
+
+@pytest.mark.parametrize('change', ['route', 'name'])
+@pytest.mark.parametrize('kept', [False, True])
+def test_another_selection_never_retires_a_stale_route(tmp_path, monkeypatch, change, kept):
+    if kept:
+        writer, args, _, calls, _, original = interrupted_after_publish(tmp_path, monkeypatch)
+    else:
+        writer, args, _, calls, _, original = stale_prepared(tmp_path)
+    file = writer.path.read_bytes()
+    other = dict(args[0], origin='https://different.example.org')
+    if change == 'name':
+        other['name'] = 'another'
+    with pytest.raises(OnboardingError):
+        writer.reconcile(other, *args[1:], apply=True, authorize=lambda: True)
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == file and 'reload' not in calls
+    assert not list(writer.state.glob('stale-*.json'))
+    # Its own request still finishes it.
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert (writer.state/(args[0]['name']+'.json')).exists()
+    assert calls.count('reload') == (0 if kept else 1)
+
+
+@pytest.mark.parametrize('kind', ['conversation', 'home-service'])
+def test_a_new_writer_reopens_its_state_over_a_large_shared_file(tmp_path, kind):
+    """Each call of the executor builds its writer again, over a Caddyfile of tens of KB."""
+    from clusterctl.homes.service_deploy import ServiceRoutes
+
+    writer, args, state, calls, before = assembled(tmp_path)
+    def grow(raw):
+        writer.path.write_bytes(raw)
+        state['loaded'] = digest({'file':raw.decode()})
+    selected = routes.Routes
+    if kind == 'home-service':
+        selected = ServiceRoutes
+        writer.value['anchor'] = ' # service-slot-s-one'
+        before += b' # service-slot-s-one\n'
+        args = (dict(name='s-one', origin='https://one.example.org', prefix='/workshop/'),
+                dict(prefix='/workshop/', upstream='127.0.0.1:18943', auth_backend='http://127.0.0.1:8820'),
+                'http://127.0.0.1:8820')
+    def reopened():
+        again = selected(writer.value)
+        for name in ('_process', '_command', '_live', '_live_configuration'):
+            setattr(again, name, getattr(writer, name))
+        return again
+    grow(before+b'# operator text\n'*2500)
+    with pytest.raises(OnboardingError, match='host_authorization_required'):
+        reopened().reconcile(*args, apply=True, authorize=lambda: False)
+    grow(writer.path.read_bytes()+b'# later operator edit\n')
+    for _ in range(3):
+        assert reopened().reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert calls.count('reload') == 1 and writer.path.stat().st_size > 40000
+
+
+def test_two_routes_stale_over_the_same_preimage_keep_separate_records(tmp_path):
+    writer, args, state, calls, edited, first = stale_prepared(tmp_path)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    before = edited.replace(b'# later operator edit\n', b'')
+    writer.path.write_bytes(before)
+    state['loaded'] = digest({'file':before.decode()})
+    other = (dict(args[0], name='another', origin='https://another.example.org'), *args[1:])
+    with pytest.raises(OnboardingError, match='host_authorization_required'):
+        writer.reconcile(*other, apply=True, authorize=lambda: False)
+    second = being_seed._read(writer.state/'active.json')
+    assert second['before'] == first['before']
+    writer.path.write_bytes(edited)
+    state['loaded'] = digest({'file':edited.decode()})
+    assert writer.reconcile(*other, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert sorted(p.name for p in writer.state.glob('stale-*.json')) == sorted(
+        'stale-'+digest(v)+'.json' for v in (first, second))

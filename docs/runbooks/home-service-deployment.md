@@ -25,6 +25,12 @@ version. A retained complete result describes the original deployment; it is not
 a claim that a later process is still running. No human/device use is inferred.
 Do not put detailed operator outcomes in the normal application interface.
 
+Exit code 3 with `{"state":"not-sent","error":…}` means this command refused
+locally (for example `deployment.json: permissions 0664, 0600 required`): no
+request left, so correct the cause and run it again. Exit code 2 is any other
+unfinished outcome; an `unconfirmed` one carries the owner adapter's closed reason
+when it gave one, and only the **same** request may be retried.
+
 The request is closed JSON:
 
 ```json
@@ -466,6 +472,25 @@ same candidate to the new metadata. Fresh authorization and every current
 maintenance guard still apply before any file write/reload. A changed route,
 concurrent file edit, dry run, revoked authority or `reload-intent`/unknown effect
 cannot use this path. Observe an uncertain reload; never rebind or dispatch it.
+
+When the shared Caddy file was edited and loaded by its operator after the route
+was prepared, that candidate can never be published. Repeating the same request
+recovers it without operator repair, when all of this holds: the operation is
+still `prepared` (it never reached a reload), its retained candidate selects the
+same name and route, the current file is neither its preimage nor its candidate,
+and the gateway runs exactly the current file, checked again after authorization.
+The old operation stays as `stale-<operation digest>.json`, within the same receipt
+bound. If the current file already holds the route, it is recorded as complete
+without a reload; otherwise it is prepared again under the current guards. A
+different route or name, a file that is not the loaded one, a dry run, revoked
+authority or a `reload-intent` never takes this path.
+
+The route executor writes `service_route_refused: <closed reason>` to its standard
+error, and its caller still receives only `unconfirmed`. A fixed socket unit with
+`StandardError=journal` keeps that line in its unit journal: check it when the
+unit is activated. A `route_command` run directly by the gateway, or forwarded
+through the remote transport, does not keep it; run that executor's journal-backed
+unit to learn the reason before correcting guard metadata.
 
 Update only the affected protected declaration and its receiving capability,
 using actual current health/source/owner metadata. An existing live target is not

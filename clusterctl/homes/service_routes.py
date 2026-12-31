@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -37,6 +38,11 @@ def apply(config, call):
                                                      apply=True, authorize=lambda: True)
 
 
+def reason(error):
+    code = str(error)
+    return code if re.fullmatch(r'[a-z][a-z0-9_]{1,79}', code) else type(error).__name__
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
@@ -51,7 +57,10 @@ def main():
         if len(raw) > 4096:
             raise ValueError('service_route_call_capacity')
         print(json.dumps(apply(config, json.loads(raw))))
-    except (ValueError, OSError, subprocess.SubprocessError, TimeoutError):
+    except (ValueError, OSError, subprocess.SubprocessError, TimeoutError) as error:
+        # The operator's own journal keeps the closed reason; the caller, which
+        # may be another trust domain, still learns only that it is unconfirmed.
+        print('service_route_refused: ' + reason(error), file=sys.stderr)
         print(json.dumps({'state': 'unconfirmed'}))
         raise SystemExit(2) from None
 

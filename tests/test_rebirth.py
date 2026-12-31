@@ -1848,6 +1848,25 @@ def test_recorded_admission_survives_a_compatible_contract_advance(
         distributed_rebirth.require_target_admission(state, *gate)
 
 
+def test_an_enrollment_that_no_predecessor_holds_says_so_and_keeps_the_rollout(short_tmp_path, capsys):
+    fixture = _ceremony(short_tmp_path, now_ms=time.time_ns() // 1_000_000,
+                        provision_visibility=False)
+    rollout = distributed_rebirth.create_rollout_bundle(fixture["package"])
+    state = short_tmp_path / "target-cluster-state"
+    state.mkdir(mode=0o700)
+    body = distributed_rebirth.install_distributed_target(
+        state, fixture["package"], rollout, idempotency_key=str(uuid.uuid4()))["embodiment_id"]
+    distributed_rebirth.record_target_admission(
+        state, rollout, [], unconfirmed=rollout["participant_embodiment_ids"])
+    assert distributed_rebirth.target_confirmations(state, body)["awaiting_distribution"] is True
+    output = short_tmp_path / "ROLLOUT.json"
+    command = ["--state-dir", str(state), "rebirth-target-confirmations",
+               "--embodiment-id", body, "--rollout-output", str(output)]
+    assert cli.run(command) == 0
+    assert "awaiting-distribution" in capsys.readouterr().out
+    assert json.loads(output.read_text()) == rollout
+
+
 def test_an_enrollment_admits_with_named_absent_participants(short_tmp_path, capsys):
     fixture = _ceremony(short_tmp_path, now_ms=time.time_ns() // 1_000_000,
                         provision_visibility=False)
@@ -1917,6 +1936,7 @@ def test_an_enrollment_admits_with_named_absent_participants(short_tmp_path, cap
     assert shown["unconfirmed"] == [absent]
     assert {row["embodiment_id"]: row["state"] for row in shown["participants"]} == {
         present: "acknowledged", absent: "unconfirmed"}
+    assert shown["awaiting_distribution"] is False
 
     # Dropping the name from the record closes the gate again.
     record = distributed_rebirth._admission_path(state, rollout["rollout_id"])

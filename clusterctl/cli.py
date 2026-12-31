@@ -308,6 +308,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="show which participants have not confirmed this body's enrollment",
     )
     p_confirmations.add_argument("--embodiment-id", required=True)
+    p_confirmations.add_argument(
+        "--rollout-output", help="also write the signed rollout, for the first one that returns"
+    )
     p_confirmations.add_argument("--json", action="store_true", help="emit JSON")
 
     p_recovery_export = sub.add_parser(
@@ -649,14 +652,22 @@ def run(argv=None, adapter=None) -> int:
             result = distributed_rebirth.target_confirmations(
                 cfg.state_dir, args.embodiment_id
             )
-            print(
-                json.dumps(result, indent=2)
-                if args.json
-                else "\n".join(
-                    f"{row['embodiment_id']} {row['state']}"
-                    for row in result["participants"]
+            if args.rollout_output:
+                rollout = distributed_rebirth.admitted_rollout(
+                    cfg.state_dir, result["rollout_id"]
                 )
-            )
+                with open(args.rollout_output, "x", encoding="utf-8") as stream:
+                    stream.write(json.dumps(rollout, indent=2) + "\n")
+            lines = [
+                f"{row['embodiment_id']} {row['state']}"
+                for row in result["participants"]
+            ]
+            if result["awaiting_distribution"]:
+                lines.append(
+                    "awaiting-distribution: no active participant holds this enrollment;"
+                    " apply the rollout on the first one that returns"
+                )
+            print(json.dumps(result, indent=2) if args.json else "\n".join(lines))
             return EXIT_OK
 
         if args.command == "rebirth-recovery-export":

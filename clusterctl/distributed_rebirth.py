@@ -968,11 +968,18 @@ def require_target_admission(
 
 
 def target_confirmations(state_dir: str | Path, embodiment_id: str) -> dict[str, Any]:
-    """Read-only: which participants of this body's enrollment hold it by now.
+    """Which participants of this body's enrollment hold it by now.
+
+    It changes no authority or runtime state; checking the stored admission may
+    complete a missing audit event.
 
     A participant that was absent confirms with its first signed exchange after
     it catches up: the target answers only requests that verify under an epoch
     that contains the enrollment, and keeps those answers.
+
+    An absent participant catches up only from an active one that already holds
+    the enrollment. ``awaiting_distribution`` says that none does: the first to
+    return has to be given the signed rollout (``admitted_rollout``).
     """
     state = _owner_directory(Path(state_dir))
     root = _owner_directory(matrix_root(state, embodiment_id))
@@ -1009,15 +1016,33 @@ def target_confirmations(state_dir: str | Path, embodiment_id: str) -> dict[str,
         elif item not in active:
             row["state"] = "retired"
         rows.append(row)
+    pending = [row["embodiment_id"] for row in rows if row["state"] == "unconfirmed"]
+    carriers = [
+        row["embodiment_id"]
+        for row in rows
+        if row["state"] in {"acknowledged", "confirmed-by-exchange"}
+        and row["embodiment_id"] in active
+    ]
     return {
         "schema": CONFIRMATIONS_SCHEMA,
         "rollout_id": result["rollout_id"],
         "embodiment_id": embodiment_id,
         "participants": rows,
-        "unconfirmed": [
-            row["embodiment_id"] for row in rows if row["state"] == "unconfirmed"
-        ],
+        "unconfirmed": pending,
+        "awaiting_distribution": bool(pending) and not carriers,
     }
+
+
+def admitted_rollout(state_dir: str | Path, rollout_id: str) -> dict[str, Any]:
+    """The public signed rollout kept with this target's admission."""
+    state = _owner_directory(Path(state_dir))
+    try:
+        return validate_rollout(
+            _read_json(_admission_path(state, rollout_id))["rollout"],
+            accept_compatible_contract=True,
+        )
+    except (KeyError, TypeError) as exception:
+        raise DistributedRebirthError("distributed_admission_missing") from exception
 
 
 __all__ = [
@@ -1029,6 +1054,7 @@ __all__ = [
     "ROLLOUT_SCHEMA",
     "DistributedRebirthError",
     "acknowledge_peer_rollout",
+    "admitted_rollout",
     "apply_peer_rollout",
     "create_rollout_bundle",
     "install_distributed_target",

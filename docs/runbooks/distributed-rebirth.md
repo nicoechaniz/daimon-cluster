@@ -242,6 +242,16 @@ clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
   --embodiment-id TARGET_EMBODIMENT
 ```
 
+If every predecessor was named absent, no body holds the enrollment yet and none can
+hand it over: the new one and those that return refuse each other. The command says
+`awaiting-distribution` until one has it. Apply the rollout on the first that returns,
+as in phase 4; the others then receive it from that one. The target keeps the rollout:
+
+```sh
+clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
+  --embodiment-id TARGET_EMBODIMENT --rollout-output ROLLOUT.json
+```
+
 Each participant shows `acknowledged`, `confirmed-by-exchange`, `unconfirmed` or
 `retired`. Limits: a body on an SDK or parent without signed-chain delivery receives
 nothing by itself and needs this rollout or an upgrade; a target on such an SDK never
@@ -304,8 +314,9 @@ Before declaring success:
 2. exchange one inert shareable event in each direction through native peer
    pull, replay one exact request and require zero duplicate effects;
 3. prove every imported event remains `pending` before observer-local adoption;
-4. inspect journals/audit for one target install, one admission, one start and
-   one completed acknowledgement per predecessor;
+4. inspect journals/audit for one target install, one admission, one start and,
+   for each predecessor, one completed acknowledgement or, if it was named absent,
+   `confirmed-by-exchange` (the ones still `unconfirmed` stay open);
 5. inspect process argv/environment/logs for zero password/private-byte hits;
 6. take and check a new quiesced backup, replicate it off host, and run the
    bounded restore smoke; and

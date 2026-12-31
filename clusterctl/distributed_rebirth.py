@@ -885,7 +885,7 @@ def record_target_admission(
     absent = sorted(unconfirmed)
     if sorted([*unique, *absent]) != expected:
         raise DistributedRebirthError("distributed_ack_set_incomplete")
-    body = {
+    body: dict[str, Any] = {
         "schema": PARTIAL_ADMISSION_SCHEMA if absent else ADMISSION_SCHEMA,
         "rollout": rollout,
         "acknowledgements": [unique[item] for item in expected if item in unique],

@@ -307,7 +307,28 @@ def test_matrix_host_start_keeps_its_observer_and_visibility(monkeypatch, capsys
                                'visibility_installation': Path('/v/installation.json')}
 
 
+def test_matrix_host_start_passes_its_tribe_root(monkeypatch):
+    process = _Process(code=0)
+    process.stopped.set()
+    seen = {}
+    monkeypatch.setattr(rebirth_renewal, 'prestart', lambda *a: pytest.fail('native'))
+    monkeypatch.setattr(rebirth_renewal, 'prestart_host', lambda *a: None)
+
+    def launch(*args, **options):
+        seen['options'] = options
+        return process, {'ok': True}
+
+    monkeypatch.setattr(rebirth_host, 'launch_rebirth_host', launch)
+    monkeypatch.setattr(rebirth_host, 'wait_rebirth_host_shutdown', lambda p: None)
+    monkeypatch.setattr(rebirth_renewal.signal, 'signal', lambda *a: None)
+    assert rebirth_renewal.main(HOST_ARGS + ['--tribe-root', '/t/tribe']) == 0
+    assert seen['options'] == {'admission_body_observer': True,
+                               'visibility_installation': Path('/v/installation.json'),
+                               'tribe_root': Path('/t/tribe')}
+
+
 @pytest.mark.parametrize('argv', [
+    ARGS + ['--tribe-root', '/t/tribe'],
     ARGS + ['--renewal-sdk-profile', '/r.json'],
     ARGS + ['--admission-body-observer'],
     ARGS[:6],

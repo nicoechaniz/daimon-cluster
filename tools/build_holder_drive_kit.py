@@ -49,7 +49,8 @@ def build(output: Path, python: Path, packages: Path, cluster: Path) -> None:
     for name in ("LEEME.txt", "llave.sh"):
         shutil.copyfile(HERE / "holder_drive_kit" / name, output / name)
     (output / "guias").mkdir()
-    shutil.copyfile(cluster / "docs/runbooks/distributed-rebirth.md", output / "guias/distributed-rebirth.md")
+    for name in ("distributed-rebirth.md", "holder-drive.md"):
+        shutil.copyfile(cluster / "docs/runbooks" / name, output / "guias" / name)
 
 
 if __name__ == "__main__":

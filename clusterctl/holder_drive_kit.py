@@ -158,7 +158,8 @@ class Kit:
 
     def probar(self, _arguments: argparse.Namespace) -> None:
         self.own_holders()
-        print("Las dos llaves del pendrive abren con esa contraseña.")
+        print("Las dos llaves del pendrive abren con esa contraseña.\n"
+              "(Esto no dice si siguen vigentes: si después se cambiaron las llaves raíz, la RAÍZ de acá ya no sirve.)")
 
     def pedir(self, arguments: argparse.Namespace) -> None:
         """On the computer with a living body: put its public state on the drive."""
@@ -182,6 +183,7 @@ class Kit:
             if not arguments.si and input(f"Para seguir escribí {word}: ").strip() != word:
                 raise KitError("Cancelado.")
             files.append(self.replace_root(authority, settings))
+            print("Las tres llaves raíz nuevas quedaron en", Path(settings["holders"]).parent / "raiz-nueva")
         shutil.rmtree(self.papers, ignore_errors=True)
         self.papers.mkdir()
         self.publish(*files, self.document("tramite.json", mode))
@@ -228,8 +230,12 @@ class Kit:
             raise KitError("Esta es la primera computadora, la que ya tiene un cuerpo. El paso 2 va en la nueva.")
         mode = json.loads(self.paper("tramite.json").read_bytes())
         if self.own.exists():
-            raise KitError(f"Ya existe {self.own}: hay un cuerpo empezado acá. No lo piso. Si lo preparaste recién, "
-                           "seguí con el paso 3. Si querés empezar de nuevo, primero cambiale el nombre a esa carpeta.")
+            aside = next(x for x in (self.own.with_name(f"{self.own.name}-anterior-{n}") for n in range(1, 1000))
+                         if not x.exists())
+            print(f"En {self.own} ya hay un cuerpo de otro intento. No borro nada: lo puedo apartar en {aside}.")
+            if not arguments.apartar and input("Para apartarlo y empezar este escribí APARTAR: ").strip() != "APARTAR":
+                raise KitError("No cambié nada.")
+            self.own.rename(aside)
         label = answer(arguments.nombre, "Nombre corto para esta computadora, por ejemplo taller: ",
                        r"[a-z][a-z0-9-]{0,30}", "Ese nombre no sirve: solo letras minúsculas sin tilde y números, sin espacios.")
         if not arguments.direccion:
@@ -273,7 +279,6 @@ class Kit:
         print(f"Se va a autorizar un cuerpo nuevo de {name[-1]} en la computadora «{name[1]}».")
         if not arguments.si and input("¿Es el que preparaste recién en el paso 2? Escribí SI para seguir: ").strip().upper() not in {"SI", "SÍ"}:
             raise KitError("No firmé nada.")
-        theirs, password = self.own_holders()
         ours, host_password = self.host_holders(settings)
         intent, activation = self.fresh("intent.json"), self.fresh("activation.json")
         if mode["recuperacion"]:
@@ -285,6 +290,7 @@ class Kit:
         else:
             common = ["--authority", authority, "--request", request]
             names = ("create-enrollment-intent", "enrollment-share", "aggregate-enrollment")
+            theirs, password = self.own_holders()
             signers = [(theirs["root"], password), (ours["root"], host_password)]
         self.step(names[0], *common, "--output", intent, "--ttl-seconds", TTL)
         shares: list[Any] = []
@@ -314,6 +320,8 @@ class Kit:
             from .distributed_rebirth import create_rollout_bundle
             self.publish(self.document("rollout.json", create_rollout_bundle(package)))
         print(f"Paso 4 listo. El cuerpo nuevo quedó en {self.own}. Falta encenderlo: seguí la hoja.")
+        if mode["recuperacion"]:
+            print("También falta repartir las llaves raíz nuevas y hacer otro pendrive: está en la hoja.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -332,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     new = commands.add_parser("preparar", parents=[common], help="paso 2, en la computadora nueva")
     new.add_argument("--nombre")
     new.add_argument("--direccion")
+    new.add_argument("--apartar", action="store_true", help=argparse.SUPPRESS)
     new.add_argument("--puerto", type=int, default=22686)
     sign = commands.add_parser("firmar", parents=[common], help="paso 3, en la primera computadora")
     sign.add_argument("--si", action="store_true", help=argparse.SUPPRESS)

@@ -71,7 +71,8 @@ Paso 3, en A:
     sudo bash llave.sh firmar
 
     Muestra el nombre de la computadora que va a autorizar. Tiene que ser el que
-    escribiste en el paso 2. Si no, no sigas. Pide la contraseña del pendrive.
+    escribiste en el paso 2. Si es, escribí SI; si no, otra cosa y no firma nada.
+    Después pide la contraseña del pendrive.
 
 Paso 4, en B:
     sudo bash llave.sh activar
@@ -90,16 +91,23 @@ SI SE PERDIERON O ROBARON LAS LLAVES RAÍZ
 =========================================
 Cuidado: esto da de baja a TODOS los cuerpos que hay hoy, también al de A.
 Usalo solo si ya no se puede confiar en las llaves raíz, o si no quedan dos.
+A tiene que conservar su propia llave de recuperación: hace falta con la tuya.
 
 Son los mismos cuatro pasos, pero el primero se escribe así:
 
     sudo bash llave.sh pedir --recuperar
 
-Pide escribir una palabra para confirmar. Después seguí con los pasos 2, 3 y 4.
-Las llaves raíz nuevas quedan en A, en una carpeta que se llama raiz-nueva, y
-la RAÍZ de este pendrive deja de servir: hay que hacer un pendrive nuevo.
-Para encenderlo, la guía es guias/distributed-rebirth.md, en
-"Recovery-quorum rebirth".
+Pide escribir una palabra para confirmar y la contraseña del pendrive. Después
+seguí con los pasos 2, 3 y 4. Al terminar quedan tres cosas por hacer:
+
+  1. Encender el cuerpo nuevo. El de A quedó de baja, así que lo hace una
+     persona que sepa administrar servidores. Decile: "el cuerpo nuevo está en
+     /root/cuerpo-nuevo de B y la guía es guias/distributed-rebirth.md, desde
+     Recovery-quorum rebirth".
+  2. Repartir las tres llaves raíz nuevas. Están en A, en la carpeta raiz-nueva
+     que mostró el paso 1. No borres esa carpeta: es lo único que las tiene.
+  3. Hacer un pendrive nuevo: la RAÍZ de este ya no sirve. Lo prepara el daimon
+     cuando esté encendido (guias/holder-drive.md).
 
 
 Cuidarlo

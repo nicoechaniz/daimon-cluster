@@ -150,7 +150,7 @@ Matrix commit, target runtime hash and sorted predecessor set from the approved
 preflight. Do not continue if recreating the rollout changes any byte.
 
 The target package may now be installed, but it remains stopped and cannot be
-admitted without all predecessor acknowledgements:
+admitted until every predecessor is accounted for (phase 5):
 
 ```sh
 clusterctl --state-dir TARGET_STATE rebirth-target-install \
@@ -217,6 +217,46 @@ clusterctl --state-dir TARGET_STATE rebirth-target-admit \
   --json >ADMISSION.json
 ```
 
+### A predecessor that does not answer
+
+The holders' signatures make the enrollment valid, not the acknowledgements. When
+an active predecessor cannot be reached, name it; the others acknowledge as usual:
+
+```sh
+clusterctl --state-dir TARGET_STATE rebirth-target-admit \
+  --rollout ROLLOUT.json --ack ACK-PEER-A.json \
+  --unconfirmed ABSENT_EMBODIMENT --json >ADMISSION.json
+```
+
+This does not retire it. The command first verifies the holders' signatures against
+the target's installed history, because no absent body did, and keeps the name in the
+admission. A name that is not a participant, or a predecessor that is neither
+acknowledged nor named, still fails.
+
+When the absent body returns, a sibling hands it the signed chain with the new
+body's address, and its own parent applies it on the next start. It confirms with
+its first signed exchange with the target. To see who is missing:
+
+```sh
+clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
+  --embodiment-id TARGET_EMBODIMENT
+```
+
+If every predecessor was named absent, no body holds the enrollment yet and none can
+hand it over: the new one and those that return refuse each other. The command says
+`awaiting-distribution` until one has confirmed it. Apply the rollout on the first that returns,
+as in phase 4; the others then receive it from that one. The target keeps the rollout:
+
+```sh
+clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
+  --embodiment-id TARGET_EMBODIMENT --rollout-output ROLLOUT.json
+```
+
+Each participant shows `acknowledged`, `confirmed-by-exchange`, `unconfirmed` or
+`retired`. Limits: a body on an SDK or parent without signed-chain delivery receives
+nothing by itself and needs this rollout or an upgrade; a target on such an SDK never
+shows `confirmed-by-exchange`.
+
 Missing, extra, duplicate-different, wrong-rollout, wrong-manifest or wrong-
 incarnation rows must fail before Registry or password access. Repeating with
 an exact duplicate returns byte-identical admission.
@@ -274,8 +314,9 @@ Before declaring success:
 2. exchange one inert shareable event in each direction through native peer
    pull, replay one exact request and require zero duplicate effects;
 3. prove every imported event remains `pending` before observer-local adoption;
-4. inspect journals/audit for one target install, one admission, one start and
-   one completed acknowledgement per predecessor;
+4. inspect journals/audit for one target install, one admission, one start and,
+   for each predecessor, one completed acknowledgement or, if it was named absent,
+   `confirmed-by-exchange` (the ones still `unconfirmed` stay open);
 5. inspect process argv/environment/logs for zero password/private-byte hits;
 6. take and check a new quiesced backup, replicate it off host, and run the
    bounded restore smoke; and
@@ -292,8 +333,8 @@ Before declaring success:
 - After any peer accepts the successor, the previous manifest is no longer a
   rollback target. Continue the same rollout or publish a later root-signed
   successor.
-- A down predecessor leaves the target stopped. Do not waive or shrink the
-  participant set.
+- A down predecessor is named with `--unconfirmed` or waited for. Never shrink
+  the participant set or leave one out in silence.
 - A failed target start retains its custody, admission and journal and retries
   the same incarnation after repair.
 - Removing the new embodiment requires a later root-signed retirement or

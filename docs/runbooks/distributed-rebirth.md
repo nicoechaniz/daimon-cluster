@@ -244,7 +244,7 @@ clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
 
 If every predecessor was named absent, no body holds the enrollment yet and none can
 hand it over: the new one and those that return refuse each other. The command says
-`awaiting-distribution` until one has it. Apply the rollout on the first that returns,
+`awaiting-distribution` until one has confirmed it. Apply the rollout on the first that returns,
 as in phase 4; the others then receive it from that one. The target keeps the rollout:
 
 ```sh

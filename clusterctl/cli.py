@@ -653,18 +653,16 @@ def run(argv=None, adapter=None) -> int:
                 cfg.state_dir, args.embodiment_id
             )
             if args.rollout_output:
-                rollout = distributed_rebirth.admitted_rollout(
-                    cfg.state_dir, result["rollout_id"]
+                distributed_rebirth.admitted_rollout(
+                    cfg.state_dir, result["rollout_id"], args.rollout_output
                 )
-                with open(args.rollout_output, "x", encoding="utf-8") as stream:
-                    stream.write(json.dumps(rollout, indent=2) + "\n")
             lines = [
                 f"{row['embodiment_id']} {row['state']}"
                 for row in result["participants"]
             ]
             if result["awaiting_distribution"]:
                 lines.append(
-                    "awaiting-distribution: no active participant holds this enrollment;"
+                    "awaiting-distribution: no active participant has confirmed this enrollment;"
                     " apply the rollout on the first one that returns"
                 )
             print(json.dumps(result, indent=2) if args.json else "\n".join(lines))

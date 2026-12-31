@@ -1864,7 +1864,26 @@ def test_an_enrollment_that_no_predecessor_holds_says_so_and_keeps_the_rollout(s
                "--embodiment-id", body, "--rollout-output", str(output)]
     assert cli.run(command) == 0
     assert "awaiting-distribution" in capsys.readouterr().out
-    assert json.loads(output.read_text()) == rollout
+    assert cli.run(command) == 0  # the same file is kept
+    # A predecessor's host applies that very file, untouched, by its name.
+    participant = rollout["participant_embodiment_ids"][0]
+    peer = short_tmp_path / "peer-cluster-state"
+    root = matrix_root(peer, participant)
+    root.parent.mkdir(parents=True, mode=0o700)
+    peer.chmod(0o700)
+    shutil.copytree(fixture["peers"][participant], root)
+    client = matrix_client_root(peer, participant)
+    client.parent.mkdir(parents=True, mode=0o700)
+    shutil.copytree(root / "host-clients/status", client)
+    capsys.readouterr()
+    assert cli.run(["--state-dir", str(peer), "rebirth-peer-apply", "--rollout", str(output),
+                    "--embodiment-id", participant, "--json"]) == 0, capsys.readouterr()
+    assert json.loads(capsys.readouterr().out)["state"] == "restart-required"
+    output.unlink()
+    output.write_text("{}")
+    output.chmod(0o600)
+    assert cli.run(command) != 0
+    assert output.read_text() == "{}"
 
 
 def test_an_enrollment_admits_with_named_absent_participants(short_tmp_path, capsys):

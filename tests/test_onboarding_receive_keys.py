@@ -270,10 +270,13 @@ def test_changed_import_preserved_without_replacement(resource_import, tmp_path,
         os.link(path, tmp_path/'linked-key')
     else:
         packet['source']['provenance']['source_sha256'] = 'c'*64
-    before = path.lstat()
+    def preserved():  # Reading may advance the access time; nothing else may change.
+        info = path.lstat()
+        return [getattr(info, 'st_' + k) for k in ('mode', 'ino', 'dev', 'nlink', 'uid', 'gid', 'size', 'mtime_ns', 'ctime_ns')]
+    before = preserved()
     with pytest.raises(OnboardingError):
         transfer(resource_import)
-    assert path.lstat() == before
+    assert preserved() == before
 
 
 def test_import_capacity_preserves_exact_recovery_and_refuses_new_route(resource_import):

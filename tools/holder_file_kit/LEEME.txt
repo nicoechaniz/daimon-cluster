@@ -24,8 +24,9 @@ CUIDARLO
 - Cambiás de celular: copiá la carpeta @CARPETA@ al nuevo ANTES de
   dejar el viejo. Las copias automáticas del teléfono casi nunca la llevan.
   Después comprobá que el archivo nuevo abra (más abajo) y borrá el viejo.
-- Se rompió o lo perdiste: avisale a @DAIMON@. Mientras exista la computadora
-  que guarda las originales, te puede dar otro archivo con otra contraseña.
+- Se rompió, lo perdiste u olvidaste la contraseña: avisale a @DAIMON@. Mientras
+  exista la computadora que guarda las originales, te puede dar otro archivo con
+  otra contraseña. La contraseña olvidada no se puede recuperar.
 - Lo perdiste y alguien puede saber la contraseña: decíselo también. Un archivo
   nuevo NO deja sin efecto el anterior, porque adentro están las mismas llaves.
   Quien lo abra todavía necesita la llave de otra computadora: con @DAIMON@ hay

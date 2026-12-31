@@ -174,7 +174,7 @@ def test_group_selector_follows_real_authority_advance_and_recovers_exactly(grou
     from clusterctl.onboarding_peer import approved_group_application, republish_group_selection
     source, target, peer, *_ = group_source
     selected = source.outputs / 'tribe/selection.json'
-    predecessor = being_seed._read(selected)
+    predecessor = being_seed._read(selected, limit=being_seed.MAX_SELECTION)
     current = advance_group_owner(source, target, peer)
     with pytest.raises(Exception, match='binding'):
         approved_group_application(current, selected.parent)
@@ -205,7 +205,7 @@ def test_group_selector_republication_rejects_forged_predecessor(group_source):
     source, target, peer, *_ = group_source
     selected = source.outputs / 'tribe/selection.json'
     current = advance_group_owner(source, target, peer)
-    forged = being_seed._read(selected)
+    forged = being_seed._read(selected, limit=being_seed.MAX_SELECTION)
     forged['document']['tribe_ref'] += '-forged'
     being_seed._write(selected, forged)
     original = selected.read_bytes()
@@ -251,7 +251,7 @@ def history_selection(source, peer_bundle):
     from daimon_matrix.messaging_config import create_binding
     selected = source.outputs / 'tribe/selection.json'
     base = source._load(signed=False)
-    document = being_seed._read(selected)['document']
+    document = being_seed._read(selected, limit=being_seed.MAX_SELECTION)['document']
     document.update(schema='cluster-onboarding-group-selection/v2', authority_history={
         peer_bundle['manifest']['being_ref']: copy.deepcopy(peer_bundle['authority_history'])})
     return selected, base, document, create_binding
@@ -261,7 +261,7 @@ def selection_operation(source, peer_bundle):
     from clusterctl.onboarding import digest
     from clusterctl.onboarding_peer import publish_group_selection
     selected, base, _document, _sign = history_selection(source, peer_bundle)
-    before = being_seed._read(selected)
+    before = being_seed._read(selected, limit=being_seed.MAX_SELECTION)
     arguments = dict(operation_id=str(uuid.uuid4()), expected_selection_sha256=digest(before),
         authority_history={peer_bundle['manifest']['being_ref']: peer_bundle['authority_history']})
     return selected, base, before, arguments, publish_group_selection
@@ -290,7 +290,7 @@ def test_selection_publication_recovers_lost_reply_without_replacing_again(group
     monkeypatch.setattr(being_seed, '_write', no_replacement)
     result = publish(base, selected.parent, **arguments)
     assert result['status'] == 'selected' and result['receiving_readiness'] == 'unobserved'
-    assert result['selection_sha256'] == digest(being_seed._read(selected)) != digest(before)
+    assert result['selection_sha256'] == digest(being_seed._read(selected, limit=being_seed.MAX_SELECTION)) != digest(before)
     assert selected.read_bytes() == candidate
     recovered = source._load(signed=False)
     assert recovered.service.relationships.authority_resolver(peer_bundle['manifest']['being_ref'])
@@ -316,7 +316,7 @@ def test_selection_retry_finishes_parent_durability_before_publication(group_sou
     for _ in range(2):
         with pytest.raises(OSError, match='synthetic operation directory'):
             publish(base, selected.parent, **arguments)
-        assert being_seed._read(selected) == before
+        assert being_seed._read(selected, limit=being_seed.MAX_SELECTION) == before
         assert (operations / (arguments['operation_id'] + '.json')).exists()
     assert len(observed) == 2
     monkeypatch.setattr(os, 'fsync', original)
@@ -357,7 +357,7 @@ def test_invalid_selection_history_is_not_retained(group_source):
     arguments['authority_history'] = {}
     with pytest.raises(OnboardingError, match='approved_onboarding_group_history_required'):
         publish(base, selected.parent, **arguments)
-    assert being_seed._read(selected) == before
+    assert being_seed._read(selected, limit=being_seed.MAX_SELECTION) == before
     assert not (selected.parent / 'selection-operations').exists()
 
 
@@ -559,7 +559,7 @@ def test_group_peer_update_recovers_selector_and_keeps_membership_history(
         with pytest.raises(OSError, match='lost native adoption reply'):
             update(successor['authority_history'])
         monkeypatch.setattr(operator_messaging, 'adopt_peer_authority', adopt)
-        assert being_seed._read(selected) == predecessor
+        assert being_seed._read(selected, limit=being_seed.MAX_SELECTION) == predecessor
         native, = target.document_bundle()['sources']['known_beings']
         assert native['manifest'] == successor['manifest']
 
@@ -599,7 +599,7 @@ def test_group_peer_update_recovers_selector_and_keeps_membership_history(
         result = republish_group_peer(source.root, selected.parent, source._reader,
             authority=dict(schema=AUTHORITY_SCHEMA, **{key: second[key] for key in public_fields}),
             history=second['authority_history'], operation_id=str(uuid.uuid4()),
-            expected_selection_sha256=digest(being_seed._read(selected)))
+            expected_selection_sha256=digest(being_seed._read(selected, limit=being_seed.MAX_SELECTION)))
         assert result['peer_manifest_revision'] == second['manifest']['revision']
         assert membership.read_bytes() == retained_membership
         history = source._load(signed=False).service.relationships.store.authority_resolver(ref)

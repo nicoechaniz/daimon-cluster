@@ -1856,10 +1856,15 @@ def test_an_enrollment_that_no_predecessor_holds_says_so_and_keeps_the_rollout(s
     state.mkdir(mode=0o700)
     body = distributed_rebirth.install_distributed_target(
         state, fixture["package"], rollout, idempotency_key=str(uuid.uuid4()))["embodiment_id"]
-    distributed_rebirth.record_target_admission(
-        state, rollout, [], unconfirmed=rollout["participant_embodiment_ids"])
-    assert distributed_rebirth.target_confirmations(state, body)["awaiting_distribution"] is True
     output = short_tmp_path / "ROLLOUT.json"
+    signed = short_tmp_path / "SIGNED.json"
+    signed.write_bytes(distributed_rebirth.canonical_bytes(rollout))
+    signed.chmod(0o600)
+    names = [x for item in rollout["participant_embodiment_ids"] for x in ("--unconfirmed", item)]
+    assert cli.run(["--state-dir", str(state), "rebirth-target-admit", "--rollout", str(signed), *names, "--json"]) == 0
+    said = capsys.readouterr()  # The notice does not touch the admission that is kept.
+    assert "awaiting-distribution" in said.err and json.loads(said.out)["acknowledgements"] == []
+    assert distributed_rebirth.target_confirmations(state, body)["awaiting_distribution"] is True
     command = ["--state-dir", str(state), "rebirth-target-confirmations",
                "--embodiment-id", body, "--rollout-output", str(output)]
     assert cli.run(command) == 0

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -104,3 +105,9 @@ def main(argv=None):
             os.close(args.password_fd)
         except OSError:
             pass
+
+
+if __name__ == '__main__':
+    # The selected SDK of a native body does not carry the parent's own package.
+    sys.path.append(str(Path(__file__).resolve().parents[1]))
+    raise SystemExit(main())

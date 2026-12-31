@@ -3,8 +3,10 @@ import copy
 import hashlib
 import json
 import os
+import sys
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -747,7 +749,7 @@ def test_v4_group_accepts_only_an_exact_verified_descendant_of_the_approved_peer
 
 def test_the_tribe_mailbox_is_signed_again_after_an_enrollment(group_source, monkeypatch, capsys):
     """The parent finishes it before the start, also when it was cut half-way."""
-    from clusterctl import onboarding_peer, renewal_tribe
+    from clusterctl import onboarding_peer, rebirth_renewal, renewal_tribe
     from daimon_matrix import operator_messaging
     from daimon_matrix.canonical import b64url
     from daimon_matrix.messaging_config import APPLICATION_SCHEMA_V4
@@ -788,7 +790,22 @@ def test_the_tribe_mailbox_is_signed_again_after_an_enrollment(group_source, mon
         return onboarding_peer.approved_group_authorities(
             source.root, group, being_seed._read(source.root / 'runtime.json', limit=being_seed.MAX_SELECTION))
 
+    def before_the_start(sdk='parent'):
+        """As the parent does it: another process, with the password on a descriptor.
+
+        A native body's selected SDK carries daimon_matrix and its imports, never clusterctl.
+        """
+        import cryptography
+        import daimon_matrix
+        return rebirth_renewal.reconcile_tribe(dict(
+            runtime_root=source.root, tribe=group, visibility_sdk=sdk, password_file=target.root / 'body.unlock',
+            venv=Path(sys.prefix), imports=Path(cryptography.__file__).parents[1],
+            code=Path(daimon_matrix.__file__).parents[1]))
+
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(path for path in sys.path if os.path.isabs(path)))
     assert run() == (0, dict(schema=renewal_tribe.SCHEMA, state='current'))
+    assert before_the_start() == dict(state='current')
+    capsys.readouterr()
     enroll_sibling(source, target)
     with pytest.raises(Exception, match='binding'):
         start_check()
@@ -797,8 +814,9 @@ def test_the_tribe_mailbox_is_signed_again_after_an_enrollment(group_source, mon
         cut.setattr(onboarding_peer, 'republish_group_selection',
                     lambda *args, **values: (_ for _ in ()).throw(OSError('cut')))
         assert run() == (1, dict(schema=renewal_tribe.SCHEMA, state='failed', error='cut'))
-    code, result = run()
-    assert (code, result['state'], result['application']) == (0, 'reissued', 'current')
+    assert before_the_start('selected') == dict(state='reissued')
+    assert before_the_start() == before_the_start('selected') == dict(state='current')
+    capsys.readouterr()
     start_check()
     assert run()[1]['state'] == 'current'
     assert select is onboarding_peer.republish_group_selection
@@ -808,3 +826,4 @@ def test_the_tribe_mailbox_is_signed_again_after_an_enrollment(group_source, mon
     selection['binding']['body']['manifest_hash'] = '0' * 64
     being_seed._write(group / 'selection.json', selection)
     assert run() == (1, dict(schema=renewal_tribe.SCHEMA, state='failed', error='messaging_binding_rejected'))
+    assert before_the_start() == dict(state='failed', error='messaging_binding_rejected')

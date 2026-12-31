@@ -355,7 +355,10 @@ class Routes:
             raise OnboardingError('host_authorization_required')
         # Named by its whole content: another route over the same preimage keeps its own.
         record = self.state/('stale-'+digest(active)+'.json')
-        if not record.exists():
+        if record.exists():
+            if operation(document(record)) != active:
+                raise OnboardingError('conversation_route_checkpoint_changed')
+        else:
             if len(list(self.state.glob('*.json'))) >= 16:
                 raise OnboardingError('conversation_route_capacity')
             self._save(record, active)

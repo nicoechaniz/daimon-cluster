@@ -461,3 +461,12 @@ def test_two_routes_stale_over_the_same_preimage_keep_separate_records(tmp_path)
     assert writer.reconcile(*other, apply=True, authorize=lambda: True)['state'] == 'complete'
     assert sorted(p.name for p in writer.state.glob('stale-*.json')) == sorted(
         'stale-'+digest(v)+'.json' for v in (first, second))
+
+
+def test_a_stale_record_whose_content_changed_keeps_the_operation(tmp_path):
+    writer, args, _, calls, edited, original = stale_prepared(tmp_path)
+    being_seed._write(writer.state/('stale-'+digest(original)+'.json'), dict(original, name='another'))
+    with pytest.raises(OnboardingError, match='conversation_route_checkpoint_changed'):
+        writer.reconcile(*args, apply=True, authorize=lambda: True)
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == edited and 'reload' not in calls

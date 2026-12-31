@@ -293,8 +293,25 @@ def _build_parser() -> argparse.ArgumentParser:
         help="record the exact all-predecessor acknowledgement set",
     )
     p_admit.add_argument("--rollout", required=True)
-    p_admit.add_argument("--ack", action="append", required=True)
+    p_admit.add_argument("--ack", action="append", default=[])
+    p_admit.add_argument(
+        "--unconfirmed",
+        action="append",
+        default=[],
+        metavar="EMBODIMENT_ID",
+        help="an active participant that does not answer; it confirms when it returns",
+    )
     p_admit.add_argument("--json", action="store_true", help="emit JSON")
+
+    p_confirmations = sub.add_parser(
+        "rebirth-target-confirmations",
+        help="show which participants have not confirmed this body's enrollment",
+    )
+    p_confirmations.add_argument("--embodiment-id", required=True)
+    p_confirmations.add_argument(
+        "--rollout-output", help="also write the signed rollout, for the first one that returns"
+    )
+    p_confirmations.add_argument("--json", action="store_true", help="emit JSON")
 
     p_recovery_export = sub.add_parser(
         "rebirth-recovery-export",
@@ -622,13 +639,39 @@ def run(argv=None, adapter=None) -> int:
 
         if args.command == "rebirth-target-admit":
             result = distributed_rebirth.record_target_admission(
-                cfg.state_dir, args.rollout, args.ack
+                cfg.state_dir, args.rollout, args.ack, unconfirmed=args.unconfirmed
             )
             print(
                 json.dumps(result, indent=2)
                 if args.json
                 else f"{result['admission_id']} admitted"
             )
+            if not result["acknowledgements"]:
+                print(
+                    "awaiting-distribution: no active participant has this enrollment;"
+                    " apply the rollout on the first that returns",
+                    file=sys.stderr,
+                )
+            return EXIT_OK
+
+        if args.command == "rebirth-target-confirmations":
+            result = distributed_rebirth.target_confirmations(
+                cfg.state_dir, args.embodiment_id
+            )
+            if args.rollout_output:
+                distributed_rebirth.admitted_rollout(
+                    cfg.state_dir, result["rollout_id"], args.rollout_output
+                )
+            lines = [
+                f"{row['embodiment_id']} {row['state']}"
+                for row in result["participants"]
+            ]
+            if result["awaiting_distribution"]:
+                lines.append(
+                    "awaiting-distribution: no active participant has confirmed this enrollment;"
+                    " apply the rollout on the first one that returns"
+                )
+            print(json.dumps(result, indent=2) if args.json else "\n".join(lines))
             return EXIT_OK
 
         if args.command == "rebirth-recovery-export":

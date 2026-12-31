@@ -648,7 +648,7 @@ def run(argv=None, adapter=None) -> int:
             )
             if not result["acknowledgements"]:
                 print(
-                    "awaiting-distribution: no active participant has this enrollment;"
+                    "awaiting-distribution: no active participant has confirmed this enrollment;"
                     " apply the rollout on the first that returns",
                     file=sys.stderr,
                 )

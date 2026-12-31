@@ -9,7 +9,7 @@ import shutil
 import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import audit
 from .embodiments import Registry
@@ -230,6 +230,93 @@ def _install_directory(source: Path, target: Path) -> dict[str, str]:
     return expected
 
 
+_CLIENT_FILES = frozenset({"client.json", "capability.key"})
+_RUNTIME_FILES = frozenset(
+    {
+        "runtime.json",
+        "custody.json",
+        "transport-custody.json",
+        "client.json",
+        "client.key",
+    }
+)
+
+
+class InstallablePackage(NamedTuple):
+    """What an installer takes from an activated package."""
+
+    runtime: Path
+    status_client: Path
+    curator_client: Path
+    receipt: dict[str, Any]
+    request: dict[str, Any]
+    activation: dict[str, Any]
+    profile: dict[str, Any]
+    bundle: dict[str, Any]
+    authority: Any
+
+
+def installable_package(package_dir: str | Path) -> InstallablePackage:
+    """The one answer to whether a package can be installed. It writes nothing.
+
+    Every installer starts here, and so does whoever tells a person that a
+    package is ready: a new requirement belongs in this function.
+    """
+
+    package = _owner_directory(Path(package_dir))
+    runtime = _owner_directory(package / "runtime")
+    host_clients = _owner_directory(runtime / "host-clients")
+    status_client = _owner_directory(host_clients / "status")
+    curator_client = _owner_directory(host_clients / "curator")
+    for source, needed in (
+        (runtime, _RUNTIME_FILES),
+        (status_client, _CLIENT_FILES),
+        (curator_client, _CLIENT_FILES),
+    ):
+        if not needed <= set(_directory_manifest(source)):
+            raise RebirthInstallError("rebirth_package_incomplete")
+    receipt = _read_json(package / "receipt.json")
+    request = _read_json(package / "request.json")
+    activation = _read_json(package / "activation.json")
+    profile = _read_json(package / "target-profile.json")
+    bundle = _read_json(runtime / "runtime.json")
+    try:
+        authority = _matrix_api()["operator_rebirth"].authority_from_runtime_bundle(
+            bundle
+        )
+    except Exception as exception:
+        raise RebirthInstallError("rebirth_target_runtime_rejected") from exception
+    origin = receipt.get("origin")
+    if (
+        receipt.get("schema") != "dm.operator.rebirth-runtime-receipt/v1"
+        or not isinstance(origin, dict)
+        or set(origin)
+        != {"body_ref", "embodiment_id", "incarnation_id", "principal_id"}
+        or bundle.get("local_origin") != origin
+        or receipt.get("request_id") != request.get("request_id")
+        or receipt.get("activation_id") != activation.get("activation_id")
+        or receipt.get("successor_manifest_hash") != authority.manifest.digest
+        or not isinstance(receipt.get("previous_manifest_hash"), str)
+        or receipt.get("runtime_sha256") != _sha(bundle)
+        or receipt.get("empty_writable_state") is not True
+        or profile.get("schema") != "dm.operator.rebirth-target-profile/v1"
+    ):
+        raise RebirthInstallError("rebirth_receipt_rejected")
+    if not isinstance(profile.get("advertised_endpoint"), str):
+        raise RebirthInstallError("rebirth_target_endpoint_rejected")
+    return InstallablePackage(
+        runtime,
+        status_client,
+        curator_client,
+        receipt,
+        request,
+        activation,
+        profile,
+        bundle,
+        authority,
+    )
+
+
 def _existing_result(
     journal: OperationJournal,
     idempotency_key: str,
@@ -266,37 +353,10 @@ def install_rebirth_package(
     """Install the target and forward-update every existing peer exactly once."""
 
     state = _owner_directory(Path(state_dir), create=True)
-    package = _owner_directory(Path(package_dir))
-    runtime_source = _owner_directory(package / "runtime")
-    host_clients = _owner_directory(runtime_source / "host-clients")
-    client_source = _owner_directory(host_clients / "status")
-    curator_client_source = _owner_directory(host_clients / "curator")
-    receipt = _read_json(package / "receipt.json")
-    request = _read_json(package / "request.json")
-    activation = _read_json(package / "activation.json")
-    profile = _read_json(package / "target-profile.json")
-    target_bundle = _read_json(runtime_source / "runtime.json")
-    if receipt.get("schema") != "dm.operator.rebirth-runtime-receipt/v1":
-        raise RebirthInstallError("rebirth_receipt_rejected")
+    source = installable_package(package_dir)
+    receipt, request, activation = source.receipt, source.request, source.activation
+    successor, origin = source.authority, source.receipt["origin"]
     api = _matrix_api()["operator_rebirth"]
-    try:
-        successor = api.authority_from_runtime_bundle(target_bundle)
-    except Exception as exception:
-        raise RebirthInstallError("rebirth_target_runtime_rejected") from exception
-    origin = receipt.get("origin")
-    if (
-        not isinstance(origin, dict)
-        or set(origin)
-        != {"body_ref", "embodiment_id", "incarnation_id", "principal_id"}
-        or target_bundle.get("local_origin") != origin
-        or receipt.get("request_id") != request.get("request_id")
-        or receipt.get("activation_id") != activation.get("activation_id")
-        or receipt.get("successor_manifest_hash") != successor.manifest.digest
-        or receipt.get("runtime_sha256") != _sha(target_bundle)
-        or receipt.get("empty_writable_state") is not True
-        or profile.get("schema") != "dm.operator.rebirth-target-profile/v1"
-    ):
-        raise RebirthInstallError("rebirth_receipt_rejected")
     target_id = origin["embodiment_id"]
     active_old = {
         row["embodiment_id"]
@@ -306,9 +366,7 @@ def install_rebirth_package(
     if set(peer_roots) != active_old:
         raise RebirthInstallError("rebirth_peer_set_mismatch")
     peer_bundles: dict[str, tuple[Path, dict[str, Any], Any | None]] = {}
-    previous_hash = receipt.get("previous_manifest_hash")
-    if not isinstance(previous_hash, str):
-        raise RebirthInstallError("rebirth_receipt_rejected")
+    previous_hash = receipt["previous_manifest_hash"]
     for embodiment_id, root_value in sorted(peer_roots.items()):
         root = _owner_directory(Path(root_value))
         bundle_path = root / "runtime.json"
@@ -330,9 +388,7 @@ def install_rebirth_package(
             authority if authority.manifest.digest == previous_hash else None,
         )
 
-    target_endpoint = profile.get("advertised_endpoint")
-    if not isinstance(target_endpoint, str):
-        raise RebirthInstallError("rebirth_target_endpoint_rejected")
+    target_endpoint = source.profile["advertised_endpoint"]
     intent = {
         "schema": INSTALL_SCHEMA,
         "request_id": request["request_id"],
@@ -389,13 +445,13 @@ def install_rebirth_package(
             record = journal.advance(record["operation_id"], "runtime-dispatching")
         _boundary("after-runtime-dispatch", record)
         target_manifest = _install_directory(
-            runtime_source, matrix_root(state, target_id)
+            source.runtime, matrix_root(state, target_id)
         )
         client_manifest = _install_directory(
-            client_source, matrix_client_root(state, target_id)
+            source.status_client, matrix_client_root(state, target_id)
         )
         curator_client_manifest = _install_directory(
-            curator_client_source, matrix_curator_client_root(state, target_id)
+            source.curator_client, matrix_curator_client_root(state, target_id)
         )
         _boundary("after-target-install", record)
         updated_peers: dict[str, str] = {}

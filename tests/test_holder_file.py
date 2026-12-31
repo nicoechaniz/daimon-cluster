@@ -503,13 +503,34 @@ def test_a_cut_after_the_activation_only_publishes_what_is_missing(kit, activate
                                   "runtime/custody.json", "target-profile.json", "receipt.json"])
 def test_a_package_that_no_installer_accepts_is_not_declared_done(kit, activated, tmp_path, capsys, lost):
     from clusterctl import holder_file_kit as K
+    from clusterctl.rebirth import RebirthInstallError, install_rebirth_package
     (activated / lost).rename(tmp_path / "lost")
+    with pytest.raises(RebirthInstallError):
+        install_rebirth_package(tmp_path / "state", activated, {}, idempotency_key="lost")
     with pytest.raises(K.KitError, match="incompleto"):
         kit.activar(None)
     assert not (kit.papers / "rollout.json").exists() and "Paso 4 listo" not in capsys.readouterr().out
     (tmp_path / "lost").rename(activated / lost)
     kit.activar(None)
     assert (kit.papers / "rollout.json").exists()
+
+
+def test_the_last_step_asks_the_same_function_as_the_installers(kit, activated, tmp_path, monkeypatch):
+    from clusterctl import distributed_rebirth, rebirth
+    from clusterctl import holder_file_kit as K
+
+    def refused(_package):
+        raise rebirth.RebirthInstallError("a_new_requirement")
+    monkeypatch.setattr(rebirth, "installable_package", refused)
+    monkeypatch.setattr(distributed_rebirth, "installable_package", refused)
+    for install in (lambda: rebirth.install_rebirth_package(tmp_path / "state", activated, {}, idempotency_key="new"),
+                    lambda: distributed_rebirth.install_distributed_target(tmp_path / "state", activated, {},
+                                                                           idempotency_key="new")):
+        with pytest.raises(rebirth.RebirthInstallError, match="a_new_requirement"):
+            install()
+    with pytest.raises(K.KitError, match="incompleto"):
+        kit.activar(None)
+    assert not (kit.papers / "rollout.json").exists()
 
 
 @pytest.mark.parametrize(("name", "value", "reason"), [

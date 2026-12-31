@@ -25,8 +25,6 @@ from . import holder_file
 FAILED: Final = ("No se pudo. Puede ser que hayan pasado más de 24 horas o que se haya mezclado con un intento "
                  "anterior: empezá de nuevo desde el paso 1.")
 DAMAGED: Final = "El cuerpo de {} está incompleto o dañado. No cambié nada: pedí ayuda antes de seguir."
-CLIENT: Final = {"client.json", "capability.key"}
-PACKAGE: Final = ({"runtime.json", "custody.json", "transport-custody.json", "client.json", "client.key"}, CLIENT, CLIENT)
 HOST: Final = Path("/etc/holder-file/host.json")
 OWN: Final = Path("/root/cuerpo-nuevo")
 TTL: Final = "86400"
@@ -404,22 +402,14 @@ class Kit:
     def checked(self, package: Path, recovery: bool) -> dict[str, Any] | None:
         """The package is what the installers accept and came from these papers. Its rollout, for an enrollment."""
         from .distributed_rebirth import create_rollout_bundle
-        from .rebirth import _directory_manifest, _read_json, _sha, package_sources
+        from .rebirth import installable_package
         papers = {name: json.loads(self.paper(name).read_bytes()) for name in ("request.json", "activation.json")}
         try:
-            mine = {name: _read_json(package / name) for name in papers}
-            receipt, profile = _read_json(package / "receipt.json"), _read_json(package / "target-profile.json")
-            sources = [set(_directory_manifest(path)) for path in package_sources(package)]
-            whole = (all(needed <= found for needed, found in zip(PACKAGE, sources, strict=True))
-                     and profile["schema"] == "dm.operator.rebirth-target-profile/v1"
-                     and receipt["request_id"] == mine["request.json"]["request_id"]
-                     and receipt["activation_id"] == mine["activation.json"]["activation_id"]
-                     and receipt["runtime_sha256"] == _sha(_read_json(package / "runtime/runtime.json")))
-            rollout = create_rollout_bundle(package) if whole and not recovery and mine == papers else None
+            made = installable_package(package)
+            mine = {"request.json": made.request, "activation.json": made.activation}
+            rollout = create_rollout_bundle(package) if not recovery and mine == papers else None
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
             raise KitError(DAMAGED.format(package)) from error
-        if not whole:
-            raise KitError(DAMAGED.format(package))
         if mine != papers:
             raise KitError(f"En {package} hay un cuerpo de otro trámite. No cambié nada: fijate si trajiste la carpeta "
                            "tramite correcta. Si querés hacer otro cuerpo, empezá de nuevo desde el paso 1.")

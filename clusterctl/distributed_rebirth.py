@@ -32,7 +32,7 @@ from .rebirth import (
     _owner_directory,
     _read_json,
     _sha,
-    package_sources,
+    installable_package,
 )
 
 ROLLOUT_SCHEMA: Final = "dm.cluster.distributed-rebirth-rollout/v1"
@@ -274,35 +274,15 @@ def create_rollout_bundle(
 ) -> dict[str, Any]:
     """Derive the public rollout from a target-only activated package."""
 
-    package = _owner_directory(Path(package_dir))
-    receipt = _read_json(package / "receipt.json")
-    request = _read_json(package / "request.json")
-    activation = _read_json(package / "activation.json")
-    profile = _read_json(package / "target-profile.json")
-    runtime = _read_json(_owner_directory(package / "runtime") / "runtime.json")
-    try:
-        authority = _matrix_api()["operator_rebirth"].authority_from_runtime_bundle(
-            runtime
-        )
-        origin = dict(runtime["local_origin"])
-    except Exception as exception:
-        raise DistributedRebirthError("distributed_package_rejected") from exception
-    target_id = origin.get("embodiment_id")
+    source = installable_package(package_dir)
+    receipt, request, activation = source.receipt, source.request, source.activation
+    authority, profile, origin = source.authority, source.profile, receipt["origin"]
     participants = sorted(
         embodiment["embodiment_id"]
         for embodiment in authority.manifest.value["embodiments"]
-        if embodiment["status"] == "active" and embodiment["embodiment_id"] != target_id
+        if embodiment["status"] == "active"
+        and embodiment["embodiment_id"] != origin["embodiment_id"]
     )
-    if (
-        receipt.get("schema") != "dm.operator.rebirth-runtime-receipt/v1"
-        or receipt.get("request_id") != request.get("request_id")
-        or receipt.get("activation_id") != activation.get("activation_id")
-        or receipt.get("origin") != origin
-        or receipt.get("successor_manifest_hash") != authority.manifest.digest
-        or receipt.get("runtime_sha256") != _sha(runtime)
-        or profile.get("schema") != "dm.operator.rebirth-target-profile/v1"
-    ):
-        raise DistributedRebirthError("distributed_package_rejected")
     body: dict[str, Any] = {
         "schema": ROLLOUT_SCHEMA,
         "matrix_contract_commit": MATRIX_CONTRACT_COMMIT,
@@ -635,11 +615,10 @@ def install_distributed_target(
     """Install target custody without importing any predecessor runtime root."""
 
     state = _owner_directory(Path(state_dir), create=True)
-    package = _owner_directory(Path(package_dir))
+    source = installable_package(package_dir)
     rollout = _load_rollout(rollout_value)
-    if create_rollout_bundle(package) != rollout:
+    if create_rollout_bundle(package_dir) != rollout:
         raise DistributedRebirthError("distributed_target_package_mismatch")
-    runtime_source, client_source, curator_client_source = package_sources(package)
     target = rollout["target"]
     embodiment_id = target["embodiment_id"]
     journal_target = f"rebirth:{target['being_ref']}:{rollout['activation_id']}"
@@ -675,14 +654,14 @@ def install_distributed_target(
         if record["state"] == "planned":
             record = journal.advance(record["operation_id"], "runtime-dispatching")
         target_manifest = _install_directory(
-            runtime_source, matrix_root(state, embodiment_id)
+            source.runtime, matrix_root(state, embodiment_id)
         )
         client_manifest = _install_directory(
-            client_source,
+            source.status_client,
             matrix_client_root(state, embodiment_id),
         )
         curator_client_manifest = _install_directory(
-            curator_client_source,
+            source.curator_client,
             matrix_curator_client_root(state, embodiment_id),
         )
         if record["state"] == "runtime-dispatching":

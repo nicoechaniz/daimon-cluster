@@ -1120,7 +1120,7 @@ def owner_files(tmp_path, value, url="http://127.0.0.1:9"):
     return ["--publisher", publisher, "--binding", binding, "--request", manifest], manifest
 
 
-@pytest.mark.parametrize("case", ["permissions", "invalid", "missing"])
+@pytest.mark.parametrize("case", ["permissions", "invalid", "missing", "adapter", "token"])
 def test_a_local_refusal_says_that_nothing_was_sent(setup, tmp_path, monkeypatch, capsys, case):
     value = setup[-1]
     argv, manifest = owner_files(tmp_path, dict(value, schema="other") if case == "invalid" else value)
@@ -1128,6 +1128,12 @@ def test_a_local_refusal_says_that_nothing_was_sent(setup, tmp_path, monkeypatch
         manifest.chmod(0o664)
     if case == "missing":
         manifest.unlink()
+    if case == "adapter":
+        argv, _ = owner_files(tmp_path, value, "https://elsewhere.example")
+    if case == "token":
+        publisher = argv[1]
+        publisher.write_text(publisher.read_text().replace(
+            "return 'own-test-token'", "return Path('/nonexistent/token').read_text()"))
     code, answer = run_publish(monkeypatch, capsys, *argv)
     assert code == 3 and answer["state"] == "not-sent"
     if case == "permissions":
@@ -1143,6 +1149,33 @@ def test_an_owner_refusal_after_sending_keeps_its_closed_reason(setup, tmp_path,
         code, answer = run_publish(monkeypatch, capsys, *argv)
     assert code == 2 and answer["state"] == "unconfirmed"
     assert answer["error"] == "service_own_committed_package_required"
+
+
+def test_a_local_failure_after_sending_stays_uncertain(setup, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import urllib.request
+    from clusterctl.homes import service_publish
+
+    _, _, conf, raw, _, artifact, value = setup
+    app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    monkeypatch.setattr(app.service_deployments, "deploy", lambda *a, **k: {
+        "state": "publication-required", "url": "https://one.example/workshop/"})
+    tokens = iter(["own-test-token"])
+
+    def token(_):
+        try:
+            return next(tokens)
+        except StopIteration:
+            raise ValueError("private_token_gone") from None
+
+    publisher = SimpleNamespace(
+        owner_request=None, NoRedirect=urllib.request.HTTPRedirectHandler, private_token=token,
+        publish=lambda binding, args: publisher.owner_request(binding, "sync", {}),
+        submitted_state=lambda _: broker.state_value)
+    with serving(handler(app, owner=True)) as url:
+        binding = {"access": {"owner_url": url, "home_ref": "one", "owner_token_file": "unused"}}
+        with pytest.raises(ValueError, match="private_token_gone"):
+            service_publish.publish(publisher, binding, value)
 
 
 def test_route_executor_logs_its_closed_reason_only_for_its_operator(setup, tmp_path, monkeypatch, capsys):

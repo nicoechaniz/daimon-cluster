@@ -335,3 +335,80 @@ def test_stale_prepared_route_stays_without_proof_or_authority(tmp_path, case):
             run()
     assert being_seed._read(writer.state/'active.json') == original
     assert writer.path.read_bytes() == edited and 'reload' not in calls
+
+
+def interrupted_after_publish(tmp_path, monkeypatch):
+    """The candidate reached the file, no reload was requested, then an edit kept and loaded it."""
+    writer, args, state, calls, before = assembled(tmp_path)
+    original_atomic = routes.atomic
+    def lost(path, raw, **options):
+        original_atomic(path, raw, **options)
+        if path == writer.path:
+            raise TimeoutError('Fixture operator lost after candidate file write')
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, 'atomic', lost)
+        with pytest.raises(TimeoutError):
+            writer.reconcile(*args, apply=True, authorize=lambda: True)
+    edited = writer.path.read_bytes()+b'# later operator edit\n'
+    writer.path.write_bytes(edited)
+    state['loaded'] = digest({'file':edited.decode()})
+    return writer, args, state, calls, before, being_seed._read(writer.state/'active.json')
+
+
+def test_an_edit_that_kept_the_route_is_recorded_without_a_reload(tmp_path, monkeypatch):
+    writer, args, _, calls, _, original = interrupted_after_publish(tmp_path, monkeypatch)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert 'reload' not in calls
+    own = being_seed._read(writer.state/(args[0]['name']+'.json'))
+    assert own['phase'] == 'complete' and own == being_seed._read(writer.state/'active.json')
+    assert being_seed._read(writer.state/('stale-'+original['before']+'.json')) == original
+
+
+def test_another_edit_during_authorization_is_never_reported_as_loaded(tmp_path, monkeypatch):
+    writer, args, state, calls, before, original = interrupted_after_publish(tmp_path, monkeypatch)
+    def authorize():
+        writer.path.write_bytes(before)
+        state['loaded'] = digest({'file':before.decode()})
+        return True
+    with pytest.raises(OnboardingError, match='conversation_route_runtime_unconfirmed'):
+        writer.reconcile(*args, apply=True, authorize=authorize)
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == before and 'reload' not in calls
+
+
+def test_a_change_undone_during_the_check_cannot_stand_in_for_the_composed_file(tmp_path):
+    writer, args, state, _, before = assembled(tmp_path)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    state['loaded'] = digest({'file':before.decode()})
+    selected, live = writer.path.read_bytes(), writer._live
+    def swapped(process):
+        writer.path.write_bytes(selected)
+        return live(process)
+    adapt = writer._adapt
+    def before_adapt(process, path):
+        writer.path.write_bytes(before)
+        return adapt(process, path)
+    writer._adapt, writer._live = before_adapt, swapped
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'waiting'
+
+
+@pytest.mark.parametrize('change', ['route', 'name'])
+@pytest.mark.parametrize('kept', [False, True])
+def test_another_selection_never_retires_a_stale_route(tmp_path, monkeypatch, change, kept):
+    if kept:
+        writer, args, _, calls, _, original = interrupted_after_publish(tmp_path, monkeypatch)
+    else:
+        writer, args, _, calls, _, original = stale_prepared(tmp_path)
+    file = writer.path.read_bytes()
+    other = dict(args[0], origin='https://different.example.org')
+    if change == 'name':
+        other['name'] = 'another'
+    with pytest.raises(OnboardingError):
+        writer.reconcile(other, *args[1:], apply=True, authorize=lambda: True)
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == file and 'reload' not in calls
+    assert not list(writer.state.glob('stale-*.json'))
+    # Its own request still finishes it.
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert (writer.state/(args[0]['name']+'.json')).exists()
+    assert calls.count('reload') == (0 if kept else 1)

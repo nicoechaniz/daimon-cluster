@@ -64,7 +64,9 @@ def publish(publisher, binding, value, *, seconds=480):
     local(request, value)
     deadline = time.monotonic() + seconds
 
-    def owner_call(selected_binding, operation, payload):
+    sent = False
+
+    def prepare(selected_binding, operation, payload):
         access = selected_binding['access']
         destination = urlsplit(access['owner_url'])
         if (destination.scheme != 'http' or destination.hostname != '127.0.0.1'
@@ -76,8 +78,14 @@ def publish(publisher, binding, value, *, seconds=480):
             raise TimeoutError('service_publication_deadline')
         url = access['owner_url'].rstrip('/') + '/owner/' + quote(access['home_ref'], safe='') + '/' + operation
         token = publisher.private_token(access['owner_token_file'])
-        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                    headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        return urllib.request.Request(url, data=json.dumps(payload).encode(),
+                    headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}), remaining
+
+    def owner_call(*call):
+        # Only what fails before the first request may say that nothing left.
+        nonlocal sent
+        req, remaining = prepare(*call) if sent else local(prepare, *call)
+        sent = True
         try:
             response = urllib.request.build_opener(publisher.NoRedirect).open(req, timeout=remaining)
         except urllib.error.HTTPError as error:

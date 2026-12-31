@@ -150,7 +150,7 @@ Matrix commit, target runtime hash and sorted predecessor set from the approved
 preflight. Do not continue if recreating the rollout changes any byte.
 
 The target package may now be installed, but it remains stopped and cannot be
-admitted without all predecessor acknowledgements:
+admitted until every predecessor is accounted for (phase 5):
 
 ```sh
 clusterctl --state-dir TARGET_STATE rebirth-target-install \
@@ -216,6 +216,36 @@ clusterctl --state-dir TARGET_STATE rebirth-target-admit \
   --ack ACK-PEER-B.json \
   --json >ADMISSION.json
 ```
+
+### A predecessor that does not answer
+
+The holders' signatures make the enrollment valid, not the acknowledgements. When
+an active predecessor cannot be reached, name it; the others acknowledge as usual:
+
+```sh
+clusterctl --state-dir TARGET_STATE rebirth-target-admit \
+  --rollout ROLLOUT.json --ack ACK-PEER-A.json \
+  --unconfirmed ABSENT_EMBODIMENT --json >ADMISSION.json
+```
+
+This does not retire it. The command first verifies the holders' signatures against
+the target's installed history, because no absent body did, and keeps the name in the
+admission. A name that is not a participant, or a predecessor that is neither
+acknowledged nor named, still fails.
+
+When the absent body returns, a sibling hands it the signed chain with the new
+body's address, and its own parent applies it on the next start. It confirms with
+its first signed exchange with the target. To see who is missing:
+
+```sh
+clusterctl --state-dir TARGET_STATE rebirth-target-confirmations \
+  --embodiment-id TARGET_EMBODIMENT
+```
+
+Each participant shows `acknowledged`, `confirmed-by-exchange`, `unconfirmed` or
+`retired`. Limits: a body on an SDK or parent without signed-chain delivery receives
+nothing by itself and needs this rollout or an upgrade; a target on such an SDK never
+shows `confirmed-by-exchange`.
 
 Missing, extra, duplicate-different, wrong-rollout, wrong-manifest or wrong-
 incarnation rows must fail before Registry or password access. Repeating with
@@ -292,8 +322,8 @@ Before declaring success:
 - After any peer accepts the successor, the previous manifest is no longer a
   rollback target. Continue the same rollout or publish a later root-signed
   successor.
-- A down predecessor leaves the target stopped. Do not waive or shrink the
-  participant set.
+- A down predecessor is named with `--unconfirmed` or waited for. Never shrink
+  the participant set or leave one out in silence.
 - A failed target start retains its custody, admission and journal and retries
   the same incarnation after repair.
 - Removing the new embodiment requires a later root-signed retirement or

@@ -38,6 +38,9 @@ ROLLOUT_SCHEMA: Final = "dm.cluster.distributed-rebirth-rollout/v1"
 APPLICATION_SCHEMA: Final = "dm.cluster.distributed-rebirth-application/v1"
 ACK_SCHEMA: Final = "dm.cluster.distributed-rebirth-ack/v1"
 ADMISSION_SCHEMA: Final = "dm.cluster.distributed-rebirth-admission/v1"
+# The same record when named participants did not answer. Written only then.
+PARTIAL_ADMISSION_SCHEMA: Final = "dm.cluster.distributed-rebirth-admission/v2"
+CONFIRMATIONS_SCHEMA: Final = "dm.cluster.distributed-rebirth-confirmations/v1"
 ROLLOUT_ID_PREFIX: Final = "dm:cluster-rebirth-rollout:v1:"
 ADMISSION_ID_PREFIX: Final = "dm:cluster-rebirth-admission:v1:"
 
@@ -802,14 +805,66 @@ def _admission_id(value: Mapping[str, Any]) -> str:
     return ADMISSION_ID_PREFIX + base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
+def _require_holder_signatures(state: Path, rollout: Mapping[str, Any]) -> None:
+    """Verify the enrollment here, against the target's own installed history.
+
+    Each acknowledging participant verified the holders' signatures before it
+    applied them. For one that did not answer, nobody did it yet.
+    """
+    bundle = _read_json(
+        _owner_directory(matrix_root(state, rollout["target"]["embodiment_id"]))
+        / "runtime.json"
+    )
+    try:
+        from daimon_matrix.operator_messaging import public_authority_history
+
+        api = _matrix_api()["operator_rebirth"]
+        verified = public_authority_history(
+            {
+                "schema": api.AUTHORITY_SCHEMA,
+                **{
+                    key: bundle[key]
+                    for key in (
+                        "manifest",
+                        "control_artifacts",
+                        "control_head",
+                        "credentials",
+                        "incarnations",
+                    )
+                },
+            },
+            bundle["authority_history"],
+        )
+        base = next(
+            epoch
+            for epoch in verified.historical
+            if epoch.manifest.digest == rollout["previous_manifest_hash"]
+        )
+        _row, successor, _history = api.validate_activation(rollout["activation"], base)
+        accepted = successor.manifest.digest == rollout["successor_manifest_hash"]
+    except Exception as exception:
+        raise DistributedRebirthError(
+            "distributed_enrollment_signatures_rejected"
+        ) from exception
+    if not accepted:
+        raise DistributedRebirthError("distributed_enrollment_signatures_rejected")
+
+
 def record_target_admission(
     state_dir: str | Path,
     rollout_value: Mapping[str, Any] | str | Path,
     acknowledgements: Sequence[Mapping[str, Any] | str | Path],
     *,
+    unconfirmed: Sequence[str] = (),
     accept_compatible_contract: bool = False,
 ) -> dict[str, Any]:
-    """Persist the exact all-predecessor gate consumed by the H8 supervisor."""
+    """Persist the exact gate consumed by the H8 supervisor.
+
+    Every participant is accounted for: it acknowledged, or the operator names it
+    in ``unconfirmed`` because it does not answer. The holders' signatures make
+    the enrollment valid; an absent body receives it through the signed chain when
+    it returns (``target_confirmations`` shows who has not confirmed).
+    """
 
     state = _owner_directory(Path(state_dir), create=True)
     rollout = _load_rollout(
@@ -827,13 +882,17 @@ def record_target_admission(
             raise DistributedRebirthError("distributed_ack_duplicate_conflict")
         unique[embodiment_id] = acknowledgement
     expected = rollout["participant_embodiment_ids"]
-    if sorted(unique) != expected:
+    absent = sorted(unconfirmed)
+    if sorted([*unique, *absent]) != expected:
         raise DistributedRebirthError("distributed_ack_set_incomplete")
     body = {
-        "schema": ADMISSION_SCHEMA,
+        "schema": PARTIAL_ADMISSION_SCHEMA if absent else ADMISSION_SCHEMA,
         "rollout": rollout,
-        "acknowledgements": [unique[item] for item in expected],
+        "acknowledgements": [unique[item] for item in expected if item in unique],
     }
+    if absent:
+        _require_holder_signatures(state, rollout)
+        body["unconfirmed"] = absent
     admission_id = _admission_id(body)
     admission = {**body, "admission_id": admission_id}
     path = _admission_path(state, rollout["rollout_id"])
@@ -853,6 +912,7 @@ def record_target_admission(
             "admission_id": admission["admission_id"],
             "rollout_id": rollout["rollout_id"],
             "participant_count": len(expected),
+            **({"unconfirmed_count": len(absent)} if absent else {}),
         },
         idempotency_key=admission_id,
         event_id=str(uuid.uuid5(uuid.NAMESPACE_URL, admission_id)),
@@ -871,12 +931,14 @@ def require_target_admission(
     state = _owner_directory(Path(state_dir))
     try:
         admission = _read_json(_admission_path(state, rollout_id))
+        partial = admission.get("schema") == PARTIAL_ADMISSION_SCHEMA
         row = _closed(
             admission,
-            {"schema", "admission_id", "rollout", "acknowledgements"},
+            {"schema", "admission_id", "rollout", "acknowledgements"}
+            | ({"unconfirmed"} if partial else set()),
             "distributed_admission_rejected",
         )
-        if row["schema"] != ADMISSION_SCHEMA:
+        if row["schema"] != ADMISSION_SCHEMA and not (partial and row["unconfirmed"]):
             raise DistributedRebirthError("distributed_admission_rejected")
         body = {key: value for key, value in row.items() if key != "admission_id"}
         if row["admission_id"] != _admission_id(body):
@@ -889,7 +951,11 @@ def require_target_admission(
             or rollout["participant_embodiment_ids"] != list(participant_embodiment_ids)
             or rollout["successor_manifest_hash"] != successor_manifest_hash
             or record_target_admission(
-                state, rollout, row["acknowledgements"], accept_compatible_contract=True
+                state,
+                rollout,
+                row["acknowledgements"],
+                unconfirmed=row.get("unconfirmed", ()),
+                accept_compatible_contract=True,
             )
             != admission
         ):
@@ -901,10 +967,65 @@ def require_target_admission(
         raise DistributedRebirthError("distributed_admission_missing") from exception
 
 
+def target_confirmations(state_dir: str | Path, embodiment_id: str) -> dict[str, Any]:
+    """Read-only: which participants of this body's enrollment hold it by now.
+
+    A participant that was absent confirms with its first signed exchange after
+    it catches up: the target answers only requests that verify under an epoch
+    that contains the enrollment, and keeps those answers.
+    """
+    state = _owner_directory(Path(state_dir))
+    root = _owner_directory(matrix_root(state, embodiment_id))
+    install = OperationJournal(state).latest_completed_for_result(
+        "rebirth-install", "embodiment_id", embodiment_id
+    )
+    result = None if install is None else install["result"]
+    if not isinstance(result, dict) or not result.get("rollout_id"):
+        raise DistributedRebirthError("distributed_target_install_missing")
+    admission = require_target_admission(
+        state,
+        result["rollout_id"],
+        result["participant_embodiment_ids"],
+        result["successor_manifest_hash"],
+    )
+    try:
+        from daimon_matrix.authority_delivery import siblings_heard
+
+        heard = siblings_heard(root, result["successor_manifest_hash"])
+    except ImportError:  # an SDK without signed-chain delivery
+        heard = {}
+    active = {
+        row["embodiment_id"]
+        for row in _read_json(root / "runtime.json")["manifest"]["embodiments"]
+        if row["status"] == "active"
+    }
+    rows = []
+    for item in result["participant_embodiment_ids"]:
+        row: dict[str, Any] = {"embodiment_id": item, "state": "unconfirmed"}
+        if item not in admission.get("unconfirmed", ()):
+            row["state"] = "acknowledged"
+        elif item in heard:
+            row.update(state="confirmed-by-exchange", confirmed_at_ms=heard[item])
+        elif item not in active:
+            row["state"] = "retired"
+        rows.append(row)
+    return {
+        "schema": CONFIRMATIONS_SCHEMA,
+        "rollout_id": result["rollout_id"],
+        "embodiment_id": embodiment_id,
+        "participants": rows,
+        "unconfirmed": [
+            row["embodiment_id"] for row in rows if row["state"] == "unconfirmed"
+        ],
+    }
+
+
 __all__ = [
     "ACK_SCHEMA",
     "ADMISSION_SCHEMA",
     "APPLICATION_SCHEMA",
+    "CONFIRMATIONS_SCHEMA",
+    "PARTIAL_ADMISSION_SCHEMA",
     "ROLLOUT_SCHEMA",
     "DistributedRebirthError",
     "acknowledge_peer_rollout",
@@ -913,5 +1034,6 @@ __all__ = [
     "install_distributed_target",
     "record_target_admission",
     "require_target_admission",
+    "target_confirmations",
     "validate_rollout",
 ]

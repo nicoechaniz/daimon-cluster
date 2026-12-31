@@ -75,20 +75,24 @@ What to know:
   the owner is the one who typed the password: root there can answer in their place.
   Opening the offer at the agreed moment shortens the time, it does not change that. Use
   it only when that administrator is trusted with the holders.
-- The writer asks the phone for its storages and for its own folder, and nothing else. It
-  never replaces a file: another delivery on the same day gets another name.
+- The writer asks the phone for its storages and for its own folder, and nothing else. Each
+  delivery makes a folder that was not there, refuses to replace a file and deletes nothing:
+  after a failure it names the unfinished folder and the person removes it.
 - MTP can fail without an error. Both files are read back from the phone and compared,
-  and the keys are opened from what was read. A file that does not match is removed.
+  and the keys are opened from what was read. A file that does not match is not a delivery.
 - The outer layer is GnuPG with a password (AES-256, the most iterations it has); the
   holders inside are sealed again with the same password. The outer layer also covers
-  the programs: one changed on the phone does not open.
+  the programs: one changed on the phone does not open. The sheet decrypts to a separate
+  folder and exposes the programs only when GnuPG and the extraction both succeeded.
 - A sealed file is only as strong as its password: 12 letters or more, 1024 bytes at
   most, as the signing commands read it.
 - Signing asks for the twelve digits that the new computer showed. They stand for the
   exact request and for whether it is an enrollment or a recovery.
 
 The sheet has the four steps to add a body; the programs do them without installing
-anything. The steps produce an authorized package and `rollout.json`; starting the body
+anything. They write the papers as the person who ran `sudo` and keep whatever had the
+same name. The last step can be repeated after an interruption: it checks the package
+it finds against the papers and only publishes what is missing. The steps produce an authorized package and `rollout.json`; starting the body
 continues in [distributed rebirth](distributed-rebirth.md) from phase 3.
 
 ## Losing one

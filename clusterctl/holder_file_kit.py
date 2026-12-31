@@ -12,10 +12,10 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -24,6 +24,7 @@ from . import holder_file
 
 FAILED: Final = ("No se pudo. Puede ser que hayan pasado más de 24 horas o que se haya mezclado con un intento "
                  "anterior: empezá de nuevo desde el paso 1.")
+DAMAGED: Final = "El cuerpo de {} está incompleto o dañado. No cambié nada: pedí ayuda antes de seguir."
 HOST: Final = Path("/etc/holder-file/host.json")
 OWN: Final = Path("/root/cuerpo-nuevo")
 TTL: Final = "86400"
@@ -62,6 +63,53 @@ def addresses() -> list[str]:
     return [item["local"] for row in rows for item in row.get("addr_info", []) if not item["local"].startswith("127.")]
 
 
+def aside(path: Path) -> Path | None:
+    """Keep what is there under another name; nothing is deleted or replaced."""
+    if not os.path.lexists(path):
+        return None
+    other = next(x for x in (path.with_name(f"{path.stem}-anterior-{n}{path.suffix}") for n in range(1, 1000))
+                 if not os.path.lexists(x))
+    path.rename(other)
+    return other
+
+
+def put(target: Path, data: bytes) -> Path | None:
+    """Write one new file. What had that name is kept aside, unless it is already the same."""
+    if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
+        return None
+    kept = aside(target)
+    with open(target, "xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return kept
+
+
+def as_person(work: Callable[[], object]) -> None:
+    """Run it as whoever wrote sudo: the papers are theirs, and nothing of others is reachable."""
+    uid = int(os.environ.get("SUDO_UID", "0"))
+    if os.geteuid() or not uid:
+        work()
+        return
+    sys.stdout.flush()
+    child = os.fork()
+    if not child:
+        code = 1
+        try:
+            os.setgroups([])
+            os.setgid(int(os.environ["SUDO_GID"]))
+            os.setuid(uid)
+            work()
+            sys.stdout.flush()
+            code = 0
+        except OSError as error:
+            code = error.errno or 1
+        finally:
+            os._exit(code)
+    if code := os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]):
+        raise OSError(code, os.strerror(code))
+
+
 class Kit:
     def __init__(self, opened: Path, work: Path, host: Path, own: Path, password_stdin: bool = False) -> None:
         self.opened, self.work, self.host, self.own = opened, work, host, own
@@ -96,19 +144,21 @@ class Kit:
         return target
 
     def publish(self, *files: Path) -> None:
-        for file in files:
-            target = self.papers / file.name
-            with open(target, "wb") as stream:
-                stream.write(file.read_bytes())
-                stream.flush()
-                os.fsync(stream.fileno())
-        self.hand_over()
+        """Leave these public files in the papers, written by the person who carries them."""
+        rows = [(self.papers / file.name, file.read_bytes()) for file in files]
 
-    def hand_over(self) -> None:
-        """The papers are public and the person carries them: with sudo they would be root's."""
-        owner = self.opened.stat()
-        for item in (self.papers, *self.papers.iterdir()):
-            os.chown(item, owner.st_uid, owner.st_gid, follow_symlinks=False)
+        def work() -> None:
+            for target, data in rows:
+                if kept := put(target, data):
+                    print(f"Ya había otro {target.name}: lo dejé como {kept.name}.")
+        as_person(work)
+
+    def new_papers(self) -> None:
+        def work() -> None:
+            if kept := aside(self.papers):
+                print(f"Ya había una carpeta tramite: la dejé como {kept.name}. La que hay que llevar es la nueva.")
+            self.papers.mkdir()
+        as_person(work)
 
     def step(self, command: str, *arguments: Any, password: bytes | None = None) -> None:
         """One published daimon-rebirth command."""
@@ -199,8 +249,7 @@ class Kit:
                 raise KitError("Cancelado.")
             files.append(self.replace_root(authority, settings))
             print("Las tres llaves raíz nuevas quedaron en", Path(settings["holders"]).parent / "raiz-nueva")
-        shutil.rmtree(self.papers, ignore_errors=True)
-        self.papers.mkdir()
+        self.new_papers()
         self.publish(*files, self.document("tramite.json", mode))
         print("Paso 1 listo. Llevá la carpeta tramite a la computadora nueva, como dice la hoja, y hacé el paso 2 (preparar).")
 
@@ -245,12 +294,10 @@ class Kit:
             raise KitError("Esta es la primera computadora, la que ya tiene un cuerpo. El paso 2 va en la nueva.")
         mode = json.loads(self.paper("tramite.json").read_bytes())
         if self.own.exists():
-            aside = next(x for x in (self.own.with_name(f"{self.own.name}-anterior-{n}") for n in range(1, 1000))
-                         if not x.exists())
-            print(f"En {self.own} ya hay un cuerpo de otro intento. No borro nada: lo puedo apartar en {aside}.")
+            print(f"En {self.own} ya hay un cuerpo de otro intento. No borro nada: lo puedo apartar con otro nombre.")
             if not arguments.apartar and input("Para apartarlo y empezar este escribí APARTAR: ").strip() != "APARTAR":
                 raise KitError("No cambié nada.")
-            self.own.rename(aside)
+            print("Quedó en", aside(self.own))
         label = answer(arguments.nombre, "Nombre corto para esta computadora, por ejemplo taller: ",
                        r"[a-z][a-z0-9-]{0,30}", "Ese nombre no sirve: solo letras minúsculas sin tilde y números, sin espacios.")
         if not arguments.direccion:
@@ -280,8 +327,8 @@ class Kit:
                 secret.unlink()
                 self.own.rmdir()
             raise
-        for old in ("activation.json", "rollout.json"):  # signed for an earlier preparation
-            (self.papers / old).unlink(missing_ok=True)
+        # Signed for an earlier preparation.
+        as_person(lambda: [aside(self.papers / old) for old in ("activation.json", "rollout.json")])
         self.publish(self.own / "preparacion/request.json")
         print("Anotá este código: te lo va a pedir el paso 3.\n\n    ",
               code(self.own / "preparacion/request.json", mode["recuperacion"]), "\n")
@@ -329,22 +376,48 @@ class Kit:
         """On the new computer: turn the signature into the body's package."""
         mode = json.loads(self.paper("tramite.json").read_bytes())
         package = self.own / "paquete"
-        if package.exists():
-            raise KitError(f"Este paso ya se hizo: el cuerpo nuevo está en {package}.")
-        try:
-            password = (self.own / "clave").read_bytes()
-        except OSError as error:
-            raise KitError("En esta computadora no se hizo el paso 2 (preparar).") from error
-        self.step("activate-recovery" if mode["recuperacion"] else "activate",
-                  "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
-                  "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
-                  "--output", package, password=password)
+        if os.path.lexists(package):
+            self.same_operation(package)
+            print("El cuerpo nuevo ya estaba hecho, con este mismo trámite: no lo toco.")
+        else:
+            try:
+                password = (self.own / "clave").read_bytes()
+            except OSError as error:
+                raise KitError("En esta computadora no se hizo el paso 2 (preparar).") from error
+            self.step("activate-recovery" if mode["recuperacion"] else "activate",
+                      "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
+                      "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
+                      "--output", package, password=password)
         if not mode["recuperacion"]:
-            from .distributed_rebirth import create_rollout_bundle
-            self.publish(self.document("rollout.json", create_rollout_bundle(package)))
+            from .distributed_rebirth import DistributedRebirthError, create_rollout_bundle
+            try:
+                rollout = create_rollout_bundle(package)
+            except DistributedRebirthError as error:
+                raise KitError(DAMAGED.format(package)) from error
+            self.publish(self.document("rollout.json", rollout))
         print(f"Paso 4 listo. El cuerpo nuevo quedó en {self.own}. Falta encenderlo: seguí la hoja.")
         if mode["recuperacion"]:
             print("También falta repartir las llaves raíz nuevas y hacer otro archivo de llaves: está en la hoja.")
+
+
+    def same_operation(self, package: Path) -> None:
+        """The package of an earlier try serves only when it is whole and came from these papers."""
+        from daimon_matrix.canonical import canonical_bytes
+        papers = {name: json.loads(self.paper(name).read_bytes()) for name in ("request.json", "activation.json")}
+        try:
+            mine = {name: json.loads((package / name).read_bytes()) for name in papers}
+            receipt = json.loads((package / "receipt.json").read_bytes())
+            runtime = json.loads((package / "runtime/runtime.json").read_bytes())
+            whole = (receipt["request_id"] == mine["request.json"]["request_id"]
+                     and receipt["activation_id"] == mine["activation.json"]["activation_id"]
+                     and receipt["runtime_sha256"] == hashlib.sha256(canonical_bytes(runtime)).hexdigest())
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise KitError(DAMAGED.format(package)) from error
+        if not whole:
+            raise KitError(DAMAGED.format(package))
+        if mine != papers:
+            raise KitError(f"En {package} hay un cuerpo de otro trámite. No cambié nada: fijate si trajiste la carpeta "
+                           "tramite correcta. Si querés hacer otro cuerpo, empezá de nuevo desde el paso 1.")
 
 
 def main(argv: list[str] | None = None) -> int:

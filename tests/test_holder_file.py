@@ -141,14 +141,11 @@ class FakePhone:
     def user(self, *command, data=None):
         return W.subprocess.run(command, input=data, capture_output=True, check=True).stdout
 
-    def gio(self, command, address):
-        if command == "remove":
-            del self.files[address]
-        else:
-            self.files[address] = None
-
-    def exists(self, address):
-        return address in self.files
+    def claim(self, address):
+        if address in self.files:
+            return False
+        self.files[address] = None
+        return True
 
     def copy(self, path, address):
         assert address not in self.files
@@ -201,25 +198,66 @@ def test_the_phone_gets_one_encrypted_file_and_a_sheet(desk, tmp_path, holders):
     phone = FakePhone(tmp_path)
     write(phone)
     assert state["end"] == "read-back" and said[-1][0] == "done"
-    base = "mtp://p/Internal%20storage/llave-synthetic"
-    names = sorted(x for x in phone.files if x != base)
-    assert len(names) == 2 and all(x.startswith(base + "/llave-synthetic-") for x in names)
-    data, sheet = (phone.files[x] for x in names)
-    assert sheet.decode().split()[:3] == ["synthetic", "llave-synthetic", names[0].rsplit("/", 1)[1]]
+    base, sealed, sheet = phone.files
+    folder = base.removeprefix("mtp://p/Internal%20storage/")
+    assert folder.startswith("llave-synthetic-") and [sealed, sheet] == [f"{base}/{folder}.gpg", f"{base}/LEEME.txt"]
+    first = dict(phone.files)
+    data = first[sealed]
+    assert first[sheet].decode().split()[:3] == ["synthetic", folder, f"{folder}.gpg"]
     assert b"abierta" not in data and b"holder" not in data
-    # A second delivery on the same day is another file; the first one stays.
+    # A second delivery on the same day is another folder; the first one stays.
     write(phone)
-    assert phone.files[names[0]] == data and len(phone.files) == 5
+    assert len(phone.files) == 6 and list(phone.files)[3] == base + "-2" and first.items() <= phone.files.items()
     assert not list(W.RUN.iterdir()) and not list(tmp_path.glob("holder-file-*"))
 
 
 @pytest.mark.parametrize("damage", [lambda data: data[:-1], lambda data: b"", lambda data: data[:9] + b"x" + data[10:]])
 def test_what_does_not_read_back_the_same_is_not_a_delivery(desk, tmp_path, damage):
-    write, state, _, _ = desk
+    write, state, said, _ = desk
     phone = FakePhone(tmp_path, damage)
     with pytest.raises(W.Stop, match="damaged"):
         write(phone)
-    assert "end" not in state and list(phone.files) == ["mtp://p/Internal%20storage/llave-synthetic"]
+    assert "end" not in state and said[-1] == ("left", next(iter(phone.files)).rsplit("/", 1)[1])
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("taken", [False, True])
+def test_a_copy_that_fails_removes_nothing(desk, tmp_path, position, taken):
+    """Neither the earlier delivery nor what somebody else put in the way."""
+    write, state, said, _ = desk
+    phone = FakePhone(tmp_path)
+    write(phone)
+    before, copies, copy = dict(phone.files), [], phone.copy
+    state.clear()
+
+    def fail(path, address):
+        copies.append(address)
+        if len(copies) <= position:
+            return copy(path, address)
+        if taken:
+            phone.files[address] = b"of somebody else"
+        raise FileExistsError(address)
+    phone.copy = fail
+    with pytest.raises(FileExistsError):
+        write(phone)
+    assert before.items() <= phone.files.items() and "end" not in state and said[-1][0] == "left"
+    assert not taken or phone.files[copies[-1]] == b"of somebody else"
+
+
+def test_the_transfer_refuses_a_name_that_is_taken(tmp_path):
+    """The real commands, on local files: a folder is claimed once and a file is never replaced."""
+    if not W.shutil.which("gio"):
+        pytest.skip("gio is not installed")
+    phone = W.Phone.__new__(W.Phone)
+    phone.prefix = ["env", "LC_ALL=C.UTF-8"]
+    folder, source_file = tmp_path / "folder", tmp_path / "source"
+    source_file.write_bytes(b"new")
+    assert phone.claim(folder.as_uri()) and not phone.claim(folder.as_uri())
+    phone.copy(source_file, (folder / "one").as_uri())
+    (folder / "two").write_bytes(b"earlier")
+    with pytest.raises(W.Stop):
+        phone.copy(source_file, (folder / "two").as_uri())
+    assert (folder / "one").read_bytes() == b"new" and (folder / "two").read_bytes() == b"earlier"
 
 
 def test_a_file_whose_keys_do_not_open_is_not_a_delivery(desk, tmp_path):
@@ -334,3 +372,119 @@ def test_the_code_names_one_request_and_one_operation(tmp_path):
 def test_every_language_has_every_message():
     catalog = json.loads((Path(W.__file__).parent / "holder_file_messages.json").read_text())
     assert len({frozenset(table) for table in catalog.values()}) == 1
+
+
+@pytest.mark.parametrize(("gpg", "old", "opens"), [
+    ('cat good.tar >"$3"', False, True),
+    ('cat good.tar >"$3"; exit 2', False, False),  # everything came out, and then it failed
+    ('head -c 700 good.tar >"$3"', False, False),
+    ('cat good.tar >"$3"', True, False),
+])
+def test_the_lines_of_the_sheet_open_only_after_a_good_decryption(tmp_path, gpg, old, opens):
+    import re
+    import subprocess
+    sheet = (Path(W.__file__).parent / "holder_file_kit/LEEME.txt").read_text()
+    lines = re.search(r"^    d=\$\(mktemp.*?NO SE ABRIO$", sheet, re.M | re.S)[0]
+    with W.tarfile.open(tmp_path / "good.tar", "w") as tar:
+        info = W.tarfile.TarInfo("abierta/llave.sh")
+        info.size = 2000
+        tar.addfile(info, io.BytesIO(b"n" * 2000))
+    if old:
+        (tmp_path / "abierta").mkdir()
+        (tmp_path / "abierta/old").write_text("old")
+    stub = tmp_path / "bin/gpg"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\n" + gpg)
+    stub.chmod(0o755)
+    done = subprocess.run(["bash", "-c", lines], cwd=tmp_path, capture_output=True, text=True,
+                          env={"PATH": f"{stub.parent}:/usr/bin:/bin"})
+    assert done.stdout.split("\n")[-2] == ("ABIERTO BIEN" if opens else "NO SE ABRIO")
+    found = sorted(x.name for x in (tmp_path / "abierta").glob("*"))
+    assert found == (["llave.sh"] if opens else ["old"] if old else [])
+
+
+@pytest.fixture
+def kit(tmp_path, monkeypatch):
+    from clusterctl import holder_file_kit as K
+    monkeypatch.delenv("SUDO_UID", raising=False)
+    for name in ("abierta", "work", "own"):
+        (tmp_path / name).mkdir()
+    return K.Kit(tmp_path / "abierta", tmp_path / "work", tmp_path / "host.json", tmp_path / "own")
+
+
+def test_the_papers_keep_what_was_there(kit, capsys):
+    kit.new_papers()
+    (kit.papers / "extra.txt").write_text("extra")
+    (kit.papers / "request.json").write_text("earlier")
+    new = kit.document("request.json", {"new": 1})
+    kit.publish(new)
+    kit.publish(new)  # the same again changes nothing
+    names = {x.name: x.read_text() for x in kit.papers.iterdir()}
+    assert names == {"extra.txt": "extra", "request-anterior-1.json": "earlier", "request.json": '{"new":1}'}
+    (kit.papers / "activation.json").symlink_to(kit.papers / "extra.txt")
+    kit.publish(kit.document("activation.json", {}))
+    assert (kit.papers / "extra.txt").read_text() == "extra" and not (kit.papers / "activation.json").is_symlink()
+    kit.new_papers()
+    assert not list(kit.papers.iterdir())
+    assert (kit.papers.with_name("tramite-anterior-1") / "extra.txt").read_text() == "extra"
+    assert "tramite-anterior-1" in capsys.readouterr().out
+
+
+def test_the_papers_are_written_as_the_person_who_ran_sudo(kit, monkeypatch):
+    from clusterctl import holder_file_kit as K
+    calls = []
+    monkeypatch.setenv("SUDO_UID", "1234")
+    monkeypatch.setenv("SUDO_GID", "1235")
+    monkeypatch.setattr(K.os, "geteuid", lambda: 0)
+    for name in ("setgroups", "setgid", "setuid"):
+        monkeypatch.setattr(K.os, name, lambda value, name=name: calls.append((name, value)))
+    monkeypatch.setattr(K.os, "chown", lambda *_a, **_k: pytest.fail("chown"))
+
+    def work():
+        (kit.work / "calls").write_text(json.dumps(calls))
+    K.as_person(work)
+    assert json.loads((kit.work / "calls").read_text()) == [["setgroups", []], ["setgid", 1235], ["setuid", 1234]]
+    assert not calls  # only the child changed
+    with pytest.raises(FileNotFoundError):
+        K.as_person(lambda: (kit.work / "none/x").write_text(""))
+
+
+def test_a_cut_after_the_activation_only_publishes_what_is_missing(kit, monkeypatch):
+    from clusterctl import distributed_rebirth, holder_file_kit as K
+    kit.new_papers()
+    kit.publish(kit.document("tramite.json", {"recuperacion": False}), kit.document("base-runtime.json", {}),
+                kit.document("request.json", {"request_id": "r"}), kit.document("activation.json", {"activation_id": "a"}))
+    (kit.own / "clave").write_text("x")
+    package, steps = kit.own / "paquete", []
+
+    def step(command, *_arguments, password=None):
+        steps.append(command)
+        (package / "runtime").mkdir(parents=True)
+        for name in ("request.json", "activation.json"):
+            (package / name).write_bytes((kit.papers / name).read_bytes())
+        (package / "runtime/runtime.json").write_text("{}")
+        (package / "receipt.json").write_text(json.dumps(
+            {"request_id": "r", "activation_id": "a", "runtime_sha256": K.hashlib.sha256(b"{}").hexdigest()}))
+    monkeypatch.setattr(kit, "step", step)
+    monkeypatch.setattr(distributed_rebirth, "create_rollout_bundle", lambda _package: {"rollout": 1})
+    put = K.put
+
+    def fail(*_arguments):
+        raise OSError(5, "I/O")
+    monkeypatch.setattr(K, "put", fail)
+    with pytest.raises(OSError):
+        kit.activar(None)
+    assert package.exists() and not (kit.papers / "rollout.json").exists()
+    monkeypatch.setattr(K, "put", put)
+    for _ in range(2):
+        kit.activar(None)
+        assert (kit.papers / "rollout.json").read_text() == '{"rollout":1}'
+    assert steps == ["activate"] and len(list(kit.papers.iterdir())) == 5
+    (kit.papers / "rollout.json").unlink()
+    (kit.papers / "activation.json").write_text('{"activation_id":"other"}')
+    with pytest.raises(K.KitError, match="otro trámite"):
+        kit.activar(None)
+    (package / "receipt.json").unlink()
+    with pytest.raises(K.KitError, match="incompleto"):
+        kit.activar(None)
+    assert not (kit.papers / "rollout.json").exists()

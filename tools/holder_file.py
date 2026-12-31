@@ -117,7 +117,6 @@ class Phone:
         self.home = Path(f"/run/user/{uid}")
         self.prefix = ["runuser", "-u", pwd.getpwuid(uid).pw_name, "--", "env", "LC_ALL=C.UTF-8",
                        f"XDG_RUNTIME_DIR={self.home}", f"DBUS_SESSION_BUS_ADDRESS=unix:path={self.home}/bus"]
-        self.folder = None  # the only place that is ever written
 
     def user(self, *command, data=None, timeout=60):
         return subprocess.run([*self.prefix, *command], input=data, stdin=subprocess.DEVNULL if data is None else None,
@@ -153,8 +152,22 @@ class Phone:
                 return False
             raise
 
+    def claim(self, address):
+        """Make a folder that was not there; false when the name is taken."""
+        if self.exists(address):
+            return False
+        try:
+            self.gio("mkdir", address)
+        except subprocess.CalledProcessError as error:
+            if b"exists" in error.stderr.lower():
+                return False
+            raise
+        return not self.gio("list", address).strip()  # Some phones answer as if they had made it.
+
     def copy(self, source, address):
-        self.gio("copy", str(source), address, timeout=COPY_SECONDS)
+        # `-i` never replaces: with a name that is taken it asks, and nobody answers.
+        if self.gio("copy", "-i", str(source), address, timeout=COPY_SECONDS).strip():
+            raise Stop("damaged")
 
     def read(self, address):
         return self.gio("cat", address, timeout=COPY_SECONDS)
@@ -269,8 +282,7 @@ def prepare(offer, kit, say, phone, ask, secret):
     device, rows = phone.find()
     say("found", device)
     storage, place = pick(rows, say, ask)
-    folder = f"llave-{being}"
-    base = storage.rstrip("/") + "/" + folder
+    folder = f"llave-{being}-{time.strftime('%Y-%m-%d')}"
     word = say.text("word")
     if ask(say.text("confirm", folder, place, word)).strip().casefold() != word.casefold():
         raise Cancelled
@@ -280,28 +292,26 @@ def prepare(offer, kit, say, phone, ask, secret):
     say("writing")
     work = Path(tempfile.mkdtemp(prefix="work-", dir=RUN))
     outgoing = None
-    made = []
+    made = None
     try:
-        if not phone.exists(base):
-            phone.gio("mkdir", base)
-        day = time.strftime("%Y-%m-%d")
-        stem = next(x for x in (f"{folder}-{day}" + (f"-{n}" if n > 1 else "") for n in range(1, 100))
-                    if not phone.exists(f"{base}/{x}.gpg") and not phone.exists(f"{base}/{x}.txt"))
-        sheet = ((kit / "LEEME.txt").read_text().replace("@CARPETA@", folder).replace("@ARCHIVO@", f"{stem}.gpg")
-                 .replace("@DAIMON@", being).replace("@FECHA@", day)).encode()
-        files = {f"{stem}.gpg": encrypt(work, password, archive(kit, sealed, sheet)), f"{stem}.txt": sheet}
+        # A folder of this delivery alone: whatever was on the phone keeps its name and its contents.
+        made = next(x for x in (folder + (f"-{n}" if n > 1 else "") for n in range(1, 100))
+                    if phone.claim(f"{storage.rstrip('/')}/{x}"))
+        base = f"{storage.rstrip('/')}/{made}"
+        sheet = ((kit / "LEEME.txt").read_text().replace("@CARPETA@", made).replace("@ARCHIVO@", f"{made}.gpg")
+                 .replace("@DAIMON@", being).replace("@FECHA@", time.strftime("%Y-%m-%d"))).encode()
+        files = {f"{made}.gpg": encrypt(work, password, archive(kit, sealed, sheet)), "LEEME.txt": sheet}
         # The person's session reads the source: a folder of theirs, in memory, with nothing in clear.
         outgoing = phone.user("mktemp", "-d", str(phone.home / "holder-file-XXXXXXXX")).decode().strip()
         for name, data in files.items():
             phone.user("sh", "-c", 'umask 077; exec cat >"$1"', "sh", f"{outgoing}/{name}", data=data)
-            made.append(f"{base}/{name}")
             phone.copy(f"{outgoing}/{name}", f"{base}/{name}")
         say("reading")
         got = {name: phone.read(f"{base}/{name}") for name in files}
-        if got != files or not opens(work, password, got[f"{stem}.gpg"]):
+        if got != files or not opens(work, password, got[f"{made}.gpg"]):
             raise Stop("damaged")
-        made.clear()
-        say("done", f"{folder}/{stem}.gpg", f"{stem}.txt")
+        say("done", made, f"{made}.gpg", "LEEME.txt")
+        made = None
         rows = [f"{role}/{file}:{hashlib.sha256(sealed[role][file]).hexdigest()}" for role in ("root", "recovery")
                 for file in ("descriptor.json", "holder.json")]
         try:
@@ -309,9 +319,8 @@ def prepare(offer, kit, say, phone, ask, secret):
         except (Stop, OSError):
             say("untold")
     except (OSError, subprocess.SubprocessError, Stop, KeyboardInterrupt):
-        left = [address for address in made if not remove(phone, address)]
-        if left:
-            say("left", folder)
+        if made:  # Nothing is deleted from the phone: the person is told which folder is of no use.
+            say("left", made)
         raise
     finally:
         if outgoing:
@@ -329,16 +338,6 @@ def opens(work, password, data):
                        input=password.encode(), capture_output=True, check=True)
         return True
     except (subprocess.CalledProcessError, tarfile.TarError):
-        return False
-
-
-def remove(phone, address):
-    """Take back a file this run made; true when it is not there."""
-    try:
-        if phone.exists(address):
-            phone.gio("remove", address)
-        return True
-    except (OSError, subprocess.SubprocessError):
         return False
 
 

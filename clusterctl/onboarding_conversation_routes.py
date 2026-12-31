@@ -310,6 +310,31 @@ class Routes:
         self._save(self.state/'active.json', active)
         return active
 
+    def _release_stale(self, active, before, process, *, apply, authorize):
+        """Close a candidate that a later edit of the shared file made impossible.
+
+        `prepared` precedes every reload. Once the file is neither its preimage
+        nor its candidate, and the gateway runs exactly that file, nothing of the
+        operation is outstanding and it can never be published. Its record stays;
+        the same route is prepared again over the current file.
+        """
+        if (not active or not apply or active['phase'] != 'prepared'
+                or hashlib.sha256(before).hexdigest() in (active['before'], active['after'])
+                or self._adapt(process, self.path) != self._live(process)):
+            return active
+        if not authorize():
+            raise OnboardingError('host_authorization_required')
+        record = self.state/('stale-'+active['before']+'.json')
+        if record.exists():
+            if operation(document(record)) != active:
+                raise OnboardingError('conversation_route_checkpoint_changed')
+        else:
+            if len(list(self.state.glob('*.json'))) >= 16:
+                raise OnboardingError('conversation_route_capacity')
+            self._save(record, active)
+        (self.state/'active.json').unlink()
+        return None
+
     def reconcile(self, request, listener, home_backend, *, apply, authorize):
         block = self.render(request, listener, home_backend)
         pins = digest(dict(request=request, listener=listener, home_backend=home_backend,
@@ -320,6 +345,7 @@ class Routes:
             process = self._process()
             before = self._read()
             after = self.compose(before, request, block, self.value['anchor'])
+            active = self._release_stale(active, before, process, apply=apply, authorize=authorize)
             if active and active.get('phase') != 'complete' and active.get('pins') != pins:
                 if self._finish(active, process):
                     active = None

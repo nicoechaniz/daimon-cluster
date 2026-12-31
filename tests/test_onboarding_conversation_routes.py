@@ -288,3 +288,50 @@ def test_published_file_with_prepared_checkpoint_cannot_rotate_metadata(tmp_path
         writer.reconcile(*args, apply=True, authorize=lambda: True)
     assert being_seed._read(writer.state/'active.json') == original
     assert 'reload' not in calls and not list(writer.state.glob('prepared-*.json'))
+
+
+def stale_prepared(tmp_path, *, loaded=True):
+    """A prepared route whose shared file somebody else edited, and loaded, later."""
+    writer, args, state, calls, before = assembled(tmp_path)
+    with pytest.raises(OnboardingError, match='host_authorization_required'):
+        writer.reconcile(*args, apply=True, authorize=lambda: False)
+    original = being_seed._read(writer.state/'active.json')
+    assert original['phase'] == 'prepared'
+    edited = before+b'# later operator edit\n'
+    writer.path.write_bytes(edited)
+    if loaded:
+        state['loaded'] = digest({'file':edited.decode()})
+    return writer, args, state, calls, edited, original
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_stale_prepared_route_is_prepared_again_over_the_current_file(tmp_path, legacy):
+    writer, args, _, calls, edited, original = stale_prepared(tmp_path)
+    if legacy:
+        original = retain_legacy_route_pins(writer, args)
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True)['state'] == 'complete'
+    assert writer.path.read_bytes().replace(routes.render(*args), b'') == edited
+    assert being_seed._read(writer.state/('stale-'+original['before']+'.json')) == original
+    assert calls.count('reload') == 1
+
+
+def test_stale_prepared_route_already_loaded_by_its_operator_is_observed(tmp_path):
+    writer, args, state, calls, edited, _ = stale_prepared(tmp_path)
+    current = routes.compose(edited, args[0], routes.render(*args), writer.value['anchor'])
+    writer.path.write_bytes(current)
+    state['loaded'] = digest({'file':current.decode()})
+    assert writer.reconcile(*args, apply=True, authorize=lambda: True) == {'state':'complete','route_loaded':True}
+    assert 'reload' not in calls and writer.path.read_bytes() == current
+
+
+@pytest.mark.parametrize('case', ['not-loaded', 'dry-run', 'revoked'])
+def test_stale_prepared_route_stays_without_proof_or_authority(tmp_path, case):
+    writer, args, _, calls, edited, original = stale_prepared(tmp_path, loaded=case != 'not-loaded')
+    run = lambda: writer.reconcile(*args, apply=case != 'dry-run', authorize=lambda: case != 'revoked')
+    if case == 'dry-run':
+        assert run() == {'state':'waiting'}
+    else:
+        with pytest.raises(OnboardingError):
+            run()
+    assert being_seed._read(writer.state/'active.json') == original
+    assert writer.path.read_bytes() == edited and 'reload' not in calls

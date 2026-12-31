@@ -322,8 +322,13 @@ Before declaring success:
    `confirmed-by-exchange` (the ones still `unconfirmed` stay open);
 5. inspect process argv/environment/logs for zero password/private-byte hits;
 6. take and check a new quiesced backup, replicate it off host, and run the
-   bounded restore smoke; and
-7. publish only the redacted IDs, public hashes, state transitions and test
+   bounded restore smoke;
+7. if the being has a Home, accept its new current authority revision there with
+   `clusterctl.homes.host accept-owner-authority` (see
+   [native host relocation](native-host-relocation.md)) and verify one
+   owner-local read: every enrollment, retirement or renewal of a body advances
+   that revision and the Home denies its owner until this is done; and
+8. publish only the redacted IDs, public hashes, state transitions and test
    results allowed by the approved plan.
 
 ## Failure and forward recovery

@@ -47,6 +47,7 @@ FENCE_RECOVERY_PROOF_SCHEMA = "dm.cluster.fence-recovery-proof/v1"
 FENCE_RECOVERY_CHALLENGE_TTL_MS = 30_000
 MAX_MESSAGE_BYTES = 1024 * 1024
 DEFAULT_LEASE_TTL_S = 15
+HOLDER_REVOCATION_SCHEMA = "dm.cluster.holder-revocation/v1"
 INVENTORY_SCHEMA = "dm.cluster.admission-inventory/v1"
 SURFACE_INVENTORY_SCHEMA = "dm.cluster.admission-surfaces/v1"
 ADMISSION_RESOURCE_PREFIX = "embodiment-admission:sha256:"
@@ -430,6 +431,33 @@ class AdmissionAuthority:
             raise AdmissionError("admission session proof is invalid")
         return session_id
 
+    def _revoke_own_holder(
+        self, request: Mapping[str, Any], session_id: str
+    ) -> dict[str, Any]:
+        """Close the enrollment of exactly the key that signed this request.
+
+        The request names no target. The holder signature binds this authority
+        and session, so it closes nothing elsewhere; a repeated request after a
+        lost answer reports that the key was already revoked.
+        """
+        proof = request.get("holder_revocation")
+        if not isinstance(proof, dict) or set(proof) != {
+            "schema", "authority_key_id", "session_id", "holder_key_id", "signature",
+        }:
+            raise AdmissionError("holder revocation proof is malformed")
+        public_key = self._store.holder_public_key(proof["holder_key_id"])
+        if (
+            proof["schema"] != HOLDER_REVOCATION_SCHEMA
+            or proof["authority_key_id"] != self.authority_key_id
+            or proof["session_id"] != session_id
+            or not isinstance(proof["signature"], str)
+            or public_key is None
+            or not _verify_ed25519(_canonical(proof), proof["signature"], public_key)
+        ):
+            raise AdmissionError("holder revocation proof is invalid")
+        return {**self._store.revoke_holder_key(proof["holder_key_id"]),
+                "holder_key_id": proof["holder_key_id"]}
+
     def _issue_recovery_challenge(
         self,
         recovery: Any,
@@ -526,6 +554,8 @@ class AdmissionAuthority:
                 raise AdmissionError("admission enrollment is missing")
             return self._store.admit_holder(enrollment)
         session_id = self._verify_session(request)
+        if action == "revoke-own-holder":
+            return self._revoke_own_holder(request, session_id)
         if action in {"inventory", "surface-inventory"}:
             binding = self._binding(request)
             resource = admission_resource_ref(binding["being_ref"], binding["embodiment_id"])
@@ -1054,6 +1084,25 @@ class AdmissionClient:
         result = self._call("enroll", enrollment=enrollment)
         if not isinstance(result, dict) or result.get("admitted") is not True:
             raise AdmissionUnavailable("admission enrollment response is invalid")
+        return result
+
+    def revoke_own_holder(self) -> dict[str, Any]:
+        """Revoke this client's own enrollment, and only that one, for good."""
+        proof: dict[str, Any] = {
+            "schema": HOLDER_REVOCATION_SCHEMA,
+            "authority_key_id": self.authority_key_id,
+            "session_id": self.session_id,
+            "holder_key_id": self.holder_signer.key_id,
+        }
+        proof["signature"] = self.holder_signer.sign(_canonical(proof))
+        result = self._call("revoke-own-holder", holder_revocation=proof)
+        if (
+            not isinstance(result, dict)
+            or result.get("revoked") is not True
+            or type(result.get("already_revoked")) is not bool
+            or result.get("holder_key_id") != self.holder_signer.key_id
+        ):
+            raise AdmissionUnavailable("holder revocation response is invalid")
         return result
 
     def inventory(self) -> dict[str, Any]:

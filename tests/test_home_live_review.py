@@ -106,7 +106,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('assert'),{webcrypto}=req
 (async()=>{
 const child={},listeners={},docListeners={},calls=[],messages=[],digestJobs=[],timers=new Map();let tid=0,next='b'.repeat(64),bad=false;
 const resource='a'.repeat(32),gallery=JSON.stringify({scenes:[{title:'updated'}]}),hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',Buffer.from(gallery))).toString('hex');
-const frame={dataset:{liveReview:'current',downloadRoot:'/works/'+resource+'/'+'b'.repeat(64)+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
+const frame={sandbox:'allow-scripts',dataset:{liveReview:'current',downloadRoot:'/works/'+resource+'/'+'b'.repeat(64)+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
 const document={hidden:false,addEventListener:(n,f)=>docListeners[n]=f};
 const context={window:{addEventListener:(n,f)=>listeners[n]=f},document,Uint8Array,TextDecoder,AbortController,crypto:{subtle:{digest:(...args)=>{const p=webcrypto.subtle.digest(...args);digestJobs.push(p);return p;}}},
 setTimeout:(f,d)=>{timers.set(++tid,{f,d});return tid},clearTimeout:id=>timers.delete(id),fetch:async url=>{calls.push(url);const manifest=url.endsWith('review-live.json');return new Response(manifest?JSON.stringify({schema:'dm.review-live/v1',gallery:'gallery.json',sha256:bad?'0'.repeat(64):hash}):gallery,{headers:{'X-Home-Version':next}})}};
@@ -140,7 +140,7 @@ def test_live_review_rejects_denial_oversize_and_pinned_views():
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 (async()=>{for(const mode of ['denied','oversize-header','oversize-stream','pinned']){
  let calls=0,cancelled=0;const events={},messages=[],child={postMessage:m=>messages.push(m)};
- const frame={contentWindow:child,dataset:{liveReview:mode==='pinned'?'pinned':'current',downloadRoot:'/works/'+'a'.repeat(32)+'/'+'b'.repeat(64)+'/'}};
+ const frame={sandbox:'allow-scripts',contentWindow:child,dataset:{liveReview:mode==='pinned'?'pinned':'current',downloadRoot:'/works/'+'a'.repeat(32)+'/'+'b'.repeat(64)+'/'}};
  const context={window:{addEventListener:(n,f)=>events[n]=f},document:{hidden:false,addEventListener(){}},Uint8Array,TextDecoder,AbortController,
  setTimeout:()=>1,clearTimeout(){},fetch:async()=>{calls++;return {ok:mode!=='denied',headers:{get:n=>n==='Content-Length'&&mode==='oversize-header'?'20000':null},body:{cancel:async()=>{cancelled++},getReader:()=>({read:async()=>({done:false,value:new Uint8Array(20000)}),cancel:async()=>{cancelled++}})}}}};
  vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),context);context.installLiveReview(frame);
@@ -163,7 +163,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('assert'),{webcrypto}=req
 (async()=>{
  const a='a'.repeat(32),b='b'.repeat(32),v='1'.repeat(64),w='2'.repeat(64),events={},docs={},messages=[],calls=[],timers=new Map();let tid=0,deny=false;
  const payload=JSON.stringify({scenes:[{title:'Allowed private scene'}]}),hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',Buffer.from(payload))).toString('hex');
- const frame={dataset:{liveReview:'current',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
+ const frame={sandbox:'allow-scripts',dataset:{liveReview:'current',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
  const context={window:{addEventListener:(k,f)=>events[k]=f},document:{hidden:false,addEventListener:(k,f)=>docs[k]=f},Uint8Array,TextDecoder,AbortController,crypto:webcrypto,
  setTimeout:(f,d)=>{timers.set(++tid,{f,d});return tid},clearTimeout:id=>timers.delete(id),fetch:async url=>{
   calls.push(url);if(url==='/catalog.json')return new Response(JSON.stringify({entries:[{kind:'artifact',model_review:true,resource_ref:'dm:resource:v1:'+a,title:'Shared'},{kind:'artifact',model_review:true,resource_ref:'dm:resource:v1:'+b,title:'Permitted private'},{kind:'link',model_review:true,resource_ref:'dm:resource:v1:'+'c'.repeat(32),title:'Not a model'}]}));
@@ -209,7 +209,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('assert'),{webcrypto}=req
 (async()=>{for(const mode of ['valid','denied','wrong-version','bad-hash','reject','hidden']){
  const a='a'.repeat(32),v='1'.repeat(64),events={},docs={},calls=[],messages=[],timers=new Map();let tid=0;
  const data=JSON.stringify({scenes:[{title:'Pinned fixture'}]}),hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',Buffer.from(data))).toString('hex');
- const frame={dataset:{liveReview:'pinned',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
+ const frame={sandbox:'allow-scripts',dataset:{liveReview:'pinned',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
  const document={hidden:false,addEventListener:(k,f)=>docs[k]=f};
  const context={window:{addEventListener:(k,f)=>events[k]=f},document,Uint8Array,TextDecoder,AbortController,crypto:webcrypto,setTimeout:(f,d)=>{timers.set(++tid,{f,d});return tid},clearTimeout:id=>timers.delete(id),fetch:async url=>{calls.push(url);return new Response(mode==='denied'?'Denied':url.endsWith('review-live.json')?JSON.stringify({schema:'dm.review-live/v1',gallery:'gallery.json',sha256:mode==='bad-hash'?'0'.repeat(64):hash}):data,{status:mode==='denied'?404:200,headers:{'X-Home-Version':mode==='wrong-version'?'2'.repeat(64):v}})}};
  vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),context);context.installLiveReview(frame);
@@ -294,7 +294,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),{webcryp
 (async()=>{for(const mode of ['query','saved','denied','pinned']){
  const a='a'.repeat(32),b='b'.repeat(32),v='1'.repeat(64),events={},calls=[],messages=[],saved=[],urls=[];
  const payload=JSON.stringify({scenes:[{title:'Current model'}]}),hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',Buffer.from(payload))).toString('hex');
- const frame={dataset:{liveReview:mode==='pinned'?'pinned':'current',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>{messages.push(m);if(m.type==='home-artifact:review-catalog')send({type:'home-artifact:review-select',resource:a})}}};
+ const frame={sandbox:'allow-scripts',dataset:{liveReview:mode==='pinned'?'pinned':'current',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>{messages.push(m);if(m.type==='home-artifact:review-catalog')send({type:'home-artifact:review-select',resource:a})}}};
  const context={URL,window:{location:{href:'https://home.example/view/'+a+'?display=work'+(mode==='saved'?'':'&project='+b)},history:{replaceState:(_,__,url)=>urls.push(url)},localStorage:{getItem:()=>b,setItem:(key,value)=>saved.push([key,value])},addEventListener:(k,f)=>events[k]=f},document:{hidden:false,addEventListener(){}},Uint8Array,TextDecoder,AbortController,crypto:webcrypto,setTimeout:()=>1,clearTimeout(){},fetch:async url=>{
  calls.push(url);if(url==='/catalog.json')return new Response(JSON.stringify({entries:[{kind:'artifact',model_review:true,resource_ref:'dm:resource:v1:'+a,title:'Renderer'},...(mode==='denied'?[]:[{kind:'artifact',model_review:true,resource_ref:'dm:resource:v1:'+b,title:'Selected'}])]}));
  return new Response(url.endsWith('review-live.json')?JSON.stringify({schema:'dm.review-live/v1',gallery:'gallery.json',sha256:hash}):payload,{headers:{'X-Home-Version':v}});
@@ -331,7 +331,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),{webcryp
  let denied=false,revision=v,accepted=true;
  const gallery={scenes:[{parts:[{vertices:[[0,0,0]],faces:[]}]}]},payload=JSON.stringify(gallery);
  const hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',Buffer.from(payload))).toString('hex');
- const frame={dataset:{liveReview:'current',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>{
+ const frame={sandbox:'allow-scripts',dataset:{liveReview:'current',downloadRoot:'/works/'+a+'/'+v+'/'},contentWindow:{postMessage:m=>{
   messages.push(m);
   if(m.type==='home-artifact:review-update')setImmediate(()=>events.message({source:frame.contentWindow,origin:'null',data:{type:'home-artifact:review-applied',requestId:m.requestId,resource:m.resource,version:m.version,accepted}}));
  }}};
@@ -434,7 +434,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('assert/strict'),{webcryp
  const a='a'.repeat(32),v='c'.repeat(64),events={},messages=[];
  const payload=JSON.stringify({scenes:[{parts:[{vertices:[[0,0,0]],faces:[]}]}],padding:'x'.repeat(5*1024*1024)});
  const hash=Buffer.from(await webcrypto.subtle.digest('SHA-256',Buffer.from(payload))).toString('hex');
- const frame={dataset:{liveReview:'current',downloadRoot:'/works/'+a+'/'+'b'.repeat(64)+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
+ const frame={sandbox:'allow-scripts',dataset:{liveReview:'current',downloadRoot:'/works/'+a+'/'+'b'.repeat(64)+'/'},contentWindow:{postMessage:m=>messages.push(m)}};
  const c={window:{addEventListener:(k,f)=>events[k]=f},document:{hidden:false,addEventListener(){}},Uint8Array,TextDecoder,AbortController,crypto:webcrypto,setTimeout,clearTimeout,
  fetch:async url=>new Response(url.endsWith('review-live.json')?JSON.stringify({schema:'dm.review-live/v1',gallery:'gallery.json',sha256:hash}):payload,{headers:{'X-Home-Version':v}})};
  vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'),c);c.installLiveReview(frame);

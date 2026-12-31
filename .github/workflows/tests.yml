@@ -312,6 +312,8 @@ jobs:
           clusterctl/admission.py
           clusterctl/admission_supervisor.py
           clusterctl/profile_renewal.py
+          clusterctl/authority_update.py
+          tests/test_authority_update.py
           tests/test_profile_renewal.py
           clusterctl/audit.py
           clusterctl/adapters.py

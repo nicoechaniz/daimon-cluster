@@ -996,6 +996,73 @@ def test_native_server_version_binds_the_qualified_sdk_code_and_attachment(
         ]
 
 
+@pytest.mark.parametrize("sdk", ["object", "old"])
+def test_native_server_offers_the_object_catalog_only_from_a_capable_sdk(
+    tmp_path, monkeypatch, sdk
+):
+    from clusterctl import onboarding_owner_client as owner
+    from daimon_matrix import agent_chat
+    from clusterctl.onboarding import digest
+
+    startup = dict(
+        code_digest="a" * 64,
+        sdk_digest="b" * 64,
+        matrix_commit="c" * 40,
+        matrix_wheel_sha256="d" * 64,
+    )
+    captured = {"captured_binding": True}
+    monkeypatch.setattr(
+        owner,
+        "_installer",
+        lambda *a: SimpleNamespace(
+            _binding_fingerprint=lambda a, **kw: (captured, "e" * 64)
+        ),
+    )
+    server = SimpleNamespace(version="old")
+    selected, observed = [], []
+    if sdk == "object":
+
+        def bridge(value, *, timeout=45, object_tool_schemas=False):
+            assert value is captured
+            selected.append(object_tool_schemas)
+            return SimpleNamespace(server=lambda: server)
+
+    else:
+
+        def bridge(value, *, timeout=45):
+            pytest.fail("an SDK without the object catalog must not serve")
+
+    monkeypatch.setattr(agent_chat, "bridge", bridge)
+
+    async def serve(value):
+        observed.append(value.version)
+
+    monkeypatch.setattr(agent_chat, "_run_stdio", serve)
+    monkeypatch.setattr(
+        agent_chat, "main", lambda argv: pytest.fail("flag must not leave the qualified path")
+    )
+
+    def invoke():
+        return owner._serve_chat(
+            ["mcp", "--object-tool-schemas"],
+            startup=startup,
+            binding=tmp_path / "owner-binding.json",
+            code=tmp_path,
+            code_uid=os.geteuid(),
+        )
+
+    if sdk == "old":
+        with pytest.raises(owner.OnboardingError, match="qualified_runtime_module_required"):
+            invoke()
+        assert observed == []
+    else:
+        assert invoke() == 0
+        assert selected == [True]
+        assert observed == [
+            "cluster-native-tooling/" + digest({**startup, "binding_sha256": "e" * 64})
+        ]
+
+
 @pytest.mark.parametrize(
     "fault",
     [

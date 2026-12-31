@@ -355,3 +355,92 @@ def test_slow_sign_in_starts_again_at_its_destination(login_system):
             response = connection.getresponse(); response.read()
             return response.status, response.getheader('Location')
         assert signin(request) == (303, again) and signin('used') == (303, '/')
+
+
+class LoginBrowser:
+    """The shared sign-in over HTTP: cookies per host, one request at a time."""
+    def __init__(self, base): self.netloc, self.cookies = urlsplit(base).netloc, {}
+    def __call__(self, method, url, fields=None):
+        target = urlsplit(url)
+        headers = {'Host': target.netloc, 'Origin': 'https://' + target.netloc,
+                   'Cookie': '; '.join(self.cookies.get(target.netloc, {}).values())}
+        if method == 'GET': del headers['Origin']
+        connection = HTTPConnection(self.netloc)
+        connection.request(method, target.path + ('?' + target.query if target.query else ''),
+                           urlencode(fields) if fields else None, headers)
+        response = connection.getresponse(); body = response.read().decode()
+        for value in response.headers.get_all('Set-Cookie') or ():
+            pair = value.split(';')[0]
+            self.cookies.setdefault(target.netloc, {})[pair.split('=')[0]] = pair
+        connection.close()
+        return response, body
+
+
+def asked_code(app, browser, destination='/?origin=app'):
+    """A person without a passkey, from the home to the page with the code."""
+    response, _ = browser('GET', app.homes['two']['public_url'] + '/access/sso/start?' + urlencode({'return': destination}))
+    request = urlsplit(response.getheader('Location')).query.split('=')[1]
+    _, body = browser('GET', app.sso.origin + '/access?request=' + request)
+    return request, body.split('<strong>')[1].split('</strong>')[0]
+
+
+@pytest.mark.parametrize('expired', [False, True])
+def test_approved_code_goes_on_without_a_redirect_that_a_browser_blocks(login_system, expired):
+    app, _ = login_system
+    with serving(handler(app)) as base:
+        browser = LoginBrowser(base)
+        request, code = asked_code(app, browser)
+        app.sessions.approve(home=app.sso.context, code=code, subject=app.authority.actor('human'))
+        if expired:
+            with closing(app.sessions.connect()) as db:
+                db.execute('UPDATE login_requests SET expires=1'); db.commit()
+        for _ in range(2):  # A second tap answers the same.
+            response, body = browser('POST', app.sso.origin + '/access/claim', {'code': code, 'request': request})
+            # form-action 'self' also covers the redirects of the submission, so
+            # a chain that ends in another origin leaves the person on a dead button.
+            assert response.status == 200 and response.getheader('Location') is None
+            assert '<meta http-equiv="refresh" content="0;url=/signin?request=' + request + '">' in body
+            assert '<a href="/signin?request=' + request + '">' in body
+        response, body = browser('GET', app.sso.origin + '/signin?request=' + request)
+        if expired:
+            assert response.getheader('Location') == app.homes['two']['public_url'] + '/access/sso/start?return=%2F%3Forigin%3Dapp'
+            response, _ = browser('GET', response.getheader('Location'))
+            request = urlsplit(response.getheader('Location')).query.split('=')[1]
+            response, body = browser('GET', response.getheader('Location'))
+        # The offer to save a passkey can be read for longer than a response lives.
+        assert response.status == 200 and '/access/sso/finish' not in body
+        assert 'href="/signin?request=' + request + '&amp;later=1"' in body
+        response, body = browser('GET', app.sso.origin + '/signin?request=' + request + '&later=1')
+        secret = body.split('name="response" value="')[1].split('"')[0]
+        connection = HTTPConnection(urlsplit(base).netloc)
+        connection.request('POST', '/access/sso/finish', urlencode({'request': request, 'response': secret}), {
+            'Host': 'two.example.test', 'Origin': app.sso.origin,
+            'Cookie': browser.cookies['two.example.test']['__Host-home-sso']})
+        response = connection.getresponse(); response.read()
+        assert (response.status, response.getheader('Location')) == (303, '/?origin=app')
+        connection.close()
+
+
+def test_code_not_yet_approved_or_expired_always_offers_the_next_step(login_system):
+    app, clock = login_system
+    with serving(handler(app)) as base:
+        browser = LoginBrowser(base)
+        request, code = asked_code(app, browser)
+        claim = lambda: browser('POST', app.sso.origin + '/access/claim', {'code': code, 'request': request})
+        response, body = claim()
+        # The same code can be continued here: going back would ask for another.
+        assert response.status == 200 and 'name="code" value="' + code + '"' in body and code + '</strong>' in body
+        clock[0] += 901
+        response, body = claim()
+        assert response.status == 403 and response.getheader('Content-Type').startswith('text/html')
+        assert '<a href="/signin?request=' + request + '">' in body
+
+
+def test_google_sign_in_leaves_from_a_page_not_from_a_form_redirect(login_system):
+    app, _ = login_system
+    app.sso.google = FakeGoogle()
+    app.sso.google.authorization = lambda *_: 'https://accounts.google.com/example?a=1&b=2'
+    with serving(handler(app)) as base:
+        response, body = LoginBrowser(base)('POST', app.sso.origin + '/google/login', {'request': ''})
+        assert response.status == 200 and '<a href="https://accounts.google.com/example?a=1&amp;b=2">' in body
+        assert '__Host-google-flow=' in response.getheader('Set-Cookie')

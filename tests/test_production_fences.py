@@ -1232,3 +1232,52 @@ def test_compaction_cli_reports_bounded_receipt(tmp_path, monkeypatch, capsys, f
     code = operator.main(['--config', str(tmp_path / 'c.json'), '--compact-storage'])
     result = json.loads(capsys.readouterr().out)
     assert result['error'] == error and code == (0 if error is None else 1)
+
+
+def test_revoke_holder_command_closes_one_enrollment_and_can_be_repeated(
+        tmp_path, keys, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from clusterctl import onboarding_authority as operator
+    owner, holder = keys
+    store = _store(tmp_path, owner)
+    held = _acquire(store, owner, holder)
+    position = store.position(RESOURCE)
+    monkeypatch.setattr(operator, 'preflight', lambda path: ({}, object()))
+    monkeypatch.setattr(operator, 'owned_authority', lambda value, signer: SimpleNamespace(_store=store))
+    monkeypatch.setattr(operator, 'AdmissionTCPServer', lambda *a, **k: pytest.fail('server started'))
+
+    def run(key_id):
+        code = operator.main(['--config', str(tmp_path / 'c.json'), '--revoke-holder', key_id])
+        return code, json.loads(capsys.readouterr().out)
+
+    empty = dict(schema='cluster-admission-holder-revocation/v1', already_revoked=False,
+                 retired_positions=0, error=None)
+    # A mistyped key is refused by name and leaves the live lease alone.
+    assert run('nobody') == (1, dict(empty, holder_key_id='nobody', revoked=False,
+                                     error='holder-not-enrolled'))
+    assert store.position(RESOURCE) == position
+    assert run(HOLDER_KEY_ID) == (0, dict(empty, holder_key_id=HOLDER_KEY_ID, revoked=True,
+                                          retired_positions=1))
+    assert store.verify_current(RESOURCE, at_ms=held['created_ms'] + 1) is None
+    closed = store.position(RESOURCE)
+    assert closed['epoch'] == position['epoch'] + 1
+    # Repeating it after a lost answer succeeds and changes nothing more.
+    assert run(HOLDER_KEY_ID) == (0, dict(empty, holder_key_id=HOLDER_KEY_ID, revoked=True,
+                                          already_revoked=True))
+    assert store.position(RESOURCE) == closed
+    with pytest.raises(FenceError):
+        _admit(store, owner, holder)
+
+
+def test_revoke_holder_command_reports_an_unavailable_database(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from clusterctl import onboarding_authority as operator
+
+    def broken(key_id):
+        raise FenceError('production fence transaction failed')
+    monkeypatch.setattr(operator, 'preflight', lambda path: ({}, object()))
+    monkeypatch.setattr(operator, 'owned_authority', lambda value, signer: SimpleNamespace(
+        _store=SimpleNamespace(revoke_holder_key=broken)))
+    code = operator.main(['--config', str(tmp_path / 'c.json'), '--revoke-holder', HOLDER_KEY_ID])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result['revoked'] is False and result['error'] == 'revocation-unavailable'

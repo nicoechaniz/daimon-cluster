@@ -39,16 +39,26 @@ class RebirthHostError(RuntimeError):
     """Stable refusal at the fresh-embodiment process boundary."""
 
 
-def _verified_start_predecessors(history: list[dict[str, Any]]) -> frozenset[str]:
-    # The caller already verified the full linked Matrix authority history.
+def _own_rows(manifest: Mapping[str, Any], embodiment_id: str) -> list[Any]:
+    return [row for row in manifest["embodiments"] if row.get("embodiment_id") == embodiment_id]
+
+
+def _verified_start_predecessors(
+    history: list[dict[str, Any]], manifest: Mapping[str, Any], embodiment_id: str
+) -> frozenset[str]:
+    # The caller already verified the full linked Matrix authority history. A
+    # sibling's restart, recovery or credential change leaves this body's own
+    # rows as installed, so it does not end the chain either.
     predecessors = set()
+    following = manifest
     for epoch in reversed(history):
         successor = epoch["successor"]
         if successor["schema"] not in {
             "dm.we.embodiment-enrollment/v1",
             "dm.we.embodiment-retirement/v1",
-        }:
+        } and _own_rows(epoch["manifest"], embodiment_id) != _own_rows(following, embodiment_id):
             break
+        following = epoch["manifest"]
         predecessors.add(successor["previous_manifest_hash"])
     return frozenset(predecessors)
 
@@ -77,7 +87,9 @@ def _installed_identity(state: Path, embodiment_id: str) -> dict[str, Any]:
         raise RebirthHostError("rebirth_host_install_receipt_missing")
     install_target = f"rebirth:{authority.manifest.being_ref}:{activation_id}"
     installed_manifest = result.get("successor_manifest_hash")
-    predecessors = _verified_start_predecessors(bundle["authority_history"])
+    predecessors = _verified_start_predecessors(
+        bundle["authority_history"], bundle["manifest"], embodiment_id
+    )
     if (
         install is None
         or install["target"] != install_target
@@ -552,7 +564,7 @@ def launch_rebirth_host(
     journal = OperationJournal(state)
     target = f"rebirth-start:{embodiment_id}:{identity['activation_id']}"
     try:
-        with acquire(state, embodiment_id, "rebirth-start"):
+        with acquire(state, embodiment_id, "rebirth-start", ends_with_process=True):
             intent = {
                 "schema": "dm.cluster.rebirth-host-intent/v1",
                 "activation_id": identity["activation_id"],

@@ -737,17 +737,25 @@ def test_supervisor_starts_exact_authorized_incarnation_and_restarts(short_tmp_p
 
 
 def test_rebirth_host_preserves_install_anchor_only_through_allowed_successors():
-    def epoch(previous, kind):
-        return {"successor": {"previous_manifest_hash": previous, "schema": kind}}
+    def manifest(own, sibling="s0"):
+        return {"embodiments": [{"embodiment_id": "own", "incarnation_id": own},
+                                {"embodiment_id": "sibling", "incarnation_id": sibling}]}
+
+    def epoch(previous, kind, before=manifest("i1")):
+        return {"successor": {"previous_manifest_hash": previous, "schema": kind}, "manifest": before}
 
     enrollment = "dm.we.embodiment-enrollment/v1"
     retirement = "dm.we.embodiment-retirement/v1"
     recovery = "dm.we.recovery-rebirth/v1"
-    history = [epoch("prior", recovery), epoch("install", retirement), epoch("retired", enrollment)]
+    history = [epoch("prior", recovery, manifest("i0")), epoch("install", retirement),
+               epoch("retired", enrollment)]
     predecessors = rebirth_host._verified_start_predecessors
-    assert predecessors(history) == {"install", "retired"}
-    assert not predecessors([])
-    assert not predecessors(history + [epoch("current", recovery)])
+    assert predecessors(history, manifest("i1"), "own") == {"install", "retired"}
+    assert not predecessors([], manifest("i1"), "own")
+    # This body's own recovery or restart ends the chain; a sibling's does not.
+    assert not predecessors(history + [epoch("current", recovery)], manifest("i2"), "own")
+    assert predecessors(history + [epoch("current", recovery)], manifest("i1", "s1"), "own") == {
+        "install", "retired", "current"}
 
 
 def test_supervisor_fails_closed_without_shared_admission(short_tmp_path):
@@ -1837,6 +1845,130 @@ def test_recorded_admission_survives_a_compatible_contract_advance(
     with pytest.raises(
         distributed_rebirth.DistributedRebirthError, match="rollout_rejected"
     ):
+        distributed_rebirth.require_target_admission(state, *gate)
+
+
+def test_an_enrollment_that_no_predecessor_holds_says_so_and_keeps_the_rollout(short_tmp_path, capsys):
+    fixture = _ceremony(short_tmp_path, now_ms=time.time_ns() // 1_000_000,
+                        provision_visibility=False)
+    rollout = distributed_rebirth.create_rollout_bundle(fixture["package"])
+    state = short_tmp_path / "target-cluster-state"
+    state.mkdir(mode=0o700)
+    body = distributed_rebirth.install_distributed_target(
+        state, fixture["package"], rollout, idempotency_key=str(uuid.uuid4()))["embodiment_id"]
+    output = short_tmp_path / "ROLLOUT.json"
+    signed = short_tmp_path / "SIGNED.json"
+    signed.write_bytes(distributed_rebirth.canonical_bytes(rollout))
+    signed.chmod(0o600)
+    names = [x for item in rollout["participant_embodiment_ids"] for x in ("--unconfirmed", item)]
+    assert cli.run(["--state-dir", str(state), "rebirth-target-admit", "--rollout", str(signed), *names, "--json"]) == 0
+    said = capsys.readouterr()  # The notice does not touch the admission that is kept.
+    assert "awaiting-distribution" in said.err and json.loads(said.out)["acknowledgements"] == []
+    assert distributed_rebirth.target_confirmations(state, body)["awaiting_distribution"] is True
+    command = ["--state-dir", str(state), "rebirth-target-confirmations",
+               "--embodiment-id", body, "--rollout-output", str(output)]
+    assert cli.run(command) == 0
+    assert "awaiting-distribution" in capsys.readouterr().out
+    assert cli.run(command) == 0  # the same file is kept
+    # A predecessor's host applies that very file, untouched, by its name.
+    participant = rollout["participant_embodiment_ids"][0]
+    peer = short_tmp_path / "peer-cluster-state"
+    root = matrix_root(peer, participant)
+    root.parent.mkdir(parents=True, mode=0o700)
+    peer.chmod(0o700)
+    shutil.copytree(fixture["peers"][participant], root)
+    client = matrix_client_root(peer, participant)
+    client.parent.mkdir(parents=True, mode=0o700)
+    shutil.copytree(root / "host-clients/status", client)
+    capsys.readouterr()
+    assert cli.run(["--state-dir", str(peer), "rebirth-peer-apply", "--rollout", str(output),
+                    "--embodiment-id", participant, "--json"]) == 0, capsys.readouterr()
+    assert json.loads(capsys.readouterr().out)["state"] == "restart-required"
+    output.unlink()
+    output.write_text("{}")
+    output.chmod(0o600)
+    assert cli.run(command) != 0
+    assert output.read_text() == "{}"
+
+
+def test_an_enrollment_admits_with_named_absent_participants(short_tmp_path, capsys):
+    fixture = _ceremony(short_tmp_path, now_ms=time.time_ns() // 1_000_000,
+                        provision_visibility=False)
+    rollout = distributed_rebirth.create_rollout_bundle(fixture["package"])
+    state = short_tmp_path / "target-cluster-state"
+    state.mkdir(mode=0o700)
+    installed = distributed_rebirth.install_distributed_target(
+        state, fixture["package"], rollout, idempotency_key=str(uuid.uuid4()))
+    present, absent = rollout["participant_embodiment_ids"]
+    incarnations = {
+        item["embodiment_id"]: item["incarnation_id"]
+        for item in rollout["activation"]["body"]["successor_manifest"]["embodiments"]
+    }
+    ack = {
+        "schema": distributed_rebirth.ACK_SCHEMA,
+        "rollout_id": rollout["rollout_id"],
+        "embodiment_id": present,
+        "incarnation_id": incarnations[present],
+        "successor_manifest_hash": rollout["successor_manifest_hash"],
+        "runtime_sha256": "0" * 64,
+        "operation_id": str(uuid.uuid4()),
+        "audit_event_id": str(uuid.uuid4()),
+        "state": "completed",
+    }
+    # Nobody is left out in silence, and only participants can be named.
+    for unconfirmed in ([], [present], [absent, absent], ["embodiment:nobody"]):
+        with pytest.raises(distributed_rebirth.DistributedRebirthError,
+                           match="ack_set_incomplete"):
+            distributed_rebirth.record_target_admission(
+                state, rollout, [ack], unconfirmed=unconfirmed)
+    # The holders' signatures are verified here: nobody absent did it.
+    runtime = matrix_root(state, installed["embodiment_id"]) / "runtime.json"
+    good = runtime.read_bytes()
+    forged = json.loads(good)
+    forged["authority_history"][-1]["successor"]["signatures"][0]["value"] = "A" * 86
+    runtime.write_text(json.dumps(forged, sort_keys=True, separators=(",", ":")))
+    with pytest.raises(distributed_rebirth.DistributedRebirthError,
+                       match="enrollment_signatures_rejected"):
+        distributed_rebirth.record_target_admission(
+            state, rollout, [ack], unconfirmed=[absent])
+    runtime.write_bytes(good)
+    altered = json.loads(json.dumps(rollout))
+    altered["activation"]["body"]["transition"]["signatures"][0]["value"] = "A" * 86
+    altered["rollout_id"] = distributed_rebirth._content_id(
+        distributed_rebirth._without_rollout_id(altered))
+    with pytest.raises(distributed_rebirth.DistributedRebirthError,
+                       match="enrollment_signatures_rejected"):
+        distributed_rebirth.record_target_admission(
+            state, altered, [], unconfirmed=[present, absent])
+
+    paths = [short_tmp_path / name for name in ("rollout.json", "ack.json")]
+    for path, value in zip(paths, (rollout, ack), strict=True):
+        path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")))
+        path.chmod(0o600)
+    assert cli.run(["--state-dir", str(state), "rebirth-target-admit", "--rollout",
+                    str(paths[0]), "--ack", str(paths[1]), "--unconfirmed", absent,
+                    "--json"]) == 0
+    admission = json.loads(capsys.readouterr().out)
+    assert admission["schema"] == distributed_rebirth.PARTIAL_ADMISSION_SCHEMA
+    assert admission["unconfirmed"] == [absent]
+    gate = (rollout["rollout_id"], rollout["participant_embodiment_ids"],
+            rollout["successor_manifest_hash"])
+    assert distributed_rebirth.require_target_admission(state, *gate) == admission
+    assert cli.run(["--state-dir", str(state), "rebirth-target-confirmations",
+                    "--embodiment-id", installed["embodiment_id"], "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["unconfirmed"] == [absent]
+    assert {row["embodiment_id"]: row["state"] for row in shown["participants"]} == {
+        present: "acknowledged", absent: "unconfirmed"}
+    assert shown["awaiting_distribution"] is False
+
+    # Dropping the name from the record closes the gate again.
+    record = distributed_rebirth._admission_path(state, rollout["rollout_id"])
+    hidden = json.loads(record.read_bytes())
+    hidden["unconfirmed"] = []
+    record.write_text(json.dumps(hidden, sort_keys=True, separators=(",", ":")))
+    with pytest.raises(distributed_rebirth.DistributedRebirthError,
+                       match="admission_rejected"):
         distributed_rebirth.require_target_admission(state, *gate)
 
 

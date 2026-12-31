@@ -1,12 +1,15 @@
 // Live microphone for works published with `--permission microphone`.
-// The viewer owns the microphone; the opaque sandboxed work never gets it.
-// It receives only a MessagePort carrying 128-frame Float32 blocks (live) or
-// one finished recording, and only while the person sees the indicator.
+// Works may call getUserMedia themselves (they run on their own origin). This
+// bridge serves works built on HomeAudio: the viewer opens the microphone and
+// the work receives only a MessagePort carrying 128-frame Float32 blocks (live)
+// or one finished recording, and only while the person sees the indicator.
 // Nothing is stored or sent to the server.
 'use strict';
 (() => {
   const frame = document.querySelector('iframe[data-permissions]');
   if (!frame) return;
+const workFrameOrigin = f => { const dom = typeof f.getAttribute === 'function'; const s = dom ? f.getAttribute('sandbox') : (f.sandbox ?? null); if (s !== null && !String(s).split(/\s+/).includes('allow-same-origin')) return 'null'; try { return new URL((dom ? f.getAttribute('src') : f.src) || f.dataset.src || '', location.href).origin; } catch { return ''; } };
+const workFrameTarget = f => { const o = workFrameOrigin(f); return o === 'null' ? '*' : o; };
   const needed = frame.dataset.permissions.split(' ').filter(Boolean).sort();
   const work = frame.dataset.resource;
   if (!needed.includes('microphone') || !/^[a-f0-9]{32}$/.test(work || '')) return;
@@ -42,8 +45,11 @@
   };
   const inputs = picker('input'), channels = picker('channel');
   bar.append(dot, label, inputs, channels, allow, stop);
+  // The bar appears only once the work asks for the HomeAudio channel. Works
+  // that call getUserMedia themselves get the browser's own prompt instead.
+  bar.hidden = true;
   frame.before(bar);
-  document.body.classList.add('has-work-mic');
+  const reveal = () => { if (bar.hidden) { bar.hidden = false; document.body.classList.add('has-work-mic'); } };
 
   let stream = null, context = null, tap = null, source = null, request = null, active = null, loads = 0;
   const chosen = () => { try { return localStorage.getItem('home-mic-input') || ''; } catch { return ''; } };
@@ -95,7 +101,7 @@
     allow.hidden = !['ask', 'off', 'denied'].includes(state);
     stop.hidden = !['ready', 'live', 'recording'].includes(state);
   };
-  const tell = (state, extra) => frame.contentWindow?.postMessage({type: 'home-artifact:audio-state', state, ...extra}, '*');
+  const tell = (state, extra) => frame.contentWindow?.postMessage({type: 'home-artifact:audio-state', state, ...extra}, workFrameTarget(frame));
   show('ask', text.ask);
 
   async function capture() {
@@ -135,7 +141,7 @@
     tap.port.postMessage({type: 'connect', port: channel.port1, mode, maxSeconds}, [channel.port1]);
     active = mode;
     frame.contentWindow.postMessage({type: 'home-artifact:audio-port', mode, sampleRate: context.sampleRate,
-      blockSize: 128, channels: 1, baseLatency: context.baseLatency || 0}, '*', [channel.port2]);
+      blockSize: 128, channels: 1, baseLatency: context.baseLatency || 0}, workFrameTarget(frame), [channel.port2]);
     show(mode === 'live' ? 'live' : 'recording', mode === 'live' ? text.live : text.recording);
     tell(mode === 'live' ? 'live' : 'recording');
   }
@@ -167,9 +173,10 @@
   frame.addEventListener('load', () => { if (loads++) release('reloaded'); });
   window.addEventListener('pagehide', () => release('closed'));
   window.addEventListener('message', event => {
-    if (event.source !== frame.contentWindow || event.origin !== 'null') return;
+    if (event.source !== frame.contentWindow || event.origin !== workFrameOrigin(frame)) return;
     const data = event.data;
     if (data?.type === 'home-artifact:audio-open') {
+      reveal();
       const mode = data.mode === 'record' ? 'record' : 'live';
       const seconds = Number(data.maxSeconds);
       if (active) { finish('replaced'); tell('stopped', {reason: 'replaced'}); }

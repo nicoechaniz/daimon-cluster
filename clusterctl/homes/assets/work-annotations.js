@@ -2,6 +2,8 @@
 (()=>{
 'use strict';
 const frame=document.querySelector('iframe[data-src]');if(!frame)return;
+const workFrameOrigin = f => { const dom = typeof f.getAttribute === 'function'; const s = dom ? f.getAttribute('sandbox') : (f.sandbox ?? null); if (s !== null && !String(s).split(/\s+/).includes('allow-same-origin')) return 'null'; try { return new URL((dom ? f.getAttribute('src') : f.src) || f.dataset.src || '', location.href).origin; } catch { return ''; } };
+const workFrameTarget = f => { const o = workFrameOrigin(f); return o === 'null' ? '*' : o; };
 let pending=null,serial=0,snapshot=null,operation=null,photo=null,submitted=null,strokes=[],drawing=false,points=0;
 const button=document.createElement('button');button.type='button';button.hidden=true;
 button.textContent='✎ Mark view';button.setAttribute('aria-label','Freeze and annotate this viewport');button.className='review-mark-button';
@@ -13,10 +15,10 @@ const canvas=dialog.querySelector('canvas'),ctx=canvas.getContext('2d'),status=d
 function rpc(method,source=null){return new Promise((resolve,reject)=>{
  if(pending){reject(Error('Viewer is busy'));return;}
  const id='note-'+(++serial),timer=setTimeout(()=>{pending=null;reject(Error('Viewer did not confirm capture'));},5000);
- pending={id,resolve,reject,timer};frame.contentWindow.postMessage({schema:'dm.review-adapter/request-v1',id,method,source,argument:null},'*');
+ pending={id,resolve,reject,timer};frame.contentWindow.postMessage({schema:'dm.review-adapter/request-v1',id,method,source,argument:null}, workFrameTarget(frame));
 });}
 window.addEventListener('message',event=>{
- if(event.source!==frame.contentWindow||event.origin!=='null')return;
+ if(event.source!==frame.contentWindow||event.origin !== workFrameOrigin(frame))return;
  const data=event.data;
  if(data?.type==='dm.review-adapter:ready'){button.hidden=data.capabilities?.imageCapture!==true;return;}
  if(data?.schema!=='dm.review-adapter/response-v1'||data.id!==pending?.id)return;

@@ -27,7 +27,7 @@
     const next=document.getElementById("login-continue");
     action.addEventListener("click",async () => {
       action.disabled=true;status.textContent="Seguí la indicación de tu teléfono…";
-      try {await client.register();status.textContent="Listo: la próxima vez entrás con tu huella.";if(next) next.submit(); else action.hidden=true;}
+      try {await client.register();status.textContent="Listo: la próxima vez entrás con tu huella.";if(next) location.assign(next.href); else action.hidden=true;}
       catch {status.textContent="No se guardó. Podés reintentar ahora o la próxima vez que entres.";action.disabled=false;}
     });
     if(!client.supported()){action.disabled=true;status.textContent="Abrí esta página en el navegador de tu teléfono para guardar la huella.";}

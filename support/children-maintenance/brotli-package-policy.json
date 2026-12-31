@@ -37,7 +37,7 @@
   "trigger_runtime": {
     "/var/lib/dpkg/info/libc-bin.triggers": "c3d6b5df131336e54c31dc5687929467de7abea5c5798e3d6a6b2a64ef971fd4",
     "/var/lib/dpkg/info/libc-bin.postinst": "3daa7e3ffd429c1d77287f0fc840a490a607697906d2303452f70578647ce0d4",
-    "/usr/sbin/ldconfig": "3a5ca649454250c3b725f0a68f2bac65f929a2060d423ba9f9cbe1a62620cce1"
+    "/usr/sbin/ldconfig": "009384d426c2a8775cb61d24ce44ca922773af814e1291c8028da61fc15a3549"
   },
   "omittable_preinstall": {
     "command": "/usr/sbin/dpkg-preconfigure --apt || true",

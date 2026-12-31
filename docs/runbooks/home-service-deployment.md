@@ -180,6 +180,22 @@ The existing finite Caddy CAS/reload journal is reused, with no whole-gateway
 replacement. Changing a route capability requires explicit owning reconciliation;
 it does not silently overwrite an existing block.
 
+Every generated slot block also answers the exact prefix without its trailing
+slash (`/<name>`) with a `308` redirect to `/<name>/`, preserving the query
+string (`/<name>?a=1` -> `/<name>/?a=1`). The redirect lives inside the same
+`# BEGIN/END home-service:s-<key>` block, before forward-auth, and matches only
+that exact path; it reveals nothing beyond the public prefix. Its target uses an
+explicit `*` matcher (`redir * /<name>/ 308`) because Caddy would otherwise read
+a leading-slash argument as a path matcher.
+
+Blocks written before this redirect existed are upgraded by the owning
+reconciliation: when the existing marked block equals **exactly** the current
+rendering minus the redirect, the writer replaces that block in place through
+the same CAS/validate/reload journal (re-run the slot's route operation, e.g.
+`service_routes --config <route declaration>` with its capability call, or a
+redeploy). Any other difference in the block still refuses with
+`service_concurrent_route_preserved`; other blocks are never touched.
+
 The code directory is deliberately separate from private receipts: the service
 UID must be able to traverse and read its code without reading control state.
 Use actual paths outside the systemd protected Home/tmp surfaces; retain the
@@ -200,15 +216,45 @@ both (2 s at 40 MiB, 56 s at 256 MiB) for the package transfer.
 
 The gateway's new `/service-access/s-<key>` is a **read-only forward-auth**
 decision under existing browser identity. It checks current capability, exact
-committed own App version and current audience on every request. Missing, foreign
-or revoked identity is denied for a personal audience. Unsafe browser methods
-require the exact Home Origin. Signed-out document navigation returns through existing shared SSO to only the
-capability's local path; unauthenticated API access returns401. It mints no
-identity or session. Node receives no
+committed own App version and current audience on every request. The audience
+is evaluated before identity is required: when the current committed App
+audience is `{"visibility": "public"}`, anonymous visitors are served
+(signed-out document navigation, API and WebSocket upgrade all return 204) under
+the same current-capability, exact-version and pending-deployment checks; a
+pending newer deployment closes access until it is finalized. While a public
+slot cannot be verified (pending deployment, a registry/backend publication
+projection race during a sync, an unreachable Home backend, or a journal/store
+error) the gateway answers `503` with `Retry-After: 2`, never `401` or a
+sign-in redirect: signing in could not help, and a GLB/texture loader must not
+be told to authenticate. One immediate re-check absorbs a single racing
+observation first. Non-public audiences keep their 401/302/403 answers. Missing, foreign
+or revoked identity is denied for a personal (paired-human, individual or Tribe)
+audience. Unsafe browser methods require the exact Home Origin for every
+audience. For a non-public audience, signed-out document navigation returns
+through existing shared SSO to only the capability's local path, and
+unauthenticated API or WebSocket access returns 401. It mints no
+identity or session, for public or personal audiences. Node receives no
 owner Authorization token or caller-supplied actor headers. Authentication is
 enforced by the route rather than a package's assertion that it handles login.
 Direct private listener access must remain restricted to the selected edge.
 The route forces private/no-store responses independently of package cache headers.
+
+**Public decision cache bound.** A browser loading a public App (a 3D scene,
+for example) sends hundreds of parallel asset requests, each with its own
+forward-auth check, and every uncached check asks the Home backend
+(0.2-0.5 s). The gateway therefore reuses a *positive* anonymous decision for a
+public slot for at most `ACCESS_CACHE_SECONDS` (5 s), in process, one entry per
+slot (at most `MAX_GRANTS` entries). The slot's newest journaled operation is
+re-read on every request, so the audience of a new (pending) deployment counts
+immediately, inside the bound. The
+cached entry also serves signed-in visitors: an anonymous allow means both the
+journaled and the live App audience are public. Owner revocation, a capability
+or audience change, or an unpublished/replaced App version take effect within
+the 5 s bound. Denials, `503` answers and non-public (human, individual,
+tribe) audiences are never cached and are checked on every request.
+Concurrent misses for a slot share one backend lookup (singleflight); its
+waiters receive the same answer, or `503` after 15 s
+(`ACCESS_FLIGHT_WAIT_SECONDS`). A restart empties the cache.
 
 ## Per-service package limits
 
@@ -278,8 +324,25 @@ tool does not invent success or automatically restore application data.
 Runtime-ready alone is not publication completion. The owner command publishes
 the ordinary own App link, then finalizes exact resource/version/URL/audience.
 An interrupted link/sync uses the existing publisher's exact idempotent retry.
-Until finalization the new route remains closed. A newer pending deployment
-also closes access rather than serving code under stale audience metadata.
+Until its finalization a first deployment remains closed. While a newer
+deployment is pending or uncertain, the last finalized publication keeps
+serving, only to those whom **both** audiences allow (the finalized one and the
+pending one). Neither release's code reaches anyone the finalized audience did
+not already admit, and a narrower pending audience applies at once.
+
+A definitive refusal closes its request. When the receiver answers `refused` to
+the only dispatch a request ever had, or the package could not be fetched and
+verified before any dispatch, nothing changed: the journal keeps the request as
+`compensated` with its reason, the owner receives `{"state":"refused","error":…}`,
+and the slot accepts the next request. Repeating the refused request returns the
+same retained reason; correct the cause and send a **new** request ID. A refusal
+that follows an uncertain dispatch proves nothing about that dispatch, so the
+request stays open: retry the **same** request. While one is open, any other
+request for that service answers `{"state":"blocked","error":"service_pending_operation"}`
+and names the pending request and its last error.
+
+Requests refused before this rule existed may still be open. Retrying the same
+request, once its cause is fixed, observes the receiver and applies it.
 No family invitation or live microphone/model is needed for technical checks.
 
 For compatible rollback, select a retained previous package with a **new** request

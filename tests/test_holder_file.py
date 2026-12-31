@@ -11,11 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from clusterctl import holder_drive as H
+from clusterctl import holder_file as H
 
 pytest.importorskip("daimon_matrix.operator_rebirth")
 SPEC = importlib.util.spec_from_file_location(
-    "holder_drive_writer", Path(__file__).resolve().parents[1] / "tools/holder_drive.py")
+    "holder_file_writer", Path(__file__).resolve().parents[1] / "tools/holder_file.py")
 W = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(W)
 PASSWORD = "cuatro palabras sueltas acá".encode()
@@ -43,24 +43,24 @@ def holders(tmp_path):
 
 
 def ask(holders, state, **request):
-    return H.answer(json.dumps(request).encode(), holders, state)
+    return H.answer(json.dumps(request).encode(), holders, state, "synthetic")
 
 
 def test_one_root_and_one_recovery_holder_are_required(tmp_path):
     tmp_path.chmod(0o700)
     root, other = source(tmp_path, "root", 1), source(tmp_path, "root", 3)
-    with pytest.raises(H.HolderDriveError, match="holder_source_repeated"):
+    with pytest.raises(H.HolderFileError, match="holder_source_repeated"):
         H.load_sources([root, other])
-    with pytest.raises(H.HolderDriveError, match="holder_source_incomplete"):
+    with pytest.raises(H.HolderFileError, match="holder_source_incomplete"):
         H.load_sources([root])
     root[1].write_text("another password")
-    with pytest.raises(H.HolderDriveError, match="holder_source_unavailable"):
+    with pytest.raises(H.HolderFileError, match="holder_source_unavailable"):
         H.load_sources([root])
 
 
 def test_the_offer_gives_only_sealed_packages_and_ends_when_they_were_read_back(holders, tmp_path):
     state = {}
-    assert ask(holders, state, op="done", digest="x") == {"ok": False, "code": "holder_drive_not_read_back"}
+    assert ask(holders, state, op="done", digest="x") == {"ok": False, "code": "holder_file_not_read_back"}
     assert ask(holders, state, op="seal", password=base64.b64encode(b"short").decode())["code"] == "holder_password_too_short"
     reply = ask(holders, state, op="seal", password=base64.b64encode(PASSWORD).decode())
     shown = json.dumps(reply)
@@ -69,13 +69,13 @@ def test_the_offer_gives_only_sealed_packages_and_ends_when_they_were_read_back(
             assert form not in shown
     files = {role: {name: base64.b64decode(data) for name, data in row.items()} for role, row in reply["files"].items()}
     for role, row in files.items():
-        directory = tmp_path / ("drive-" + role)
+        directory = tmp_path / ("got-" + role)
         directory.mkdir(mode=0o700)
         for name, data in row.items():
             (directory / name).write_bytes(data)
             (directory / name).chmod(0o600)
         assert H.check_sealed(directory, PASSWORD) == (role, holders[role][1])
-        with pytest.raises(H.HolderDriveError, match="holder_package_unreadable"):
+        with pytest.raises(H.HolderFileError, match="holder_package_unreadable"):
             H.check_sealed(directory, b"not that password")
     assert ask(holders, state, op="done", digest="x")["ok"] is False and not state.get("end")
     assert ask(holders, state, op="done", digest=H.digest(files)) == {"ok": True} and state["end"] == "read-back"
@@ -83,12 +83,12 @@ def test_the_offer_gives_only_sealed_packages_and_ends_when_they_were_read_back(
 
 @pytest.mark.parametrize("line", [b"", b"[]", b"{}", b'{"op":"open"}', b'{"op":"seal","password":"%"}', b'{"op":"seal"}'])
 def test_a_request_that_is_not_understood_gets_a_fixed_code(holders, line):
-    reply = H.answer(line, holders, {})
-    assert reply["ok"] is False and reply["code"] in {"holder_drive_request_invalid", "holder_drive_request_unknown"}
+    reply = H.answer(line, holders, {}, "synthetic")
+    assert reply["ok"] is False and reply["code"] in {"holder_file_request_invalid", "holder_file_request_unknown"}
 
 
 def test_a_closed_channel_is_not_a_delivery(holders):
-    assert H.serve(io.BytesIO(b'{"op":"hello"}\n'), io.BytesIO(), holders) is None
+    assert H.serve(io.BytesIO(b'{"op":"hello"}\n'), io.BytesIO(), holders, "synthetic") is None
 
 
 def test_a_package_for_a_host_is_owner_only_and_never_overwritten(tmp_path):
@@ -129,46 +129,131 @@ def test_the_channel_reaches_one_local_client_and_ends_with_the_far_end(tmp_path
         item.close()
 
 
-def test_only_a_removable_usb_disk_is_a_candidate():
-    row = {"path": "/dev/sdz", "size": 10**9, "type": "disk", "tran": "usb", "rm": True}
-    others = [{**row, "tran": "sata"}, {**row, "tran": "mmc"}, {**row, "rm": False}, {**row, "size": 0},
-              {**row, "type": "part"}, {**row, "tran": None}]
-    assert W.drives([row, *others]) == [row]
+class FakePhone:
+    """The phone as the writer sees it: files by address."""
+
+    def __init__(self, home, damage=lambda data: data):
+        self.home, self.prefix, self.files, self.damage = home, ["env"], {}, damage
+
+    def find(self):
+        return "Some Phone", ["mtp://p/Internal%20storage"]
+
+    def user(self, *command, data=None):
+        return W.subprocess.run(command, input=data, capture_output=True, check=True).stdout
+
+    def gio(self, command, address):
+        if command == "remove":
+            del self.files[address]
+        else:
+            self.files[address] = None
+
+    def exists(self, address):
+        return address in self.files
+
+    def copy(self, path, address):
+        assert address not in self.files
+        self.files[address] = self.damage(Path(path).read_bytes())
+
+    def read(self, address):
+        return self.files[address]
 
 
-def test_what_a_system_leaves_by_itself_is_not_content(tmp_path):
-    (tmp_path / "lost+found").mkdir()
-    (tmp_path / "System Volume Information").mkdir()
-    (tmp_path / "System Volume Information/IndexerVolumeGuid").touch()
-    assert W.contents(tmp_path) == []
-    (tmp_path / "lost+found/#12").touch()
-    (tmp_path / ".Trash-1000").mkdir()
-    assert W.contents(tmp_path) == [".Trash-1000", "lost+found"]
+@pytest.fixture
+def desk(tmp_path, monkeypatch, holders):
+    """A writer with its offer, a small kit and a person who types."""
+    kit = tmp_path / "kit"
+    kit.mkdir()
+    (kit / "LEEME.txt").write_text("@DAIMON@ @CARPETA@ @ARCHIVO@ @FECHA@")
+    (kit / "llave.sh").write_text('[ "$(cat)" = "$(cat "$(dirname "$0")/../expected")" ]')
+    state, asked = {}, []
+
+    class Offer:
+        def ask(self, **request):
+            asked.append(request["op"])
+            return ask(holders, state, **request)
+    monkeypatch.setattr(W, "Offer", Offer)
+    monkeypatch.setattr(W, "RUN", tmp_path / "run")
+    W.RUN.mkdir()
+    make = W.tempfile.mkdtemp
+
+    def work(*args, **kwargs):
+        path = make(*args, **kwargs)
+        (Path(path) / "expected").write_bytes(PASSWORD)
+        return path
+    monkeypatch.setattr(W.tempfile, "mkdtemp", work)
+    said = []
+
+    class Say:
+        def text(self, key, *values):
+            return "YES" if key == "word" else key
+
+        def __call__(self, key, *values):
+            said.append((key, *values))
+
+    def write(phone, *typed, word="YES"):
+        typed = iter(typed or [PASSWORD.decode()] * 2)
+        return W.write(kit, Say(), phone, lambda _question: word, lambda _question: next(typed))
+    return write, state, said, asked
 
 
-def test_a_drive_that_cannot_be_listed_whole_is_refused(tmp_path):
-    drive = {"path": "/dev/none-such", "size": 10**9, "fstype": None}
-    part = {"path": "/dev/none-such1", "fstype": "vfat"}
-    for row in (drive, {**drive, "fstype": "crypto_LUKS"}, {**drive, "children": [{**part, "size": 5 * 10**8}]},
-                {**drive, "children": [{**part, "size": 10**9, "fstype": None}]}):
-        with pytest.raises(W.Stop, match="unknown"):
-            W.inspect(row, tmp_path)
+def test_the_phone_gets_one_encrypted_file_and_a_sheet(desk, tmp_path, holders):
+    write, state, said, _ = desk
+    phone = FakePhone(tmp_path)
+    write(phone)
+    assert state["end"] == "read-back" and said[-1][0] == "done"
+    base = "mtp://p/Internal%20storage/llave-synthetic"
+    names = sorted(x for x in phone.files if x != base)
+    assert len(names) == 2 and all(x.startswith(base + "/llave-synthetic-") for x in names)
+    data, sheet = (phone.files[x] for x in names)
+    assert sheet.decode().split()[:3] == ["synthetic", "llave-synthetic", names[0].rsplit("/", 1)[1]]
+    assert b"abierta" not in data and b"holder" not in data
+    # A second delivery on the same day is another file; the first one stays.
+    write(phone)
+    assert phone.files[names[0]] == data and len(phone.files) == 5
+    assert not list(W.RUN.iterdir()) and not list(tmp_path.glob("holder-file-*"))
 
 
-def test_the_work_stays_with_one_attachment(monkeypatch):
-    row = {"path": "/dev/sdz", "size": 10**9, "ro": False, "vendor": "a", "model": "b"}
-    found, numbers = [row], {"/dev/sdz": 41, "/dev/sdy": 42}
-    monkeypatch.setattr(W, "drives", lambda: list(found))
-    monkeypatch.setattr(W, "sequence", numbers.__getitem__)
-    assert W.one() == (row, 41) and W.same(41) == row
-    numbers["/dev/sdz"] = 43  # an identical drive at the same path
-    with pytest.raises(W.Stop, match="changed"):
-        W.same(41)
-    numbers["/dev/sdz"] = 41
-    for change in ([row, {**row, "path": "/dev/sdy"}], [{**row, "ro": True}], []):
-        found[:] = change
-        with pytest.raises(W.Stop, match="changed"):
-            W.same(41)
+@pytest.mark.parametrize("damage", [lambda data: data[:-1], lambda data: b"", lambda data: data[:9] + b"x" + data[10:]])
+def test_what_does_not_read_back_the_same_is_not_a_delivery(desk, tmp_path, damage):
+    write, state, _, _ = desk
+    phone = FakePhone(tmp_path, damage)
+    with pytest.raises(W.Stop, match="damaged"):
+        write(phone)
+    assert "end" not in state and list(phone.files) == ["mtp://p/Internal%20storage/llave-synthetic"]
+
+
+def test_a_file_whose_keys_do_not_open_is_not_a_delivery(desk, tmp_path):
+    write, state, _, _ = desk
+    with pytest.raises(W.Stop, match="damaged"):
+        write(FakePhone(tmp_path), "another good password", "another good password")
+    assert "end" not in state
+
+
+def test_a_no_ends_the_offer_and_touches_nothing(desk, tmp_path):
+    write, state, _, asked = desk
+    phone = FakePhone(tmp_path)
+    with pytest.raises(W.Cancelled):
+        write(phone, word="no")
+    assert state["end"] == "cancelled" and not phone.files and "seal" not in asked
+
+
+def test_a_password_is_asked_until_it_can_be_used_later(desk, tmp_path):
+    write, _, said, _ = desk
+    good = PASSWORD.decode()
+    write(FakePhone(tmp_path), "short", "x" * 1025, "with a\ttab inside", good, "not the same", good, good)
+    assert [row[0] for row in said if len(row[0]) > 3][1:5] == ["short", "long", "strange", "different"]
+
+
+def test_only_phones_over_mtp_are_found():
+    listing = """Drive(0): disk
+  Volume(0): Mi phone
+    Type: GProxyVolume (GProxyVolumeMonitorMTP)
+    activation_root=mtp://Maker_Phone_0%3A1/
+    Mount(0): Mi phone -> mtp://Maker_Phone_0:1/
+Mount(1): files -> sftp://host/
+"""
+    assert W.phones(listing) == [("mtp://Maker_Phone_0%3A1/", "Mi phone")]
+    assert len(W.phones(listing + "Mount(2): b -> mtp://Other/")) == 2 and W.phones("") == []
 
 
 def test_a_password_that_the_signing_commands_refuse_is_not_sealed():
@@ -183,7 +268,7 @@ def test_a_password_that_the_signing_commands_refuse_is_not_sealed():
         else:
             with pytest.raises(RebirthError):
                 _password(read)
-            with pytest.raises(H.HolderDriveError, match="holder_password_too"):
+            with pytest.raises(H.HolderFileError, match="holder_password_too"):
                 H.seal("root", bytes(32), password)
 
 
@@ -199,7 +284,7 @@ def test_an_offer_has_one_end_and_is_not_reopened(tmp_path, far, ends):
     record = tmp_path / "record.json"
     def run(until, program=far):
         return H.main([x for row in rows for x in ("--source", str(row[0]), str(row[1]))]
-                      + ["offer", "--record", str(record), "--until", str(until), "--", sys.executable, "-c", program])
+                      + ["offer", "--being", "synthetic", "--record", str(record), "--until", str(until), "--", sys.executable, "-c", program])
     now = int(time.time())
     assert run(now + 9999) == 2 and not record.exists()
     assert run(now + 60, "pass") == 1 and not record.exists()  # cut: may be tried again
@@ -209,7 +294,7 @@ def test_an_offer_has_one_end_and_is_not_reopened(tmp_path, far, ends):
 
 
 def test_the_code_names_one_request_and_one_operation(tmp_path):
-    from clusterctl.holder_drive_kit import code
+    from clusterctl.holder_file_kit import code
     one, other = tmp_path / "one", tmp_path / "other"
     one.write_bytes(b"{}")
     other.write_bytes(b"[]")
@@ -218,5 +303,5 @@ def test_the_code_names_one_request_and_one_operation(tmp_path):
 
 
 def test_every_language_has_every_message():
-    catalog = json.loads((Path(W.__file__).parent / "holder_drive_messages.json").read_text())
+    catalog = json.loads((Path(W.__file__).parent / "holder_file_messages.json").read_text())
     assert len({frozenset(table) for table in catalog.values()}) == 1

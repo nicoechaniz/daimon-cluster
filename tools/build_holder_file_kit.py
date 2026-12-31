@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the public contents of a holder drive: programs, guide and sheet.
+"""Assemble the public contents of a key file: programs, guide and sheet.
 
 It takes a relocatable Python (python-build-standalone), a directory where the
 accepted Matrix commit was installed with its dependencies (its recorded origin is
@@ -17,7 +17,7 @@ RUN = """import sys
 from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "site"))
-from clusterctl.holder_drive_kit import main
+from clusterctl.holder_file_kit import main
 raise SystemExit(main())
 """
 UNUSED = ("test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "__pycache__", "site-packages")
@@ -47,9 +47,9 @@ def build(output: Path, python: Path, packages: Path, cluster: Path) -> None:
             archive.add(item, item.name, filter=owned)
     shutil.rmtree(stage)
     for name in ("LEEME.txt", "llave.sh"):
-        shutil.copyfile(HERE / "holder_drive_kit" / name, output / name)
+        shutil.copyfile(HERE / "holder_file_kit" / name, output / name)
     (output / "guias").mkdir()
-    for name in ("distributed-rebirth.md", "holder-drive.md"):
+    for name in ("distributed-rebirth.md", "holder-file.md"):
         shutil.copyfile(cluster / "docs/runbooks" / name, output / "guias" / name)
 
 

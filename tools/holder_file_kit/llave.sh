@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs the programs of this drive from memory: nothing is installed.
+# Runs the programs of the opened key file from memory: nothing is installed.
 set -eu
 umask 077
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,4 +10,4 @@ work=$(mktemp -d /dev/shm/llave-XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM
 tar -xzf "$here/programas.tar.gz" -C "$work"
-"$work/python/bin/python3" -I "$work/run.py" --drive "$here" --work "$work" "$@"
+"$work/python/bin/python3" -I "$work/run.py" --opened "$here" --work "$work" "$@"

@@ -1,8 +1,8 @@
-"""Use the holders of a drive: check them, or authorize one new body with a second holder.
+"""Use the holders of an opened key file: check them, or authorize one new body.
 
-The drive carries the public papers between the two computers in its `tramite`
-folder. Private keys of the new body stay on the new computer; this drive's
-holders stay sealed on the drive and are opened only in memory.
+The public papers travel between the two computers in the `tramite` folder, beside
+the opened file. Private keys of the new body stay on the new computer; the holders
+of the file stay sealed on disk and are opened only in memory.
 """
 from __future__ import annotations
 
@@ -20,16 +20,16 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from . import holder_drive
+from . import holder_file
 
 FAILED: Final = ("No se pudo. Puede ser que hayan pasado más de 24 horas o que se haya mezclado con un intento "
                  "anterior: empezá de nuevo desde el paso 1.")
-HOST: Final = Path("/etc/holder-drive/host.json")
+HOST: Final = Path("/etc/holder-file/host.json")
 OWN: Final = Path("/root/cuerpo-nuevo")
 TTL: Final = "86400"
 STEP: Final = {"tramite.json": "1 (pedir)", "authority.json": "1 (pedir)", "base-runtime.json": "1 (pedir)",
                "recovery.json": "1 (pedir)", "request.json": "2 (preparar)", "activation.json": "3 (firmar)"}
-PASSWORD: Final = "Contraseña del pendrive (esperá a que la pida; no se ve mientras escribís): "
+PASSWORD: Final = "Contraseña de la llave (esperá a que la pida; no se ve mientras escribís): "
 AUTHORITY: Final = ("manifest", "control_artifacts", "control_head", "credentials", "incarnations")
 
 
@@ -63,9 +63,9 @@ def addresses() -> list[str]:
 
 
 class Kit:
-    def __init__(self, drive: Path, work: Path, host: Path, own: Path, password_stdin: bool = False) -> None:
-        self.drive, self.work, self.host, self.own = drive, work, host, own
-        self.papers = drive / "tramite"
+    def __init__(self, opened: Path, work: Path, host: Path, own: Path, password_stdin: bool = False) -> None:
+        self.opened, self.work, self.host, self.own = opened, work, host, own
+        self.papers = opened.parent / "tramite"
         self.password_stdin = password_stdin
         self.count = 0
 
@@ -76,7 +76,7 @@ class Kit:
         return directory / name
 
     def private(self, source: Path) -> Path:
-        """USB drives have no owners: the commands get an owner-only copy in memory."""
+        """Files that came from a phone have open modes: the commands get an owner-only copy in memory."""
         target = self.fresh(source.name)
         try:
             data = source.read_bytes()
@@ -135,17 +135,17 @@ class Kit:
         password = (sys.stdin.buffer.readline().rstrip(b"\n") if self.password_stdin
                     else unicodedata.normalize("NFC", getpass.getpass(PASSWORD)).encode())
         found = {}
-        for role in holder_drive.ROLES:
+        for role in holder_file.ROLES:
             directory = self.fresh(role)
             directory.mkdir(mode=0o700)
-            for name in holder_drive.FILES:
-                (directory / name).write_bytes((self.drive / "llaves" / role / name).read_bytes())
+            for name in holder_file.FILES:
+                (directory / name).write_bytes((self.opened / "llaves" / role / name).read_bytes())
             try:
-                if holder_drive.check_sealed(directory, password)[0] != role:
-                    raise KitError("Las llaves del pendrive están mezcladas.")
-            except holder_drive.HolderDriveError as error:
+                if holder_file.check_sealed(directory, password)[0] != role:
+                    raise KitError("Las llaves del archivo están mezcladas.")
+            except holder_file.HolderFileError as error:
                 raise KitError("Las llaves no abren: la contraseña no es esa (fijate en mayúsculas y tildes) "
-                               "o el pendrive está dañado.") from error
+                               "o el archivo está dañado.") from error
             found[role] = directory
         return found, password
 
@@ -159,17 +159,17 @@ class Kit:
     def host_holders(self, settings: dict[str, Any]) -> tuple[dict[str, Path], bytes]:
         base = Path(settings["holders"])
         password = Path(settings["password"]).read_bytes().strip()
-        return {role: base / role for role in holder_drive.ROLES}, password
+        return {role: base / role for role in holder_file.ROLES}, password
 
     # -- the steps ---------------------------------------------------------------
 
     def probar(self, _arguments: argparse.Namespace) -> None:
         self.own_holders()
-        print("Las dos llaves del pendrive abren con esa contraseña.\n"
+        print("Las dos llaves abren con esa contraseña.\n"
               "(Esto no dice si siguen vigentes: si después se cambiaron las llaves raíz, la RAÍZ de acá ya no sirve.)")
 
     def pedir(self, arguments: argparse.Namespace) -> None:
-        """On the computer with a living body: put its public state on the drive."""
+        """On the computer with a living body: put its public state in the papers."""
         from daimon_matrix.operator_rebirth import AUTHORITY_SCHEMA
         settings = self.settings()
         runtime = json.loads(Path(settings["runtime"]).read_bytes())
@@ -194,7 +194,7 @@ class Kit:
         shutil.rmtree(self.papers, ignore_errors=True)
         self.papers.mkdir()
         self.publish(*files, self.document("tramite.json", mode))
-        print("Paso 1 listo. Llevá el pendrive a la computadora nueva y hacé el paso 2 (preparar).")
+        print("Paso 1 listo. Llevá la carpeta tramite a la computadora nueva, como dice la hoja, y hacé el paso 2 (preparar).")
 
     @staticmethod
     def targets(runtime: dict[str, Any], settings: dict[str, Any], active: set[str]) -> list[dict[str, Any]]:
@@ -277,10 +277,10 @@ class Kit:
         self.publish(self.own / "preparacion/request.json")
         print("Anotá este código: te lo va a pedir el paso 3.\n\n    ",
               code(self.own / "preparacion/request.json", mode["recuperacion"]), "\n")
-        print("Paso 2 listo. Volvé con el pendrive a la primera computadora y hacé el paso 3 (firmar).")
+        print("Paso 2 listo. Llevá la carpeta tramite a la primera computadora y hacé el paso 3 (firmar).")
 
     def firmar(self, arguments: argparse.Namespace) -> None:
-        """Back on the first computer: this drive and that host sign together."""
+        """Back on the first computer: this file and that host sign together."""
         settings = self.settings()
         mode = json.loads(self.paper("tramite.json").read_bytes())
         authority, request = self.paper("authority.json"), self.paper("request.json")
@@ -293,7 +293,7 @@ class Kit:
         typed = arguments.codigo or input("Para firmar, escribí el código que mostró el paso 2: ")
         if re.sub(r"\D", "", typed) != code(request, mode["recuperacion"]).replace("-", ""):
             raise KitError("Ese código no es el de este trámite. No firmé nada. Fijate si lo copiaste bien; si está bien, "
-                           "el pendrive trae otro pedido: empezá de nuevo desde el paso 1.")
+                           "la carpeta tramite trae otro pedido: empezá de nuevo desde el paso 1.")
         ours, host_password = self.host_holders(settings)
         intent, activation = self.fresh("intent.json"), self.fresh("activation.json")
         if mode["recuperacion"]:
@@ -315,7 +315,7 @@ class Kit:
             shares += ["--share", share]
         self.step(names[2], *common, "--intent", intent, *shares, "--output", activation)
         self.publish(activation)
-        print("Paso 3 listo. Llevá el pendrive a la computadora nueva y hacé el paso 4 (activar).")
+        print("Paso 3 listo. Llevá la carpeta tramite a la computadora nueva y hacé el paso 4 (activar).")
 
     def activar(self, _arguments: argparse.Namespace) -> None:
         """On the new computer: turn the signature into the body's package."""
@@ -336,12 +336,12 @@ class Kit:
             self.publish(self.document("rollout.json", create_rollout_bundle(package)))
         print(f"Paso 4 listo. El cuerpo nuevo quedó en {self.own}. Falta encenderlo: seguí la hoja.")
         if mode["recuperacion"]:
-            print("También falta repartir las llaves raíz nuevas y hacer otro pendrive: está en la hoja.")
+            print("También falta repartir las llaves raíz nuevas y hacer otro archivo de llaves: está en la hoja.")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="llave.sh", description="Llaves en un pendrive: ver LEEME.txt")
-    parser.add_argument("--drive", type=Path, required=True, help=argparse.SUPPRESS)
+    parser = argparse.ArgumentParser(prog="llave.sh", description="Llaves de un daimon: ver LEEME.txt")
+    parser.add_argument("--opened", type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument("--work", type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument("--host", type=Path, default=HOST, help=argparse.SUPPRESS)
     parser.add_argument("--own", type=Path, default=OWN, help=argparse.SUPPRESS)
@@ -362,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("activar", parents=[common], help="paso 4, en la computadora nueva")
     arguments = parser.parse_args(argv)
     os.umask(0o077)
-    kit = Kit(arguments.drive, arguments.work, arguments.host, arguments.own, arguments.password_stdin)
+    kit = Kit(arguments.opened, arguments.work, arguments.host, arguments.own, arguments.password_stdin)
     if arguments.command != "probar" and os.geteuid():
         print("Este paso necesita permisos de administrador: escribí la línea con sudo adelante.", file=sys.stderr)
         return 2
@@ -376,5 +376,5 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as error:
         print(f"No se pudo leer o escribir ({error.strerror}).", file=sys.stderr)
     except (KeyError, TypeError, ValueError):
-        print("Un archivo del pendrive no se entiende: empezá de nuevo desde el paso 1.", file=sys.stderr)
+        print("Un archivo de la carpeta tramite no se entiende: empezá de nuevo desde el paso 1.", file=sys.stderr)
     return 1

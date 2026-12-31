@@ -16,6 +16,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,14 +28,14 @@ from typing import Any, Final
 
 ROLES: Final = ("root", "recovery")
 FILES: Final = ("descriptor.json", "holder.json")
-OFFER: Final = "cluster-holder-drive-offer/v1"
+OFFER: Final = "cluster-holder-file-offer/v1"
 MINIMUM_PASSWORD: Final = 12
 MAXIMUM_PASSWORD: Final = 1024  # what operator_rebirth reads from its descriptor
 MAXIMUM_OFFER: Final = 7200
 MAXIMUM_LINE: Final = 64 * 1024
 
 
-class HolderDriveError(ValueError):
+class HolderFileError(ValueError):
     """A stable reason, without any private detail."""
 
 
@@ -51,9 +52,9 @@ def open_source(directory: Path, password: bytes) -> tuple[str, bytes, dict[str,
         )
         (slot, seed), = contents.secrets.items()
     except (KeystoreError, OSError, KeyError, TypeError, ValueError) as error:
-        raise HolderDriveError("holder_source_unavailable") from error
+        raise HolderFileError("holder_source_unavailable") from error
     if role not in ROLES or not slot.startswith(f"{role}.signing.v1:") or signing_descriptor(seed) != key:
-        raise HolderDriveError("holder_source_mismatch")
+        raise HolderFileError("holder_source_mismatch")
     return role, seed, key
 
 
@@ -65,12 +66,12 @@ def seal(role: str, seed: bytes, password: bytes) -> dict[str, bytes]:
     from daimon_matrix.operator_rebirth import signing_descriptor
 
     if role not in ROLES:
-        raise HolderDriveError("holder_role_unknown")
+        raise HolderFileError("holder_role_unknown")
     if len(password) < MINIMUM_PASSWORD:
-        raise HolderDriveError("holder_password_too_short")
+        raise HolderFileError("holder_password_too_short")
     if len(password) > MAXIMUM_PASSWORD:
-        raise HolderDriveError("holder_password_too_long")
-    with tempfile.TemporaryDirectory(prefix="holder-drive-", dir="/dev/shm") as name:
+        raise HolderFileError("holder_password_too_long")
+    with tempfile.TemporaryDirectory(prefix="holder-file-", dir="/dev/shm") as name:
         target = Path(name) / "holder.json"
         EncryptedKeystore.create(target, lambda: bytearray(password), control_head=PENDING_CONTROL_HEAD,
                                  secrets={f"genesis.{role}.v1:holder": seed})
@@ -94,10 +95,10 @@ def check_sealed(directory: Path, password: bytes) -> tuple[str, str]:
         role = public["role"]
         if (public["schema"] != HOLDER_SCHEMA or slot != f"genesis.{role}.v1:holder"
                 or signing_descriptor(seed) != public["key"]):
-            raise HolderDriveError("holder_package_mismatch")
+            raise HolderFileError("holder_package_mismatch")
         return role, public["key"]["key_id"]
     except (KeystoreError, OSError, KeyError, TypeError, ValueError) as error:
-        raise HolderDriveError("holder_package_unreadable") from error
+        raise HolderFileError("holder_package_unreadable") from error
 
 
 def digest(files: Mapping[str, Mapping[str, bytes]]) -> str:
@@ -110,20 +111,21 @@ def load_sources(sources: list[tuple[Path, Path]]) -> dict[str, tuple[bytes, str
     for directory, password_file in sources:
         role, seed, key = open_source(directory, password_file.read_bytes().strip())
         if role in found:
-            raise HolderDriveError("holder_source_repeated")
+            raise HolderFileError("holder_source_repeated")
         found[role] = (seed, key["key_id"])
     if set(found) != set(ROLES):
-        raise HolderDriveError("holder_source_incomplete")
+        raise HolderFileError("holder_source_incomplete")
     return found
 
 
-def answer(line: bytes, holders: Mapping[str, tuple[bytes, str]], state: dict[str, Any]) -> dict[str, Any]:
+def answer(line: bytes, holders: Mapping[str, tuple[bytes, str]], state: dict[str, Any],
+           being: str) -> dict[str, Any]:
     """One request of the owner's side. `state` keeps the digest of what was sealed last."""
     try:
         request = json.loads(line)
         operation = request["op"]
         if operation == "hello":
-            return {"ok": True, "schema": OFFER, "keys": {role: holders[role][1] for role in ROLES}}
+            return {"ok": True, "schema": OFFER, "being": being, "keys": {role: holders[role][1] for role in ROLES}}
         if operation == "seal":
             password = base64.b64decode(request["password"], validate=True)
             files = {role: seal(role, holders[role][0], password) for role in ROLES}
@@ -135,21 +137,21 @@ def answer(line: bytes, holders: Mapping[str, tuple[bytes, str]], state: dict[st
             return {"ok": True}
         if operation == "done":
             if not state.get("digest") or request["digest"] != state["digest"]:
-                raise HolderDriveError("holder_drive_not_read_back")
+                raise HolderFileError("holder_file_not_read_back")
             state["end"] = "read-back"
             return {"ok": True}
-        raise HolderDriveError("holder_drive_request_unknown")
-    except HolderDriveError as error:
+        raise HolderFileError("holder_file_request_unknown")
+    except HolderFileError as error:
         return {"ok": False, "code": str(error)}
     except (KeyError, TypeError, ValueError):
-        return {"ok": False, "code": "holder_drive_request_invalid"}
+        return {"ok": False, "code": "holder_file_request_invalid"}
 
 
-def serve(channel_in: Any, channel_out: Any, holders: Mapping[str, tuple[bytes, str]]) -> str | None:
-    """Answer until the drive was read back or the person cancelled; None if the channel closed."""
+def serve(channel_in: Any, channel_out: Any, holders: Mapping[str, tuple[bytes, str]], being: str) -> str | None:
+    """Answer until the file was read back or the person cancelled; None if the channel closed."""
     state: dict[str, Any] = {}
     while line := channel_in.readline(MAXIMUM_LINE):
-        channel_out.write(json.dumps(answer(line, holders, state)).encode() + b"\n")
+        channel_out.write(json.dumps(answer(line, holders, state, being)).encode() + b"\n")
         channel_out.flush()
         if state.get("end"):
             return str(state["end"])
@@ -175,6 +177,12 @@ def write_package(output: Path, sources: list[tuple[Path, Path]], password_file:
     return keys
 
 
+def short_name(value: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", value):
+        raise argparse.ArgumentTypeError("lowercase letters, digits and hyphens")
+    return value
+
+
 def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subprocess.Popen) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", action="append", nargs=2, type=Path, required=True,
@@ -183,10 +191,11 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
     package = commands.add_parser("package", help="packages for a host, sealed with a password file")
     package.add_argument("--output", type=Path, required=True)
     package.add_argument("--password-file", type=Path, required=True)
-    offer = commands.add_parser("offer", help="wait at the end of a command for the owner and their drive")
+    offer = commands.add_parser("offer", help="wait at the end of a command for the owner and their phone")
     offer.add_argument("--record", type=Path, required=True, help="public record of how it ended; it is not reopened")
     offer.add_argument("--until", type=int, required=True, help="Unix time when it ends, at most two hours ahead")
-    offer.add_argument("channel", nargs=argparse.REMAINDER, help="-- ssh HOST sudo holder-drive wait")
+    offer.add_argument("--being", type=short_name, required=True, help="short name of the being, for the file")
+    offer.add_argument("channel", nargs=argparse.REMAINDER, help="-- ssh HOST sudo holder-file wait")
     arguments = parser.parse_args(argv)
     os.umask(0o077)
     sources = [tuple(row) for row in arguments.source]
@@ -198,10 +207,10 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
             return 0
         left = arguments.until - time.time()
         if left > MAXIMUM_OFFER:
-            raise HolderDriveError("holder_offer_too_long")
+            raise HolderFileError("holder_offer_too_long")
         holders = load_sources(sources)
-    except (HolderDriveError, OSError) as error:
-        print(error if isinstance(error, HolderDriveError) else "holder_drive_io_failed", file=sys.stderr)
+    except (HolderFileError, OSError) as error:
+        print(error if isinstance(error, HolderFileError) else "holder_file_io_failed", file=sys.stderr)
         return 2
     command = arguments.channel[1:] if arguments.channel[:1] == ["--"] else arguments.channel
     end = None
@@ -210,7 +219,7 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
         timer = threading.Timer(left, process.kill)
         timer.start()
         try:
-            end = serve(process.stdout, process.stdin, holders)
+            end = serve(process.stdout, process.stdin, holders, arguments.being)
         except BrokenPipeError:
             pass
         finally:

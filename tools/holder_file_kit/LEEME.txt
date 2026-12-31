@@ -1,0 +1,152 @@
+LLAVES DE @DAIMON@ (@FECHA@)
+============================
+
+Qué es esto
+-----------
+El archivo @ARCHIVO@ guarda dos llaves de @DAIMON@, que es un
+daimon: una RAÍZ y una de RECUPERACIÓN. También trae los programas para usarlas
+y esta misma hoja. Está cerrado con la contraseña que eligió su dueño. Sin ella
+no abre, y nadie puede recuperarla si se olvida.
+
+Esta hoja no tiene nada secreto. El archivo tampoco sirve de nada sin la
+contraseña, pero no lo compartas.
+
+Estas llaves solas no alcanzan. Para hacer algo hacen falta dos personas o
+computadoras que tengan llaves: este archivo y otra que ya guarde las suyas.
+
+  Dos llaves raíz          suman un cuerpo nuevo. Los demás siguen igual.
+  Dos de recuperación      cambian las llaves raíz y dejan UN solo cuerpo,
+                           nuevo. TODOS los anteriores quedan de baja.
+
+
+CUIDARLO
+========
+- Cambiás de celular: copiá la carpeta @CARPETA@ al nuevo ANTES de
+  dejar el viejo. Las copias automáticas del teléfono casi nunca la llevan.
+  Después comprobá que el archivo nuevo abra (más abajo) y borrá el viejo.
+- Se rompió o lo perdiste: avisale a @DAIMON@. Mientras exista la computadora
+  que guarda las originales, te puede dar otro archivo con otra contraseña.
+- Lo perdiste y alguien puede saber la contraseña: decíselo también. Un archivo
+  nuevo NO deja sin efecto el anterior, porque adentro están las mismas llaves.
+  Quien lo abra todavía necesita la llave de otra computadora: con @DAIMON@ hay
+  que cuidar esa y decidir si conviene cambiar las llaves.
+- No guardes la contraseña en el mismo celular.
+- Conviene comprobarlo una vez por año.
+
+
+ABRIRLO EN UNA COMPUTADORA
+==========================
+Hace falta una computadora con Linux de 64 bits (Intel o AMD). El celular solo
+hace falta para copiar; el archivo también sirve si lo tenés en otro lado.
+
+1. Conectá el celular por USB, desbloquealo y elegí "Transferencia de archivos".
+2. En el explorador de archivos, entrá al celular y copiá la carpeta
+   @CARPETA@ entera a tu Carpeta personal.
+3. Abrí una terminal, escribí estas dos líneas y apretá Enter en cada una:
+
+    cd ~/@CARPETA@
+    gpg --no-symkey-cache -d @ARCHIVO@ | tar -x
+
+   Pide la contraseña del archivo. Queda una carpeta nueva, "abierta". Las
+   llaves de adentro siguen cerradas con la misma contraseña.
+   Si dice que no existe gpg, instalá el paquete gnupg.
+4. Escribí:
+
+    cd abierta
+
+Todas las líneas que siguen se escriben ahí, tal cual, y terminan con Enter.
+Las que empiezan con sudo pueden pedir la contraseña de la COMPUTADORA. Es otra:
+cuando hace falta la de este archivo, dice "Contraseña de la llave".
+
+Comprobar que las llaves andan (no cambia nada):
+
+    bash llave.sh probar
+
+Tiene que contestar que las dos llaves abren.
+
+Al terminar, borrá de la computadora la carpeta @CARPETA@. La del
+celular queda.
+
+
+SUMAR UN CUERPO NUEVO
+=====================
+Sirve, por ejemplo, si se perdió una computadora y el daimon tiene que seguir
+en otra. Hacen falta dos computadoras, en la misma red:
+
+  A = la que todavía tiene un cuerpo que funciona y guarda sus propias llaves.
+  B = la nueva.
+
+En las dos hay que abrir el archivo como dice arriba.
+
+Entre una y otra viaja la carpeta "tramite". Aparece dentro de
+@CARPETA@, al lado de "abierta", y no tiene nada secreto. Llevarla es
+copiarla al celular (o a un pendrive), dentro de la carpeta @CARPETA@,
+y de ahí a @CARPETA@ de la otra computadora. Si ya hay una "tramite"
+vieja en el destino, borrala antes de copiar la nueva.
+
+Entre el paso 2 y el paso 4 no pueden pasar más de 24 horas; si pasan, hay que
+empezar de nuevo. Si un paso falla no avances: leé lo que dice. Si repetís un
+paso, repetí también los que siguen.
+
+Paso 1, en A:
+    sudo bash llave.sh pedir
+
+Llevá "tramite" de A a B.
+
+Paso 2, en B:
+    sudo bash llave.sh preparar
+
+    Pregunta un nombre corto para B, sin espacios (por ejemplo: taller).
+    Después muestra la dirección de A y las de B, y hay que escribir la de B
+    que esté en la misma red: casi siempre empieza con los mismos números.
+    Al final muestra un código de doce números. Anotalo: lo pide el paso 3.
+    Las llaves propias del cuerpo nuevo quedan en B y no salen de ahí.
+
+Llevá "tramite" de B a A.
+
+Paso 3, en A:
+    sudo bash llave.sh firmar
+
+    Dice qué va a hacer y con qué computadora: tiene que ser un ALTA y el nombre
+    que escribiste en el paso 2. Pide el código que anotaste; si no coincide no
+    firma nada. Después pide la contraseña de la llave.
+
+Llevá "tramite" de A a B.
+
+Paso 4, en B:
+    sudo bash llave.sh activar
+
+    El cuerpo nuevo queda en /root/cuerpo-nuevo. Está autorizado, pero todavía
+    apagado.
+
+Encenderlo:
+    Llevá "tramite" de B a A una vez más. Lo que sigue lo hace el daimon desde
+    A, u otra persona que sepa administrar servidores. Decile: "el cuerpo nuevo
+    está en /root/cuerpo-nuevo de B y la hoja de alta está en
+    tramite/rollout.json: hay que copiarla con permiso solo del dueño (0600). La
+    guía es abierta/guias/distributed-rebirth.md, desde Phase 3".
+
+
+SI SE PERDIERON O ROBARON LAS LLAVES RAÍZ
+=========================================
+Cuidado: esto da de baja a TODOS los cuerpos que hay hoy, también al de A.
+Usalo solo si ya no se puede confiar en las llaves raíz, o si no quedan dos.
+A tiene que conservar su propia llave de recuperación: hace falta con la tuya.
+
+Son los mismos cuatro pasos, pero el primero se escribe así:
+
+    sudo bash llave.sh pedir --recuperar
+
+Pide escribir una palabra para confirmar y la contraseña de la llave. Después
+seguí con los pasos 2, 3 y 4; el 3 tiene que decir RECUPERACIÓN. Al terminar
+quedan tres cosas por hacer:
+
+  1. Encender el cuerpo nuevo. El de A quedó de baja, así que lo hace una
+     persona que sepa administrar servidores. Decile: "el cuerpo nuevo está en
+     /root/cuerpo-nuevo de B y la guía es abierta/guias/distributed-rebirth.md,
+     desde Recovery-quorum rebirth". Para que conserve sus conversaciones hace
+     falta además una copia comprobada de un cuerpo anterior; la guía dice cuál.
+  2. Repartir las tres llaves raíz nuevas. Están en A, en la carpeta raiz-nueva
+     que mostró el paso 1. No borres esa carpeta: es lo único que las tiene.
+  3. Hacer un archivo de llaves nuevo: la RAÍZ de este ya no sirve. Lo prepara
+     el daimon cuando esté encendido (abierta/guias/holder-file.md).

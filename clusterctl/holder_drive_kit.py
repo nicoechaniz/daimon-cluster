@@ -12,20 +12,46 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from . import holder_drive
 
+FAILED: Final = ("No se pudo. Puede ser que hayan pasado más de 24 horas o que se haya mezclado con un intento "
+                 "anterior: empezá de nuevo desde el paso 1.")
 HOST: Final = Path("/etc/holder-drive/host.json")
 OWN: Final = Path("/root/cuerpo-nuevo")
 TTL: Final = "86400"
+STEP: Final = {"tramite.json": "1 (pedir)", "authority.json": "1 (pedir)", "base-runtime.json": "1 (pedir)",
+               "recovery.json": "1 (pedir)", "request.json": "2 (preparar)", "activation.json": "3 (firmar)"}
+PASSWORD: Final = "Contraseña del pendrive (esperá a que la pida; no se ve mientras escribís): "
 AUTHORITY: Final = ("manifest", "control_artifacts", "control_head", "credentials", "incarnations")
 
 
 class KitError(RuntimeError):
     """A reason told to the person."""
+
+
+def answer(given: str | None, question: str, pattern: str, reason: str) -> str:
+    while True:
+        value = given if given is not None else input(question).strip()
+        if re.fullmatch(pattern, value):
+            return value
+        if given is not None:
+            raise KitError(reason)
+        print(reason)
+
+
+def addresses() -> list[str]:
+    try:
+        rows = json.loads(subprocess.run(["ip", "-j", "-4", "addr"], check=True, capture_output=True).stdout)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return []
+    return [item["local"] for row in rows for item in row.get("addr_info", []) if not item["local"].startswith("127.")]
 
 
 class Kit:
@@ -47,7 +73,7 @@ class Kit:
         try:
             data = source.read_bytes()
         except OSError as error:
-            raise KitError(f"Falta {source.name} en el pendrive: hacé antes el paso anterior.") from error
+            raise KitError(f"Todavía falta el paso {STEP.get(source.name, source.name)}.") from error
         target.write_bytes(data)
         return target
 
@@ -87,7 +113,7 @@ class Kit:
         except SystemExit as error:
             code = error.code
         except operator_rebirth.RebirthError as error:
-            raise KitError(f"El paso «{command}» no se pudo hacer ({error}).") from error
+            raise KitError(f"{FAILED} ({error})") from error
         finally:
             sys.stdout, sys.stderr = saved
             if read is not None:
@@ -96,11 +122,11 @@ class Kit:
                 except OSError:
                     pass
         if code:
-            raise KitError(f"El paso «{command}» no se pudo hacer.")
+            raise KitError(FAILED)
 
     def own_holders(self) -> tuple[dict[str, Path], bytes]:
         password = (sys.stdin.buffer.readline().rstrip(b"\n") if self.password_stdin
-                    else getpass.getpass("Contraseña del pendrive (no se ve mientras escribís): ").encode())
+                    else unicodedata.normalize("NFC", getpass.getpass(PASSWORD)).encode())
         found = {}
         for role in holder_drive.ROLES:
             directory = self.fresh(role)
@@ -111,7 +137,8 @@ class Kit:
                 if holder_drive.check_sealed(directory, password)[0] != role:
                     raise KitError("Las llaves del pendrive están mezcladas.")
             except holder_drive.HolderDriveError as error:
-                raise KitError("Las llaves no abren: la contraseña no es esa o el pendrive está dañado.") from error
+                raise KitError("Las llaves no abren: la contraseña no es esa (fijate en mayúsculas y tildes) "
+                               "o el pendrive está dañado.") from error
             found[role] = directory
         return found, password
 
@@ -146,6 +173,8 @@ class Kit:
         base = self.document("base-runtime.json", runtime)
         mode: dict[str, Any] = {"recuperacion": bool(arguments.recuperar), "de": origin["body_ref"],
                                 "targets": self.targets(runtime, settings, active)}
+        mine = next(row for row in mode["targets"] if row["embodiment_id"] == origin["embodiment_id"])
+        mode["direccion"] = urlsplit(mine["endpoint"]).hostname
         files = [authority, base]
         if arguments.recuperar:
             word = "REEMPLAZAR"
@@ -195,13 +224,19 @@ class Kit:
 
     def preparar(self, arguments: argparse.Namespace) -> None:
         """On the new computer: make the new body's own keys and its request."""
+        if self.host.exists():
+            raise KitError("Esta es la primera computadora, la que ya tiene un cuerpo. El paso 2 va en la nueva.")
         mode = json.loads(self.paper("tramite.json").read_bytes())
         if self.own.exists():
-            raise KitError(f"Ya existe {self.own}: hay un cuerpo empezado acá. No lo piso.")
-        label = arguments.nombre or input("Nombre corto para esta computadora (letras minúsculas, sin espacios): ").strip()
-        address = arguments.direccion or input("Dirección de red de esta computadora (por ejemplo 10.0.0.5): ").strip()
-        if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", label) or not re.fullmatch(r"[A-Za-z0-9.:-]{3,120}", address):
-            raise KitError("Ese nombre o esa dirección no sirven.")
+            raise KitError(f"Ya existe {self.own}: hay un cuerpo empezado acá. No lo piso. Si lo preparaste recién, "
+                           "seguí con el paso 3. Si querés empezar de nuevo, primero cambiale el nombre a esa carpeta.")
+        label = answer(arguments.nombre, "Nombre corto para esta computadora, por ejemplo taller: ",
+                       r"[a-z][a-z0-9-]{0,30}", "Ese nombre no sirve: solo letras minúsculas sin tilde y números, sin espacios.")
+        if not arguments.direccion:
+            print("La primera computadora usa la dirección", mode["direccion"])
+            print("Direcciones de esta computadora:", ", ".join(addresses()) or "no encontré ninguna")
+        address = answer(arguments.direccion, "Escribí la que esté en la misma red que la primera: ",
+                         r"[A-Za-z0-9][A-Za-z0-9.-]{2,119}", "Esa dirección no sirve: tiene que ser como 192.0.2.5")
         being = mode["de"].rsplit(":", 1)[-1]
         profile = {"schema": "dm.operator.rebirth-target-profile/v1", "label": label,
                    "body_ref": f"cluster:{label}:{being}", "principal_id": f"{being}@{label}",
@@ -224,15 +259,20 @@ class Kit:
                 secret.unlink()
                 self.own.rmdir()
             raise
+        for old in ("activation.json", "rollout.json"):  # signed for an earlier preparation
+            (self.papers / old).unlink(missing_ok=True)
         self.publish(self.own / "preparacion/request.json")
         print("Paso 2 listo. Volvé con el pendrive a la primera computadora y hacé el paso 3 (firmar).")
 
-    def firmar(self, _arguments: argparse.Namespace) -> None:
+    def firmar(self, arguments: argparse.Namespace) -> None:
         """Back on the first computer: this drive and that host sign together."""
         settings = self.settings()
         mode = json.loads(self.paper("tramite.json").read_bytes())
         authority, request = self.paper("authority.json"), self.paper("request.json")
-        print("Se va a autorizar este cuerpo nuevo:", json.loads(request.read_bytes())["body"]["origin"]["body_ref"])
+        name = json.loads(request.read_bytes())["body"]["origin"]["body_ref"].split(":")
+        print(f"Se va a autorizar un cuerpo nuevo de {name[-1]} en la computadora «{name[1]}».")
+        if not arguments.si and input("¿Es el que preparaste recién en el paso 2? Escribí SI para seguir: ").strip().upper() not in {"SI", "SÍ"}:
+            raise KitError("No firmé nada.")
         theirs, password = self.own_holders()
         ours, host_password = self.host_holders(settings)
         intent, activation = self.fresh("intent.json"), self.fresh("activation.json")
@@ -265,7 +305,7 @@ class Kit:
         try:
             password = (self.own / "clave").read_bytes()
         except OSError as error:
-            raise KitError("En esta computadora no se hizo el paso 2.") from error
+            raise KitError("En esta computadora no se hizo el paso 2 (preparar).") from error
         self.step("activate-recovery" if mode["recuperacion"] else "activate",
                   "--base-runtime", self.paper("base-runtime.json"), "--preparation-dir", self.own / "preparacion",
                   "--request", self.paper("request.json"), "--activation", self.paper("activation.json"),
@@ -293,7 +333,8 @@ def main(argv: list[str] | None = None) -> int:
     new.add_argument("--nombre")
     new.add_argument("--direccion")
     new.add_argument("--puerto", type=int, default=22686)
-    commands.add_parser("firmar", parents=[common], help="paso 3, en la primera computadora")
+    sign = commands.add_parser("firmar", parents=[common], help="paso 3, en la primera computadora")
+    sign.add_argument("--si", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("activar", parents=[common], help="paso 4, en la computadora nueva")
     arguments = parser.parse_args(argv)
     os.umask(0o077)

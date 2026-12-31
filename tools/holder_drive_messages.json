@@ -23,7 +23,8 @@
     "done": "Listo: las dos llaves abren con tu contraseña. Ya podés sacar el pendrive.\nSin la contraseña el pendrive no sirve, y nadie más la sabe. Adentro hay una hoja: LEEME.txt",
     "cancelled": "Cancelado.",
     "refused": "No pude preparar las llaves ({0}). Avisale a tu daimon.",
-    "failed": "Falló un paso ({0}). El pendrive puede haber quedado a medio escribir; se puede empezar de nuevo."
+    "failed": "Falló un paso ({0}). El pendrive puede haber quedado a medio escribir; se puede empezar de nuevo.",
+    "untold": "Se cortó la conexión antes de avisar que terminó: contáselo a tu daimon. El pendrive está bien."
   },
   "en": {
     "root": "This program needs administrator rights: write the line with sudo in front.",
@@ -49,6 +50,7 @@
     "done": "Ready: both keys open with your password. The drive can be taken out.\nWithout the password the drive is of no use, and nobody else knows it. There is a sheet inside: LEEME.txt",
     "cancelled": "Cancelled.",
     "refused": "The keys could not be prepared ({0}). Tell your daimon.",
-    "failed": "A step failed ({0}). The drive may be half written; it is safe to start again."
+    "failed": "A step failed ({0}). The drive may be half written; it is safe to start again.",
+    "untold": "The connection was cut before the end was reported: tell your daimon. The drive is good."
   }
 }

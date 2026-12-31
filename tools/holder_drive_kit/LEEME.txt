@@ -18,6 +18,7 @@ Qué hace falta
 --------------
 Una computadora con Linux de 64 bits (Intel o AMD) y permisos de administrador.
 No se instala nada: los programas vienen en el pendrive y corren en memoria.
+Las computadoras del daimon tienen que estar en la misma red.
 
 Cómo abrir una terminal en el pendrive
 --------------------------------------
@@ -27,6 +28,12 @@ terminal, escribí   cd    (con un espacio al final), arrastrá el pendrive
 adentro y apretá Enter.
 
 Todas las líneas de esta hoja se escriben ahí, tal cual, y terminan con Enter.
+
+Las que empiezan con sudo pueden pedir la contraseña de la COMPUTADORA. Es otra:
+cuando haga falta la del pendrive, dice "Contraseña del pendrive".
+
+Para sacar el pendrive, cerrá esa terminal y expulsalo desde el explorador de
+archivos. Cada vez que lo enchufes hay que volver a abrir la terminal en él.
 
 Comprobar que las llaves andan (no cambia nada)
 -----------------------------------------------
@@ -46,8 +53,8 @@ en otra. Hacen falta dos computadoras:
 El pendrive va y viene entre las dos. Entre el paso 2 y el paso 4 no pueden
 pasar más de 24 horas; si pasan, hay que empezar de nuevo.
 
-Si un paso falla no avances: leé lo que dice. Repetirlo no hace daño.
-Los pasos 1 y 3 piden la contraseña del pendrive cuando la necesitan.
+Si un paso falla no avances: leé lo que dice. Si repetís un paso, repetí
+también los que siguen.
 
 Paso 1, en A:
     sudo bash llave.sh pedir
@@ -55,14 +62,16 @@ Paso 1, en A:
 Paso 2, en B:
     sudo bash llave.sh preparar
 
-    Pregunta un nombre corto para B, sin espacios (por ejemplo: taller), y su
-    dirección en la red que comparten las computadoras del daimon.
+    Pregunta un nombre corto para B, sin espacios (por ejemplo: taller).
+    Después muestra la dirección de A y las de B, y hay que escribir la de B
+    que esté en la misma red: casi siempre empieza con los mismos números.
     Las llaves propias del cuerpo nuevo quedan en B y no salen de ahí.
 
 Paso 3, en A:
     sudo bash llave.sh firmar
 
-    Muestra el nombre del cuerpo que va a autorizar. Fijate que sea el tuyo.
+    Muestra el nombre de la computadora que va a autorizar. Tiene que ser el que
+    escribiste en el paso 2. Si no, no sigas. Pide la contraseña del pendrive.
 
 Paso 4, en B:
     sudo bash llave.sh activar

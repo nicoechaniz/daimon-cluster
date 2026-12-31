@@ -22,6 +22,7 @@ import sys
 import syslog
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 RUN = Path("/run/holder-drive")
@@ -158,11 +159,13 @@ def wait(channel_in=None, channel_out=None, path=SOCKET):
     channel_in, channel_out = channel_in or sys.stdin.buffer, channel_out or sys.stdout.buffer
     path.parent.mkdir(mode=0o700, exist_ok=True)
     path.parent.chmod(0o700)
-    path.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX)
-    server.bind(str(path))
-    path.chmod(0o600)
+    fresh = path.with_name(path.name + ".new")
+    fresh.unlink(missing_ok=True)
+    server.bind(str(fresh))
+    fresh.chmod(0o600)
     server.listen(1)
+    fresh.replace(path)  # Seen only once it answers.
     selector = selectors.DefaultSelector()
     selector.register(server, selectors.EVENT_READ)
     selector.register(channel_in, selectors.EVENT_READ)
@@ -225,10 +228,10 @@ def write(kit, say, ask=input, secret=getpass.getpass):
         if ask(say.text("confirm", word)).strip() != word:
             raise Stop("cancelled")
         while True:
-            password = secret(say.text("password"))
+            password = unicodedata.normalize("NFC", secret(say.text("password")))
             if len(password.encode()) < MINIMUM_PASSWORD:
                 say("short", MINIMUM_PASSWORD)
-            elif password != secret(say.text("again")):
+            elif password != unicodedata.normalize("NFC", secret(say.text("again"))):
                 say("different")
             else:
                 break
@@ -273,8 +276,11 @@ def write(kit, say, ask=input, secret=getpass.getpass):
             run("umount", str(point))
         rows = [f"{role}/{file}:{got[f'llaves/{role}/{file}']}" for role in ("root", "recovery")
                 for file in ("descriptor.json", "holder.json")]
-        offer.ask(op="done", digest=hashlib.sha256("\n".join(rows).encode()).hexdigest())
         say("done")
+        try:
+            offer.ask(op="done", digest=hashlib.sha256("\n".join(rows).encode()).hexdigest())
+        except (Stop, OSError):
+            say("untold")
     finally:
         RULE.unlink(missing_ok=True)
         subprocess.run(["udevadm", "control", "--reload"], capture_output=True, check=False)

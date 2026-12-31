@@ -48,6 +48,7 @@ _MATRIX_CONTRACT_COMPATIBLE_COMMITS = frozenset((
     "8f517022849b07ce55ceec0f5274265fd9256c04",
     "8cdf682cc026443455d803a19ca544f0b4197ed5",
     "b3539add9615eddedd2b3a2b5d9fb08973fc0da0",
+    "867f543e26e60fbfadc044f8e4bf2aaa05e45886",
 ))
 MATRIX_ROOT_SCHEMA = "dm.cluster-matrix-root/v1"
 MATRIX_SNAPSHOT_SCHEMA = "dm.cluster-matrix-snapshot/v1"

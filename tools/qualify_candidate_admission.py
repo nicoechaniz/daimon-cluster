@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-ADMISSION_MATRIX_COMMIT = 'b3539add9615eddedd2b3a2b5d9fb08973fc0da0'
+ADMISSION_MATRIX_COMMIT = '867f543e26e60fbfadc044f8e4bf2aaa05e45886'
 SOURCE_VISIBILITY_COMMIT = '445ae4d1200dada8951a5d2024c0df2aca2e7dda'
 SOURCE_VISIBILITY_TEST = 'tests/test_onboarding_source.py::test_source_migrates_legacy_signed_catalogs_before_ordinary_views'
 TESTS = {'tests/test_onboarding_group_admission.py', 'tests/test_onboarding_group_authorities.py',

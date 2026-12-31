@@ -15,6 +15,10 @@ renewal command either. This entry point starts either body through the public
 * a visibility installation signed over the replaced bundle is re-attested by
   the body's own key for the renewed bundle (``renewal_visibility``), because
   the signed start verifies the installation against the exact bundle digest;
+* the renewal re-signs the host status and curator capabilities too, so the
+  copies clusterd authenticates with outside the portable root are reinstalled
+  from the renewed runtime (``sync_host_clients``); a stale status copy makes
+  the started runtime reject the readiness call and the body restart forever;
 * while it serves, a :class:`profile_renewal.Monitor` asks for the ordinary
   admission-coordinated graceful shutdown when profiles enter their renewal
   window, and the process exits with ``RENEWAL_RESTART_EXIT`` so the service
@@ -40,6 +44,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -48,7 +53,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
-from . import profile_renewal
+from . import authority_update, profile_renewal
 
 SCHEMA = 'cluster-native-profile-renewal/v1'
 RENEWAL_RESTART_EXIT = 75
@@ -367,7 +372,69 @@ def reconcile_visibility(source: dict[str, Any], *, run: Callable[..., Any] = su
     return result
 
 
-def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]]) -> dict[str, Any] | None:
+HOST_CLIENTS = (('status', 'matrix_client_root'), ('curator', 'matrix_curator_client_root'))
+
+
+def sync_host_clients(state_dir: Path, embodiment_id: str, runtime_root: Path) -> dict[str, Any]:
+    """Reinstall clusterd's host-local Matrix clients from the runtime they belong to.
+
+    Rebirth installs ``<runtime>/host-clients/{status,curator}`` outside the
+    portable root (``matrix-clients``, ``matrix-curator-clients``). A renewal
+    re-signs those capabilities inside the runtime only, so the installed copies
+    must follow. A copy is replaced only by one whose capability is active in the
+    runtime bundle; a missing source or never-installed target is left alone.
+    Running at every start also repairs a body renewed by an earlier release.
+    """
+    from . import matrix_host
+    from .rebirth import _directory_manifest, _install_directory
+
+    runtime_root = Path(runtime_root)
+    with (runtime_root / 'runtime.json').open('rb') as stream:
+        raw = stream.read(profile_renewal.MAX_BUNDLE + 1)
+    if len(raw) > profile_renewal.MAX_BUNDLE:
+        raise ValueError('host_clients_bundle_too_large')
+    bundle = json.loads(raw)
+    active = {row['descriptor'].get('capability_id') for row in bundle.get('capabilities', [])
+              if isinstance(row, dict) and isinstance(row.get('descriptor'), dict)
+              and row['descriptor'].get('status') == 'active'}
+    replaced = []
+    for name, root_of in HOST_CLIENTS:
+        source = runtime_root / 'host-clients' / name
+        target = getattr(matrix_host, root_of)(state_dir, embodiment_id)
+        if not source.is_dir() or not target.is_dir():
+            continue
+        if _directory_manifest(source) == _directory_manifest(target):
+            continue
+        with (source / 'client.json').open('rb') as stream:
+            client = json.loads(stream.read(64 * 1024))
+        if client.get('capability', {}).get('capability_id') not in active:
+            raise ValueError('host_client_not_active')
+        aside = target.with_name(f'.{target.name}.replaced-{os.urandom(6).hex()}')
+        os.rename(target, aside)
+        try:
+            _install_directory(source, target)
+        except BaseException:
+            if not target.exists():
+                os.rename(aside, target)
+            raise
+        shutil.rmtree(aside)
+        replaced.append(name)
+    return {'state': 'reinstalled' if replaced else 'current', 'replaced': replaced}
+
+
+def _sync_host_clients(state_dir: Path, embodiment_id: str, runtime_root: Path) -> dict[str, Any]:
+    try:
+        result = sync_host_clients(state_dir, embodiment_id, runtime_root)
+    except Exception as error:
+        code = str(error) if str(error).replace('_', '').isalnum() else type(error).__name__
+        result = {'state': 'failed', 'error': code[:120]}
+    if result['state'] != 'current':
+        log({'host_clients': result})
+    return result
+
+
+def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]],
+              embodiment_id: str | None = None) -> dict[str, Any] | None:
     try:
         source = resolve_source()
         state = state_path(state_dir, source['runtime_root'])
@@ -375,30 +442,40 @@ def _prestart(state_dir: Path, resolve_source: Callable[[], dict[str, Any]]) -> 
         code = str(error) if isinstance(error, RenewalSourceError) else type(error).__name__
         log({'state': 'unobservable', 'error': code})
         return None
+    # First what the being says about its bodies: a retired body renews nothing.
+    authority = authority_update.settle(source)
+    if authority == 'retired':
+        return {'runtime_root': source['runtime_root'], 'state': state, 'source': source,
+                'authority': authority}
+    if authority == 'applied':
+        reconcile_visibility(source)
     if not sdk_supported(source):
         log({'state': 'unsupported'})
         return None
     outcome = profile_renewal.maintain(source['runtime_root'], password_reader(source), state,
                                        renew=sdk_renewal(source))
     visibility = reconcile_visibility(source)
+    if embodiment_id is not None:
+        _sync_host_clients(state_dir, embodiment_id, source['runtime_root'])
     # Visible schedule: the monitor restarts the body for renewal at next_due_ms.
     log({'state': 'monitoring', 'start_outcome': outcome.get('state'),
          'visibility': visibility['state'],
          **{key: outcome[key] for key in ('earliest_not_after_ms', 'next_due_ms')
             if type(outcome.get(key)) is int}})
-    return {'runtime_root': source['runtime_root'], 'state': state}
+    return {'runtime_root': source['runtime_root'], 'state': state, 'source': source,
+            'authority': authority}
 
 
 def prestart(state_dir: Path, embodiment_id: str, profile: Path) -> dict[str, Any] | None:
     """Renew a native body's due profiles before admission. Never raises."""
-    return _prestart(state_dir, lambda: resolve(state_dir, embodiment_id, profile))
+    return _prestart(state_dir, lambda: resolve(state_dir, embodiment_id, profile), embodiment_id)
 
 
 def prestart_host(state_dir: Path, embodiment_id: str, sdk_profile: Path, password_fd: int,
                   visibility: Path | None = None) -> dict[str, Any] | None:
     """Renew a matrix-host body's due profiles before admission. Never raises."""
     return _prestart(state_dir, lambda: resolve_host(state_dir, embodiment_id, sdk_profile,
-                                                     password_fd, visibility))
+                                                     password_fd, visibility), embodiment_id)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -441,6 +518,20 @@ def main(argv: list[str] | None = None) -> int:
         options['admission_client_config'] = args.admission_client_config
     if args.recover_native_start is not None:
         options['recover_native_start'] = args.recover_native_start
+    if context is not None and context.get('authority') == 'retired':
+        os.close(args.password_fd)
+        return authority_update.finish_retirement(args.state_dir, args.embodiment_id,
+                                                  context['runtime_root'], args.admission_client_config)
+    process: Any = None
+    authority_changed = threading.Event()
+
+    def changed() -> None:
+        authority_changed.set()
+        rebirth_host.request_rebirth_host_shutdown(process)
+
+    # Taken before the runtime can receive anything; started once it can be stopped.
+    watch = (authority_update.Watch(context['runtime_root'], changed)
+             if context is not None and context.get('authority', 'unsupported') != 'unsupported' else None)
     try:
         process, result = rebirth_host.launch_rebirth_host(
             args.state_dir, args.embodiment_id, args.password_fd, **options)
@@ -463,12 +554,22 @@ def main(argv: list[str] | None = None) -> int:
                    if context is not None else None)
         if monitor is not None:
             monitor.start()
+        if watch is not None:
+            watch.start()
         try:
             return_code = process.wait()
             rebirth_host.wait_rebirth_host_shutdown(process)
         finally:
             if monitor is not None:
                 monitor.stop()
+            if watch is not None:
+                watch.stop()
+        if authority_changed.is_set() and context is not None:
+            if authority_update.status(context['source']) == 'retired':
+                return authority_update.finish_retirement(
+                    args.state_dir, args.embodiment_id, context['runtime_root'], args.admission_client_config)
+            log({'state': 'restart-for-authority-update'})
+            return RENEWAL_RESTART_EXIT
         if renewal_due.is_set():
             # Graceful stop for renewal: the next start renews before admission.
             log({'state': 'restart-for-renewal', 'child_returncode':

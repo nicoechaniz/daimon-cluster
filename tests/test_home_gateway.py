@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import re
 import json
 import threading
 import urllib.error
@@ -12,7 +13,7 @@ import pytest
 
 from clusterctl.homes.policy import Actor
 from clusterctl.homes.registry import Registry, version_digest
-from clusterctl.homes.service import Application, handler, return_target, auth_controls, key_page
+from clusterctl.homes.service import WORK_SANDBOX, Application, handler, return_target, auth_controls, key_page
 from clusterctl.homes.sessions import Sessions
 
 
@@ -179,6 +180,60 @@ def test_current_and_historical_audiences_both_required(tmp_path):
     state["entries"][0]["visibility"] = "human"
     # Local changes alone cannot open or retain the old serving projection.
     assert not app.selected("one", "a" * 32, "current", authority.actor("human-one"))
+
+
+def test_holodeck_review_proof_requires_current_service_and_retained_ownership(tmp_path):
+    from types import SimpleNamespace
+    authority = Authority()
+    author = 'dm:being:v1:' + 'a' * 43
+    outsider = 'dm:being:v1:' + 'b' * 43
+    for ref in (author, outsider):
+        authority.people[ref] = Actor(ref, 'being', 'v1', ref)
+
+    def backend(entry):
+        return SimpleNamespace(state=lambda: {'schema': 1, 'entries': [entry]})
+
+    previous = selected('a' * 32, 'human', revision='2' * 64)
+    current = selected('a' * 32, 'human', versions=[previous])
+    other = selected('b' * 32, 'public')
+    homes = {
+        'one': {'owner_being_ref': 'owner-one', 'owner_revision': 'v1',
+                'owner_token_file': key(tmp_path, 'owner', 'one-key')},
+        'two': {'owner_being_ref': author, 'owner_revision': 'v1',
+                'owner_token_file': key(tmp_path, 'author', 'two-key')},
+    }
+    app = Application({'homes': homes}, authority, Sessions(tmp_path / 'state'),
+                      backends={'one': backend(other), 'two': backend(current)})
+    app.owner('one', 'one-key', 'sync', {})
+    app.owner('two', 'two-key', 'sync', {})
+    admitted = {author, outsider}
+    wanted_key = 's-' + 'a' * 24
+    app.service_deployments = SimpleNamespace(
+        access=lambda app, home, actor, key, *, service:
+        home == 'one' and key == wanted_key and service == 'holodeck' and actor.ref in admitted)
+    payload = {'actor_ref': author, 'service_key': wanted_key,
+               'resource': previous['artifact_ref'], 'version': previous['version_ref']}
+
+    def proof(**changes):
+        supplied = {**payload, **changes}
+        reply = app.owner('one', 'one-key', 'check-holodeck-review-ownership', supplied)
+        assert reply == {'schema': 'dm.holodeck-review-ownership/v1', **supplied, 'owned': reply['owned']}
+        return reply['owned']
+
+    assert proof()
+    assert proof(version=current['version_ref'])
+    assert not proof(actor_ref=outsider)
+    assert not proof(resource=other['artifact_ref'], version=other['version_ref'])
+    assert not proof(service_key='s-' + 'b' * 24)
+    admitted.remove(author)
+    assert not proof()
+    admitted.add(author)
+    current['versions'] = []
+    app.owner('two', 'two-key', 'sync', {})
+    assert not proof()
+    assert proof(version=current['version_ref'])
+    with pytest.raises(ValueError):
+        app.owner('one', 'two-key', 'check-holodeck-review-ownership', payload)
 
 
 def test_historical_grant_cannot_be_rewritten_by_local_publisher(tmp_path):
@@ -380,8 +435,8 @@ def test_http_catalog_files_ranges_and_revocation_use_same_authority(tmp_path):
             assert b"Selected files" in get(view)[1]
             code, body, _ = get(view + "?display=work")
             assert code == 200 and b'class="work-view"' in body
-            assert b'sandbox="allow-scripts"' in body
-            assert b"https://content.example/r/" in body
+            assert ('sandbox="' + WORK_SANDBOX + '"').encode() in body
+            assert re.search(rb'src="https://w-[a-f0-9]{16}\.content\.example/r/', body)
             assert b"Selected files" not in body and b"Versions available" not in body
             assert b"/work-view.js" in body
             assert b"/work-live-review.js" in body
@@ -410,7 +465,8 @@ def test_http_catalog_files_ranges_and_revocation_use_same_authority(tmp_path):
             assert descriptor['schema'] == 'dm.home-review-source/v1'
             assert descriptor['version'] == entries[3]['version_ref']
             assert descriptor['frame']['sandbox'] == 'allow-scripts'
-            assert descriptor['frame']['src'].startswith('https://content.example/r/')
+            assert re.match(r'https://w-[a-f0-9]{16}\.content\.example/r/', descriptor['frame']['src'])
+            assert descriptor['content_origin'] == descriptor['frame']['src'].split('/r/')[0]
             assert descriptor['adapter_handshake'] == 'required'
             assert 'recipients' not in descriptor and 'title' not in descriptor
             scope = {'actor_ref': 'human-two', 'resource': 'd' * 32, 'version': entries[3]['version_ref']}

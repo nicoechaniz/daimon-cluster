@@ -17,7 +17,7 @@ daimon-home-service --publisher /path/to/installed/home.py \
   --binding /path/to/own/binding.json --request /path/to/own/deployment.json
 ```
 
-This is one finite foreground command (300 seconds maximum network budget), not
+This is one finite foreground command (480 seconds maximum network budget), not
 a scheduler or another login. It calls the authenticated owner adapter, uses the
 existing publisher's `link --app` implementation and sync, then finalizes the exact
 Registry resource/version. A complete result identifies code digest, URL and App
@@ -69,8 +69,10 @@ an absolute local HTTP `path` and exact response-body `sha256`, and `files`:
 `[{"path":"main.js","sha256":"..."}, ...]`. The inventory lists every file
 except `service.json`. Its canonical stored bytes and complete inventory are
 verified with the existing receiving release verifier. The archive SHA covers
-the original archive. Archive limits are 32 MiB, 128 MiB unpacked, 4096 files and
-32 MiB per file. Entry/file paths use ASCII letters/digits/underscore/dot/slash/
+the original archive. Default limits are 32 MiB archive, 128 MiB unpacked, 4096
+files and 32 MiB per file; the operator can select larger archive/unpacked/file
+limits for one service in its receiver capability (see *Per-service package
+limits*). A package or owner request never selects its own limit. Entry/file paths use ASCII letters/digits/underscore/dot/slash/
 hyphen with no empty, dot or parent components. Use JSON health bodies without
 timestamps or other variable bytes.
 
@@ -122,7 +124,7 @@ and existing Caddy writer configuration. Its stdin accepts only the declaration'
 digest, not paths, commands or route text. The existing scoped operator transport
 owns privilege; the Home owner credential alone acquires none. The route helper
 has a 180-second hard deadline and its calling transport has 185 seconds. The
-overall owner command also has a hard 300-second alarm, including local locks.
+overall owner command also has a hard 480-second alarm, including local locks.
 
 The receiving config is independently protected at that destination. Its exact
 canonical digest is the capability reference; a different owner, profile or host
@@ -151,6 +153,9 @@ cpu_percent: 1..200
 tasks: 8..256
 state_bytes: 1MiB..16GiB
 quota_probe: fixed operator-owned argv for the existing storage quota observer
+archive_bytes: optional, 1 MiB..256 MiB (default 32 MiB)
+unpacked_bytes: optional, 1 MiB..256 MiB (default 128 MiB)
+file_bytes: optional, 1 MiB..96 MiB and <= unpacked_bytes (default 32 MiB)
 ```
 
 The quota observer must report exactly
@@ -175,6 +180,22 @@ The existing finite Caddy CAS/reload journal is reused, with no whole-gateway
 replacement. Changing a route capability requires explicit owning reconciliation;
 it does not silently overwrite an existing block.
 
+Every generated slot block also answers the exact prefix without its trailing
+slash (`/<name>`) with a `308` redirect to `/<name>/`, preserving the query
+string (`/<name>?a=1` -> `/<name>/?a=1`). The redirect lives inside the same
+`# BEGIN/END home-service:s-<key>` block, before forward-auth, and matches only
+that exact path; it reveals nothing beyond the public prefix. Its target uses an
+explicit `*` matcher (`redir * /<name>/ 308`) because Caddy would otherwise read
+a leading-slash argument as a path matcher.
+
+Blocks written before this redirect existed are upgraded by the owning
+reconciliation: when the existing marked block equals **exactly** the current
+rendering minus the redirect, the writer replaces that block in place through
+the same CAS/validate/reload journal (re-run the slot's route operation, e.g.
+`service_routes --config <route declaration>` with its capability call, or a
+redeploy). Any other difference in the block still refuses with
+`service_concurrent_route_preserved`; other blocks are never touched.
+
 The code directory is deliberately separate from private receipts: the service
 UID must be able to traverse and read its code without reading control state.
 Use actual paths outside the systemd protected Home/tmp surfaces; retain the
@@ -189,19 +210,106 @@ memory/CPU/tasks/restarts and rate-limited journal output. Node readiness requir
 the actual manager PID/entry, generated unit bytes, PID-owned loopback listener
 and exact health body. An unrelated occupied port is preserved before selection.
 The receiving invocation has a 95-second hard deadline including lock acquisition;
-the gateway transport has a 100-second deadline.
+the gateway transport has a 100-second deadline. A receiver whose selected
+`archive_bytes` exceeds 32 MiB adds one second per started 4 MiB above it to
+both (2 s at 40 MiB, 56 s at 256 MiB) for the package transfer.
 
 The gateway's new `/service-access/s-<key>` is a **read-only forward-auth**
 decision under existing browser identity. It checks current capability, exact
-committed own App version and current audience on every request. Missing, foreign
-or revoked identity is denied for a personal audience. Unsafe browser methods
-require the exact Home Origin. Signed-out document navigation returns through existing shared SSO to only the
-capability's local path; unauthenticated API access returns401. It mints no
-identity or session. Node receives no
+committed own App version and current audience on every request. The audience
+is evaluated before identity is required: when the current committed App
+audience is `{"visibility": "public"}`, anonymous visitors are served
+(signed-out document navigation, API and WebSocket upgrade all return 204) under
+the same current-capability, exact-version and pending-deployment checks; a
+pending newer deployment closes access until it is finalized. While a public
+slot cannot be verified (pending deployment, a registry/backend publication
+projection race during a sync, an unreachable Home backend, or a journal/store
+error) the gateway answers `503` with `Retry-After: 2`, never `401` or a
+sign-in redirect: signing in could not help, and a GLB/texture loader must not
+be told to authenticate. One immediate re-check absorbs a single racing
+observation first. Non-public audiences keep their 401/302/403 answers. Missing, foreign
+or revoked identity is denied for a personal (paired-human, individual or Tribe)
+audience. Unsafe browser methods require the exact Home Origin for every
+audience. For a non-public audience, signed-out document navigation returns
+through existing shared SSO to only the capability's local path, and
+unauthenticated API or WebSocket access returns 401. It mints no
+identity or session, for public or personal audiences. Node receives no
 owner Authorization token or caller-supplied actor headers. Authentication is
 enforced by the route rather than a package's assertion that it handles login.
 Direct private listener access must remain restricted to the selected edge.
 The route forces private/no-store responses independently of package cache headers.
+
+**Public decision cache bound.** A browser loading a public App (a 3D scene,
+for example) sends hundreds of parallel asset requests, each with its own
+forward-auth check, and every uncached check asks the Home backend
+(0.2-0.5 s). The gateway therefore reuses a *positive* anonymous decision for a
+public slot for at most `ACCESS_CACHE_SECONDS` (5 s), in process, one entry per
+slot (at most `MAX_GRANTS` entries). The slot's newest journaled operation is
+re-read on every request, so the audience of a new (pending) deployment counts
+immediately, inside the bound. The
+cached entry also serves signed-in visitors: an anonymous allow means both the
+journaled and the live App audience are public. Owner revocation, a capability
+or audience change, or an unpublished/replaced App version take effect within
+the 5 s bound. Denials, `503` answers and non-public (human, individual,
+tribe) audiences are never cached and are checked on every request.
+Concurrent misses for a slot share one backend lookup (singleflight); its
+waiters receive the same answer, or `503` after 15 s
+(`ACCESS_FLIGHT_WAIT_SECONDS`). A restart empties the cache.
+
+## Per-service package limits
+
+Limits belong to the operator's receiver capability, not to the package
+contract or the owner's request. The three optional receiver fields
+`archive_bytes`, `unpacked_bytes` and `file_bytes` select one service's
+intake bounds; absent fields keep the defaults above, so a receiver without them
+keeps its exact canonical bytes and capability digest. Hard ceilings are 256 MiB
+archive, 256 MiB unpacked and 96 MiB per file (`file_bytes` may not exceed
+`unpacked_bytes`). The 4096-file bound is shared by every service.
+
+Every enforcing step reads the same selected receiver:
+
+- the gateway fetch of the committed package from the own Home broker stops at
+  `archive_bytes`+1 bytes and verifies digest, members and inventory against the
+  selected limits before dispatch;
+- the gateway passes only that grant's `archive_bytes` to its fixed command as
+  `DM_HOME_SERVICE_ARCHIVE_BYTES`; `service_socket` bounds its relay by it
+  (never below the historic 64 MiB relay floor, never above the ceiling);
+- the receiving executor (`service_runtime`, also behind `service_remote`)
+  reads its own protected receiver config and enforces the same limits on the
+  envelope, archive, each member, the unpacked total and the installed tree.
+
+The capability digest binds both copies, so the gateway grant and the receiving
+`receiver.json` must carry identical limit fields. The Home publisher stores
+and serves own artifacts without a size cap of its own, so a package published
+with `home.py publish` needs no publisher change.
+
+Packages are streamed, never held whole. The gateway spools the fetched archive
+to a private file under its deployment `state` directory and writes the
+canonical envelope with base64 produced chunk by chunk. The executor parses the
+canonical envelope's small fields, decodes the package string chunk by chunk
+into a private 0600 spool under its `root`, verifies it, copies each member
+with a second digest check and removes the spool on every exit. Measured for a
+255.5 MiB / 702-file archive with one 90 MiB member: about 31 MiB peak RSS for
+the gateway step, about 31 MiB for the executor and about 28 MiB for the socket
+relay; gateway plus executor completed under a single `MemoryMax=96M` cgroup
+(page cache is reclaimable). Existing `MemoryMax=384M` executor units need no
+memory change. Receipts carry the full inventory and are bounded at 2 MiB, so a
+package with several hundred files no longer exceeds the old 64 KiB write bound.
+
+Raise the receiving executor unit's `RuntimeMaxSec` (and any socket worker
+limit) to at least the extended deadline plus 15 seconds, e.g. 175 seconds for
+a 256 MiB receiver, and size the receiving code filesystem for three releases
+plus one spool. Selecting or changing limits on an already deployed receiver
+changes its capability digest: completed records remain valid for access (the
+gateway accepts a grant that differs only by these limit fields), but the next
+deployment must use a new request ID; the exact running code is not restarted
+when it is merely reattested.
+
+Retiring an ad-hoc limit fork (e.g. Holodeck's 40 MiB build): set
+`"archive_bytes": 41943040` in both its gateway grant receiver and its receiving
+`receiver.json`, point its executor unit and socket client at the merged
+revision, keep its existing `--receipt-limit` and `receipt_limits` selection,
+and verify one reattestation request before removing the fork.
 
 ## Continuation, rollback and bounded retention
 
@@ -216,19 +324,50 @@ tool does not invent success or automatically restore application data.
 Runtime-ready alone is not publication completion. The owner command publishes
 the ordinary own App link, then finalizes exact resource/version/URL/audience.
 An interrupted link/sync uses the existing publisher's exact idempotent retry.
-Until finalization the new route remains closed. A newer pending deployment
-also closes access rather than serving code under stale audience metadata.
+Until its finalization a first deployment remains closed. While a newer
+deployment is pending or uncertain, the last finalized publication keeps
+serving, only to those whom **both** audiences allow (the finalized one and the
+pending one). Neither release's code reaches anyone the finalized audience did
+not already admit, and a narrower pending audience applies at once.
+
+A definitive refusal closes its request. When the receiver answers `refused` to
+the only dispatch a request ever had, or the package could not be fetched and
+verified before any dispatch, nothing changed: the journal keeps the request as
+`compensated` with its reason, the owner receives `{"state":"refused","error":…}`,
+and the slot accepts the next request. Repeating the refused request returns the
+same retained reason; correct the cause and send a **new** request ID. A refusal
+that follows an uncertain dispatch proves nothing about that dispatch, so the
+request stays open: retry the **same** request. While one is open, any other
+request for that service answers `{"state":"blocked","error":"service_pending_operation"}`
+and names the pending request and its last error.
+
+Requests refused before this rule existed may still be open. Retrying the same
+request, once its cause is fixed, observes the receiver and applies it.
 No family invitation or live microphone/model is needed for technical checks.
 
 For compatible rollback, select a retained previous package with a **new** request
 ID and `previous` equal to the actual current code digest. State schema and data
 directory remain unchanged. Unknown unit/route replacement is preserved. Keep
-current, predecessor and one candidate release (at most 384 MiB code); verified
+current, predecessor and one candidate release (at most three times the
+selected `unpacked_bytes`: 384 MiB by default, 768 MiB at the ceiling), plus one
+transient archive spool of at most `archive_bytes` in the receiving `root`
+and one in the gateway deployment `state` directory while a transfer runs; verified
 older code is pruned on later selection. Pending dispatches prevent pruning.
-Receiving receipts stop at 128 (at most 2 MiB per receipt); central journal stops
-at 128 operations. At the limit the owner gets a retained failure and Homes must
-use the owning retention path before new work; do not reset history or operation
-identities. Ordinary own Home publication history keeps its existing policy.
+Receiving receipts default to 128 (at most 2 MiB per receipt). For one
+existing target the operator can pair an executor `--receipt-limit` with
+the same value under the gateway's `receipt_limits`, keyed by the normal
+Home/owner/service target key. Both bounds allow up to 512. The override
+is outside the grant and receiver descriptors, so package identity and
+request receipts remain valid. Select the executor first. The gateway
+retains its aggregate 4,096-operation ceiling across 32 grants, with
+admission and counting in one write transaction. The per-target receiving
+receipt bound at 512 is 1 GiB at the 2 MiB maximum per receipt. Exact retries
+still read their original records after capacity is reached. Restore the
+gateway code and configuration together if withdrawing an override. An older
+valid limit below the retained count still preserves exact lookups and
+blocks new admissions for that target. Retain operation identities and
+their receipts when planning lifecycle retention. Ordinary own Home
+publication history keeps its existing policy.
 
 ## First receiving cases and remaining acceptance
 
@@ -273,8 +412,9 @@ acquire privilege through `sudo`; successful operator-shell execution is not a
 receiving transport test. For a local privileged worker, use the fixed systemd
 `Accept=yes` Unix socket transport and `clusterctl.homes.service_socket --socket
 /run/daimon-home-services/SELECTED.sock`. The protected socket/service unit fixes
-the entire executor argv and config; the client supplies only the existing
-bounded JSON envelope, half-closes stdin, and reads at most16KiB. Root owns the
+the entire executor argv and config; the client relays only the existing
+bounded JSON envelope in 1 MiB chunks (bounded by the gateway-selected grant's
+archive limit), half-closes stdin, and reads at most16KiB. Root owns the
 socket and nonwritable parent directories; grant socket group access only to the
 existing gateway user. Preserve worker deadlines/resource bounds and its exact
 runtime/route capability. Do not accept commands, paths or service selection on

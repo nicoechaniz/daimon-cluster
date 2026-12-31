@@ -204,8 +204,8 @@ def test_typed_request_failures_are_closed(setup, field):
 class ManagerFixture(Runtime):
     """Simulates ONLY systemd; real package writes, CAS and recovery run unchanged."""
 
-    def __init__(self, config):
-        super().__init__(config)
+    def __init__(self, config, **options):
+        super().__init__(config, **options)
         self.restarts, self.loaded, self.fail_after_restart = 0, False, False
 
     def preflight(self):
@@ -231,6 +231,9 @@ class ManagerFixture(Runtime):
 
 def envelope(c, value, raw=None, action="apply"):
     import base64
+
+    if isinstance(raw, (str, Path)):
+        raw = Path(raw).read_bytes()  # The gateway now passes its private spool.
 
     return dict(
         schema="dm.home-service-executor/v1",
@@ -269,6 +272,56 @@ def test_receiving_apply_recovery_and_compatible_rollback(setup):
     assert "NoNewPrivileges=true" in worker.unit_path.read_text()
     assert "ReadWritePaths=" + c["data"] in worker.unit_path.read_text()
 
+
+
+def test_selected_receiver_capacity_preserves_and_extends_receipts(setup):
+    c, _, _, raw, _, _, value = setup
+    old = ManagerFixture(c)
+    assert old.run(envelope(c, value, raw))["state"] == "ready"
+    original = old.root / ("operation-" + value["request_id"] + ".json")
+    receipt = original.read_bytes()
+    for number in range(127):
+        (old.root / f"operation-historical-{number}.json").write_bytes(receipt)
+    next_value = dict(value, request_id="successor", previous=sha(raw))
+    with pytest.raises(ValueError, match="service_receipt_capacity"):
+        old.run(envelope(c, next_value, raw))
+    assert old.run(envelope(c, value, raw))["state"] == "ready"
+    new = ManagerFixture(c, receipt_limit=256)
+    assert new.run(envelope(c, next_value, raw))["state"] == "ready"
+    assert original.read_bytes() == receipt
+    for number in range(127, 254):
+        (old.root / f"operation-historical-{number}.json").write_bytes(receipt)
+    assert len(list(old.root.glob("operation-*.json"))) == 256
+    retry = envelope(c, dict(next_value, request_id="too-many"), raw)
+    before_limit = {path.name: path.read_bytes() for path in old.root.glob("operation-*.json")}
+    with pytest.raises(ValueError, match="service_receipt_capacity"):
+        new.run(retry)
+    assert {path.name: path.read_bytes() for path in old.root.glob("operation-*.json")} == before_limit
+    assert new.run(envelope(c, next_value, raw))["state"] == "ready"
+    assert new.restarts == 1
+
+    larger = ManagerFixture(c, receipt_limit=512)
+    selected = larger.run(retry)
+    assert selected["state"] == "ready"
+    assert selected["digest"] == sha(raw)
+    assert larger.run(retry) == selected
+    assert larger.restarts == 1
+    after_limit = {path.name: path.read_bytes() for path in old.root.glob("operation-*.json")}
+    assert after_limit.keys() - before_limit.keys() == {"operation-too-many.json"}
+    assert all(after_limit[name] == data for name, data in before_limit.items())
+    assert new.run(retry) == selected
+    with pytest.raises(ValueError, match="service_receipt_capacity"):
+        new.run(envelope(c, dict(next_value, request_id="at-lower-limit"), raw))
+
+
+def test_gateway_receipt_override_selects_an_existing_target_without_rekeying(setup):
+    _, _, conf, _, _, _, _ = setup
+    target = key(conf['grants'][0]['receiver'])
+    selected = dict(conf, receipt_limits={target: 512})
+    assert configuration(selected)['grants'] == configuration(conf)['grants']
+    for invalid in ({'other': 512}, {target: 513}, {target: True}):
+        with pytest.raises(ValueError, match='invalid_service_receipt_limits'):
+            configuration(dict(conf, receipt_limits=invalid))
 
 def test_wrong_owner_predecessor_or_current_unit_never_restarts(setup):
     c, _, _, raw, _, _, value = setup
@@ -444,6 +497,7 @@ def test_actual_owner_auth_registry_finalize_and_http_audience(
                 return code
 
         assert status() == 401
+        assert status(**{"Upgrade": "websocket", "Connection": "Upgrade"}) == 401
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
@@ -471,8 +525,351 @@ def test_actual_owner_auth_registry_finalize_and_http_audience(
             )
             == 204
         )
+        # A non-public slot keeps its sign-in/deny answers on a transient
+        # publication miss: 503 is reserved for public audiences.
+        app.publication = lambda home, **k: {"schema": 1, "entries": []}
+        try:
+            assert status() == 401 and status("human-one") == 403
+        finally:
+            del app.publication
         app.service_deployments.config["grants"].clear()
         assert status("human-one") == 403
+
+
+def test_public_audience_serves_anonymous_until_pending_deployment(setup, tmp_path, monkeypatch):
+    import urllib.request
+    import urllib.error
+
+    c, _, conf, raw, _, artifact, value = setup
+    value = dict(value, audience={"visibility": "public", "recipients": [], "tribes": []})
+    app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    # Every lookup here is uncached; the bounded cache has its own tests below.
+    app.service_deployments.access_cache_seconds = 0
+    worker = ManagerFixture(c)
+    monkeypatch.setattr(
+        app.service_deployments,
+        "execute",
+        lambda g, v, raw=None: worker.run(
+            envelope(c, v, raw, "apply" if raw else "observe")
+        ),
+    )
+    monkeypatch.setattr(app.service_deployments, "route", lambda *a, **k: {"state": "complete"})
+    result = app.owner("one", "own-test-token", "service-deploy", value)
+    assert result["state"] == "publication-required"
+    entry = dict(
+        artifact_ref="b" * 32,
+        kind="link",
+        url=result["url"],
+        application={"schema": "dm.application/v1", "mode": "shared"},
+        title="Workshop",
+        summary="Own workshop",
+        **value["audience"],
+    )
+    entry["version_ref"] = version_digest(entry)
+    broker.state_value["entries"].append(entry)
+    app.owner("one", "own-test-token", "sync", {})
+    finalize = {"request": value, "resource": entry["artifact_ref"], "version": entry["version_ref"]}
+    assert app.owner("one", "own-test-token", "service-finalize", finalize)["state"] == "complete"
+    with serving(handler(app)) as url:
+
+        def access(actor=None, **headers):
+            req = urllib.request.Request(
+                url + "/service-access/s-" + key(c),
+                headers={"Host": "one.example", "X-Forwarded-Uri": "/workshop/", **headers},
+            )
+            if actor:
+                token = app.sessions.issue(
+                    home="one", subject=app.authority.actor(actor), origin="https://one.example")
+                req.add_header("Cookie", "__Host-home=" + token)
+
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    return None
+
+            try:
+                with urllib.request.build_opener(NoRedirect).open(req, timeout=3) as response:
+                    return response.status, response.headers.get_all("Set-Cookie") or []
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, e.headers.get_all("Set-Cookie") or []
+
+        document = {"Sec-Fetch-Dest": "document", "Accept": "text/html"}
+        api = {"Accept": "application/json", "X-Forwarded-Uri": "/workshop/api/state"}
+        websocket = {"Upgrade": "websocket", "Connection": "Upgrade", "X-Forwarded-Uri": "/workshop/ws"}
+        # Anonymous visitors are served; no identity or session is minted.
+        for headers in (document, api, websocket):
+            assert access(**headers) == (204, [])
+        assert access(**{"X-Forwarded-Method": "POST", "Origin": "https://other.example"})[0] in (403, 404)
+        assert access(**{"X-Forwarded-Method": "POST"})[0] == 403
+        assert access(**{"X-Forwarded-Method": "POST", "Origin": "https://one.example"}) == (204, [])
+        assert access("human-two")[0] == 204 and access("human-one")[0] == 204
+        assert access(**{"X-Daimon-Vpn": "1", "Host": "one.vpn"})[0] != 204
+        # A transient publication lookup failure is 503, never a sign-in
+        # prompt: a registry/backend projection race (empty publication) or
+        # an unreachable backend. Signing in could not help a public slot.
+        original = app.publication
+        monkeypatch.setattr(app, "publication", lambda home, **k: {"schema": 1, "entries": []})
+        for headers in (document, api, websocket):
+            assert access(**headers)[0] == 503
+        assert access("human-one")[0] == 503
+
+        def unreachable(home, **k):
+            raise urllib.error.URLError("timed out")
+        monkeypatch.setattr(app, "publication", unreachable)
+        assert access(**api)[0] == 503 and access(**document)[0] == 503
+        # One immediate re-check absorbs a single racing observation.
+        calls = []
+
+        def racing(home, **k):
+            calls.append(home)
+            return {"schema": 1, "entries": []} if len(calls) == 1 else original(home, **k)
+        monkeypatch.setattr(app, "publication", racing)
+        assert access(**api) == (204, []) and len(calls) == 2
+        monkeypatch.setattr(app, "publication", original)
+        assert access(**api) == (204, [])
+        # A pending newer deployment keeps the finalized publication serving.
+        successor = dict(value, request_id="successor", previous=sha(raw))
+        assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
+        for headers in (document, api, websocket):
+            assert access(**headers) == (204, [])
+        assert access("human-one")[0] == 204
+
+
+def finalized_slot(setup, tmp_path, monkeypatch, visibility):
+    c, _, conf, raw, _, artifact, value = setup
+    value = dict(value, audience={"visibility": visibility, "recipients": [], "tribes": []})
+    app, broker = app_fixture(tmp_path, conf, raw, artifact)
+    worker = ManagerFixture(c)
+    monkeypatch.setattr(
+        app.service_deployments,
+        "execute",
+        lambda g, v, raw=None: worker.run(envelope(c, v, raw, "apply" if raw else "observe")),
+    )
+    monkeypatch.setattr(app.service_deployments, "route", lambda *a, **k: {"state": "complete"})
+    result = app.owner("one", "own-test-token", "service-deploy", value)
+    entry = dict(
+        artifact_ref="b" * 32, kind="link", url=result["url"],
+        application={"schema": "dm.application/v1", "mode": "shared"},
+        title="Workshop", summary="Own workshop", **value["audience"],
+    )
+    entry["version_ref"] = version_digest(entry)
+    broker.state_value["entries"].append(entry)
+    app.owner("one", "own-test-token", "sync", {})
+    finalize = {"request": value, "resource": entry["artifact_ref"], "version": entry["version_ref"]}
+    assert app.owner("one", "own-test-token", "service-finalize", finalize)["state"] == "complete"
+    deployments = app.service_deployments
+    now = [1000.0]
+    deployments.clock = lambda: now[0]
+    calls = []
+    original = app.publication
+
+    def counted(home, **k):
+        calls.append(home)
+        return original(home, **k)
+    monkeypatch.setattr(app, "publication", counted)
+
+    def decide(actor=None):
+        subject = app.authority.actor(actor) if actor else None
+        return deployments.decision(app, "one", subject, "s-" + key(c))
+    return app, deployments, decide, calls, now, original, value, raw
+
+
+def test_public_access_cache_is_bounded_and_closed_by_a_new_deployment(setup, tmp_path, monkeypatch):
+    app, deployments, decide, calls, now, original, value, raw = finalized_slot(
+        setup, tmp_path, monkeypatch, "public")
+    assert decide() == "allow" and len(calls) == 1
+    # Within the bound the verified decision is reused: anonymous and signed-in.
+    assert decide() == "allow" and decide("human-two") == "allow" and len(calls) == 1
+    # A publication change is seen once the bound expires, never later.
+    monkeypatch.setattr(app, "publication", lambda home, **k: {"schema": 1, "entries": []})
+    now[0] += deployments.access_cache_seconds - 0.01
+    assert decide() == "allow"
+    now[0] += 0.02
+    assert decide() == "unavailable" and decide("human-one") == "unavailable"
+    monkeypatch.setattr(app, "publication", original)
+    assert decide() == "allow"
+    # A pending deployment with a narrower audience counts at once, inside the
+    # bound, from the journal re-read alone (explicit invalidation disabled).
+    monkeypatch.setattr(deployments, "forget_access", lambda target=None: None)
+    successor = dict(value, request_id="successor", previous=sha(raw),
+                     audience={"visibility": "human", "recipients": [], "tribes": []})
+    assert app.owner("one", "own-test-token", "service-deploy", successor)["state"] == "publication-required"
+    assert decide() == "deny" and decide("human-two") == "deny"
+    assert decide("human-one") == "allow"
+
+
+def refusing(code="service_operator_ancestry_required"):
+    return lambda g, v, raw=None: {"state": "refused", "error": code, "digest": v["package"]["sha256"]}
+
+
+def test_definitive_refusal_closes_the_request_and_keeps_the_service(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "human")
+    working = deployments.execute
+    monkeypatch.setattr(deployments, "execute", refusing())
+    refused = dict(value, request_id="refused", previous=sha(raw))
+    result = app.owner("one", "own-test-token", "service-deploy", refused)
+    assert (result["state"], result["error"]) == ("refused", "service_operator_ancestry_required")
+    # The finalized release keeps serving exactly its own audience.
+    assert decide("human-one") == "allow" and decide() == "deny" and decide("human-two") == "deny"
+    # The same request returns its retained reason and is never dispatched.
+    monkeypatch.setattr(deployments, "execute", lambda *a: pytest.fail("closed request dispatched"))
+    assert app.owner("one", "own-test-token", "service-deploy", refused) == {**result, "retained": True}
+    # A corrected request is not held back by the refused one.
+    monkeypatch.setattr(deployments, "execute", working)
+    corrected = dict(refused, request_id="corrected")
+    assert app.owner("one", "own-test-token", "service-deploy", corrected)["state"] == "publication-required"
+
+
+def test_package_failure_before_dispatch_closes_with_a_safe_reason(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "human")
+
+    def unreachable(*args, **kwargs):
+        raise OSError("http://private.example/secret")
+    monkeypatch.setattr(app.backends["one"], "open", unreachable)
+    monkeypatch.setattr(deployments, "execute", lambda *a: pytest.fail("dispatched"))
+    result = app.owner("one", "own-test-token", "service-deploy",
+                       dict(value, request_id="lost-package", previous=sha(raw)))
+    assert (result["state"], result["error"]) == ("refused", "service_package_unavailable")
+    assert deployments.journal.open_operations() == [] and decide("human-one") == "allow"
+
+
+def test_uncertain_dispatch_stays_open_names_itself_and_keeps_serving(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "public")
+    monkeypatch.setattr(deployments, "execute", lambda g, v, raw=None: {
+        "state": "uncertain", "digest": v["package"]["sha256"]})
+    lost = dict(value, request_id="lost", previous=sha(raw))
+    assert app.owner("one", "own-test-token", "service-deploy", lost)["state"] == "uncertain"
+    assert decide() == "allow" and decide("human-two") == "allow"
+    # A refusal after an uncertain dispatch proves nothing: still open.
+    monkeypatch.setattr(deployments, "execute", refusing())
+    assert app.owner("one", "own-test-token", "service-deploy", lost)["state"] == "refused"
+    assert [o["state"] for o in deployments.journal.open_operations()] == ["runtime-dispatching"]
+    blocked = app.owner("one", "own-test-token", "service-deploy", dict(lost, request_id="next"))
+    assert (blocked["state"], blocked["error"]) == ("blocked", "service_pending_operation")
+    assert blocked["pending"] == {"request_id": "lost", "state": "runtime-dispatching",
+                                  "error": "service_operator_ancestry_required"}
+    assert deployments.journal.latest_for_target(key(setup[0]))["idempotency_key"].endswith(":lost")
+
+
+def test_pending_wider_audience_never_admits_anyone_new(setup, tmp_path, monkeypatch):
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "human")
+    wider = dict(value, request_id="wider", previous=sha(raw),
+                 audience={"visibility": "public", "recipients": [], "tribes": []})
+    assert app.owner("one", "own-test-token", "service-deploy", wider)["state"] == "publication-required"
+    assert decide("human-one") == "allow"
+    assert decide() == "deny" and decide("human-two") == "deny"
+
+
+@pytest.mark.parametrize("other_outcome", ["applied", "uncertain"])
+@pytest.mark.parametrize("own_failure", ["package", "refused"])
+def test_stale_planned_read_never_closes_another_instances_dispatch(
+        setup, tmp_path, monkeypatch, other_outcome, own_failure):
+    """Two gateways share the journal; one dispatches while the other waits."""
+    from contextlib import contextmanager
+
+    app, deployments, decide, *_, value, raw = finalized_slot(setup, tmp_path, monkeypatch, "public")
+    narrower = dict(value, request_id="narrower", previous=sha(raw),
+                    audience={"visibility": "human", "recipients": [], "tribes": []})
+    working, journal = deployments.execute, deployments.journal
+    lost = lambda g, v, raw=None: {"state": "uncertain", "digest": v["package"]["sha256"]}
+    original_lock, raced = journal.mutation_lock, []
+
+    @contextmanager
+    def raced_lock(operation_id):
+        if not raced:
+            raced.append(operation_id)
+            # The other instance completes its whole dispatch first.
+            grant = deployments.config["grants"][0]
+            with original_lock(operation_id):
+                journal.advance(operation_id, "runtime-dispatching")
+                observed = (working if other_outcome == "applied" else lost)(grant, narrower, raw)
+                if observed["state"] == "ready":
+                    journal.advance(operation_id, "runtime-applied", runtime_observation=observed)
+        with original_lock(operation_id) as held:
+            yield held
+    monkeypatch.setattr(journal, "mutation_lock", raced_lock)
+    if own_failure == "package":
+        def unreachable(*args, **kwargs):
+            raise OSError("unreachable")
+        monkeypatch.setattr(app.backends["one"], "open", unreachable)
+        monkeypatch.setattr(deployments, "execute", lost)
+    else:
+        monkeypatch.setattr(deployments, "execute", refusing())
+    app.owner("one", "own-test-token", "service-deploy", narrower)
+    op = journal.latest_for_idempotency_key(key(setup[0]) + ":narrower")
+    assert op["state"] in {"runtime-dispatching", "runtime-applied"}
+    # The restricted audience of the possibly applied release stays in force.
+    deployments.forget_access()
+    assert decide() == "deny" and decide("human-two") == "deny"
+
+
+def test_first_deployment_has_nothing_to_serve_until_finalized(setup, tmp_path, monkeypatch):
+    c, _, conf, raw, _, artifact, value = setup
+    app, _ = app_fixture(tmp_path, conf, raw, artifact)
+    deployments = app.service_deployments
+    monkeypatch.setattr(deployments, "execute", refusing())
+    assert app.owner("one", "own-test-token", "service-deploy", value)["state"] == "refused"
+    subject = app.authority.actor("human-one")
+    assert deployments.decision(app, "one", subject, "s-" + key(c)) == "deny"
+
+
+def test_personal_and_denied_access_decisions_are_never_cached(setup, tmp_path, monkeypatch):
+    app, deployments, decide, calls, now, original, *_ = finalized_slot(
+        setup, tmp_path, monkeypatch, "human")
+    for expected in (1, 2, 3):
+        assert decide("human-one") == "allow" and len(calls) == expected
+    assert decide() == "deny" and decide("human-two") == "deny"
+    assert deployments._access_cache == {}
+
+
+def test_public_denial_is_not_cached(setup, tmp_path, monkeypatch):
+    app, deployments, decide, calls, now, original, *_ = finalized_slot(
+        setup, tmp_path, monkeypatch, "public")
+    monkeypatch.setattr(app, "publication", lambda home, **k: {"schema": 1, "entries": []})
+    assert decide() == "unavailable" and deployments._access_cache == {}
+    monkeypatch.setattr(app, "publication", original)
+    # No clock movement: the refusal was not retained.
+    assert decide() == "allow"
+
+
+def test_concurrent_public_misses_share_one_lookup(setup, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    app, deployments, decide, calls, now, original, *_ = finalized_slot(
+        setup, tmp_path, monkeypatch, "public")
+    started = threading.Event()
+
+    def slow(home, **k):
+        calls.append(home)
+        started.set()
+        time.sleep(0.3)
+        return original(home, **k)
+    monkeypatch.setattr(app, "publication", slow)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(decide())) for _ in range(32)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert results == ["allow"] * 32 and len(calls) == 1 and started.is_set()
+    # A shared refusal is handed to the waiters of that flight only.
+    now[0] += deployments.access_cache_seconds + 1
+    calls.clear()
+
+    def empty(home, **k):
+        calls.append(home)
+        time.sleep(0.3)
+        return {"schema": 1, "entries": []}
+    monkeypatch.setattr(app, "publication", empty)
+    results.clear()
+    threads = [threading.Thread(target=lambda: results.append(decide())) for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert results == ["unavailable"] * 16 and len(calls) == 2  # leader + its one re-check
+    assert deployments._access_cache == {}
 
 
 def test_route_scope_and_concurrent_replacement_preserved(setup):
@@ -497,6 +894,45 @@ def test_route_scope_and_concurrent_replacement_preserved(setup):
         ServiceRoutes.compose(
             b"handle /workshop/* {}\n" + before, value, block, g["routes"]["anchor"]
         )
+
+
+def test_bare_prefix_redirects_inside_the_marked_block(setup):
+    c, g, *_ = setup
+    value = {"name": "s-" + key(c), "origin": "https://one.example", "prefix": "/workshop/"}
+    block = ServiceRoutes.render(value, g, g["auth_backend"]).decode()
+    begin, end = block.index("# BEGIN home-service:"), block.index("# END home-service:")
+    redirect = ServiceRoutes.bare_redirect(value["name"], "one.example", "/workshop/")
+    # Exactly the prefix without its slash; 308 keeps the method, query kept.
+    assert begin < block.index(redirect) < block.index("forward_auth") < end
+    assert "  path /workshop\n" in redirect and "path /workshop/*" not in redirect
+    assert 'expression {query} != ""' in redirect
+    assert "redir @home_service_" + value["name"] + "_bare_query /workshop/?{query} 308\n" in redirect
+    # A leading-slash target alone would be parsed as a path matcher by Caddy.
+    assert "redir * /workshop/ 308\n" in redirect
+    assert block.count("forward_auth") == 1 and block.count("reverse_proxy") == 1
+
+
+def test_owning_reconciliation_adds_redirect_to_exact_predecessor_only(setup):
+    c, g, *_ = setup
+    value = {"name": "s-" + key(c), "origin": "https://one.example", "prefix": "/workshop/"}
+    anchor = g["routes"]["anchor"]
+    block = ServiceRoutes.render(value, g, g["auth_backend"])
+    redirect = ServiceRoutes.bare_redirect(value["name"], "one.example", "/workshop/").encode()
+    legacy = block.replace(redirect, b"", 1)
+    other = b" # BEGIN home-service:s-other\n handle /other/* {}\n # END home-service:s-other\n"
+    before = b"site {\n" + other + legacy + (anchor + "\n").encode() + b" handle {}\n}\n"
+    after = ServiceRoutes.compose(before, value, block, anchor)
+    assert after == before.replace(legacy, block, 1)
+    assert after.count(b"# BEGIN home-service:" + value["name"].encode()) == 1
+    assert other in after and after.count(redirect) == 1
+    # Idempotent once reconciled.
+    assert ServiceRoutes.compose(after, value, block, anchor) == after
+    # Any other difference in the existing block is preserved, not overwritten.
+    edited = before.replace(b"header_up X-Daimon-Vpn 0", b"header_up X-Daimon-Vpn 1")
+    with pytest.raises(ValueError, match="concurrent_route"):
+        ServiceRoutes.compose(edited, value, block, anchor)
+    with pytest.raises(ValueError, match="concurrent_route"):
+        ServiceRoutes.compose(before.replace(b":4187", b":4188"), value, block, anchor)
 
 
 def test_no_capability_is_inherited_from_home_owner_token(tmp_path):
@@ -565,7 +1001,7 @@ def test_transport_timeout_is_not_an_apply_retry(setup, monkeypatch):
         calls.append(1)
         raise subprocess.TimeoutExpired(args[0], 100)
 
-    monkeypatch.setattr(subprocess, "run", lost)
+    monkeypatch.setattr(subprocess, "Popen", lost)
     result = Deployments(conf).execute(g, value, raw)
     assert result == {"state": "uncertain", "digest": sha(raw)}
     assert calls == [1]
@@ -782,3 +1218,33 @@ def test_added_guard_compatibility_does_not_accept_any_other_grant_change(setup)
     changed = deepcopy(expanded)
     changed['routes']['maintenance'].append(guard_fixture('second-added'))
     assert not grant_matches_recorded(recorded, changed)
+
+
+def test_one_services_receipts_do_not_consume_anothers_deployment_capacity(setup, tmp_path, monkeypatch):
+    _, _, conf, raw, _, artifact, value = setup
+    app, _ = app_fixture(tmp_path, conf, raw, artifact)
+    deployments = app.service_deployments
+    monkeypatch.setattr("clusterctl.homes.service_deploy.OPERATIONS_PER_SERVICE", 1)
+    other = deployments.journal.plan(
+        operation="home-service-deploy/v1", target="other-service", idempotency_key="other:release",
+        intent={}, expected_precondition={}, intended_transition={}, audit_identity={},
+    )
+    deployments.journal.advance(other["operation_id"], "completed")
+    calls = []
+
+    def execute(_grant, selected, package=None):
+        calls.append((selected["request_id"], package is not None))
+        return {"state": "uncertain", "digest": selected["package"]["sha256"]}
+
+    monkeypatch.setattr(deployments, "execute", execute)
+    assert app.owner("one", "own-test-token", "service-deploy", value)["state"] == "uncertain"
+    assert app.owner("one", "own-test-token", "service-deploy", value)["state"] == "uncertain"
+    with pytest.raises(ValueError, match="service_operation_capacity"):
+        app.owner("one", "own-test-token", "service-deploy", dict(value, request_id="next-release"))
+    selected = deployments.journal.latest_for_idempotency_key(
+        key(conf["grants"][0]["receiver"]) + ":" + value["request_id"]
+    )
+    deployments.journal.advance(selected["operation_id"], "completed", result={"state": "complete"})
+    assert app.owner("one", "own-test-token", "service-deploy", value)["retained"] is True
+    assert calls == [(value["request_id"], True), (value["request_id"], False)]
+    assert deployments.journal.get(other["operation_id"])["state"] == "completed"

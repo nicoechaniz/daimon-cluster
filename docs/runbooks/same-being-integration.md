@@ -6,6 +6,13 @@ projection receipts. It belongs to [Matrix #376](https://github.com/AlterMundi/d
 Source publication and fixture success do not establish installed SDK selection,
 real two-body retrieval or model consumption. Keep those receiving gaps explicit.
 
+The regular exchange between the bodies of one being does not pass through here: each
+body brings what is new from the others once a day and writes the memories as they arrive
+([DMK, `we-exchange.md`](https://github.com/AlterMundi/daimon-memory-kit/blob/main/docs/we-exchange.md)).
+This operator is for a chosen selection that also carries skills or configuration, which
+each body goes on choosing, or that
+needs a signed proposal and its receipt.
+
 Use the receiving operator, not an onboarding renderer, whole-database restore,
 curator job or peer executor:
 
@@ -198,5 +205,5 @@ binding through their maintained receiving routes. Preserve original generations
 profiles, memory and sessions. Capture each body's exact harness/version default
 before applying its selected delta. An offline body remains pending; local
 source qualification is not its installed/adopted/consumed receipt. No global
-Stop, account/access change, background attention or cross-being memory pooling
-is implied.
+Stop, account/access change, reading of an inbox or cross-being memory pooling is
+implied. The regular exchange between bodies wakes nobody either.

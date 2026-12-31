@@ -155,7 +155,7 @@ def _serve_chat(arguments: list[str], *, startup: dict, binding: Path, code: Pat
                 deadline_ns: int | None = None, authoring_expires_at_ms: int | None = None,
                 effect_not_after_ms: int | None = None) -> int:
     from daimon_matrix import agent_chat
-    if arguments != ['mcp']:
+    if arguments not in (['mcp'], ['mcp', '--object-tool-schemas']):
         if (deadline_ns is not None or authoring_expires_at_ms is not None or effect_not_after_ms is not None) and arguments[:1] == ['call']:
             return _bounded_chat_call(arguments, binding=binding, deadline_ns=deadline_ns,
                 authoring_expires_at_ms=authoring_expires_at_ms, effect_not_after_ms=effect_not_after_ms)
@@ -163,9 +163,18 @@ def _serve_chat(arguments: list[str], *, startup: dict, binding: Path, code: Pat
             raise OnboardingError('receiving_owner_deadline_expired')
         return agent_chat.main(['--binding', str(binding), *arguments])
     import asyncio
+    # Some Claude hosts drop a tool whose root schema is a union. The SDK's
+    # object-only catalog keeps call validation canonical; an SDK without it
+    # is refused rather than served with the union that the host would drop.
+    options = {}
+    if arguments[1:]:
+        import inspect
+        if 'object_tool_schemas' not in inspect.signature(agent_chat.bridge).parameters:
+            raise OnboardingError('qualified_runtime_module_required')
+        options['object_tool_schemas'] = True
     installed = _installer(code, code_uid)
     value, fingerprint = installed._binding_fingerprint(binding.parent, binding_filename=binding.name)
-    server = agent_chat.bridge(value).server()
+    server = agent_chat.bridge(value, **options).server()
     if installed._binding_fingerprint(binding.parent, binding_filename=binding.name)[1] != fingerprint:
         raise OnboardingError('receiving_native_tooling_changed')
     server.version = tooling_version(startup, fingerprint)

@@ -53,6 +53,10 @@ class JournalConflict(JournalError):
     pass
 
 
+class JournalCapacity(JournalError):
+    """The selected journal cannot admit another operation."""
+
+
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
 
@@ -267,6 +271,8 @@ class OperationJournal:
         audit_identity: dict[str, Any],
         operation_id: str | None = None,
         allow_terminal_successor: bool = False,
+        target_limit: int | None = None,
+        journal_limit: int | None = None,
     ) -> dict[str, Any]:
         closed_intent = {"schema": INTENT_SCHEMA, **copy.deepcopy(intent)}
         digest = intent_hash(closed_intent)
@@ -324,6 +330,15 @@ class OperationJournal:
                 if len(exact) == 1 and open_rows[0]["state"] != "degraded":
                     connection.commit()
                     return self._decode(exact[0])
+            if target_limit is not None and connection.execute(
+                "SELECT count(*) FROM operations WHERE target=?", (target,)
+            ).fetchone()[0] >= target_limit:
+                raise JournalCapacity("target operation capacity reached")
+            if journal_limit is not None and connection.execute(
+                "SELECT count(*) FROM operations"
+            ).fetchone()[0] >= journal_limit:
+                raise JournalCapacity("total operation capacity reached")
+            if open_rows:
                 raise JournalConflict(
                     "target has a pending, contradictory or degraded operation"
                 )
@@ -544,15 +559,24 @@ class OperationJournal:
             if "connection" in locals():
                 connection.close()
 
-    def latest_for_target(self, target: str) -> dict[str, Any] | None:
-        """Return the newest operation for an exact durable target identity."""
+    def latest_for_target(
+        self, target: str, *, states: frozenset[str] | None = None
+    ) -> dict[str, Any] | None:
+        """Return the newest operation for an exact durable target identity.
 
+        `states` selects only operations in one of those journal states.
+        """
+
+        if states is not None and not (states and states <= set(_STAGE_ORDER)):
+            raise JournalError("invalid operation journal state")
+        selected = tuple(sorted(states or ()))
+        clause = f" AND state IN ({','.join('?' for _ in selected)})" if selected else ""
         try:
             connection = self._connect(query_only=True)
             row = connection.execute(
-                "SELECT * FROM operations WHERE target=? "
+                f"SELECT * FROM operations WHERE target=?{clause} "
                 "ORDER BY rowid DESC LIMIT 1",
-                (target,),
+                (target, *selected),
             ).fetchone()
             return None if row is None else self._decode(row)
         except sqlite3.Error as exc:

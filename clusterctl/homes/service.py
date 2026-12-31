@@ -490,6 +490,29 @@ class Application:
             allowed = bool(reader and reader.enabled and self.selected(
                 home, payload['resource'], payload['version'], reader, False))
             return {'schema': 'dm.review-access/v1', **payload, 'allowed': allowed}
+        if operation == 'check-holodeck-review-ownership':
+            if (not isinstance(payload, dict) or set(payload) != {'actor_ref', 'service_key', 'resource', 'version'}
+                    or not all(isinstance(payload[key], str) for key in payload)
+                    or not re.fullmatch(r'dm:being:v1:[A-Za-z0-9_-]{43}', payload['actor_ref'])
+                    or not re.fullmatch(r's-[a-f0-9]{24}', payload['service_key'])
+                    or not re.fullmatch(r'[a-f0-9]{32}', payload['resource'])
+                    or not re.fullmatch(r'[a-f0-9]{64}', payload['version'])):
+                raise ValueError('invalid_holodeck_review_ownership_scope')
+            actor = self.authority.actor(payload['actor_ref'])
+            owned = False
+            if (actor and actor.kind == 'being' and actor.enabled and self.service_deployments
+                    and self.service_deployments.access(self, home, actor, payload['service_key'], service='holodeck')):
+                registered = self.registry.resource_owner(payload['resource'])
+                if registered and registered['owner'] == actor.ref:
+                    source_home = registered['home']
+                    for entry in self.publication(source_home)['entries']:
+                        if entry['artifact_ref'] != payload['resource']:
+                            continue
+                        version = payload['version']
+                        owned = entry['version_ref'] == version or any(
+                            item['version_ref'] == version for item in entry.get('versions', ()))
+                        break
+            return {'schema': 'dm.holodeck-review-ownership/v1', **payload, 'owned': owned}
         if operation == "sync":
             if not isinstance(payload, dict) or set(payload) - {"expected_digest"}:
                 raise ValueError("home_sync_takes_no_manifest_from_client")
@@ -719,14 +742,47 @@ def render(home, works, subject, vpn, *, signed_out=False, passkeys=False, key_r
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(home["name"])} · Home</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script>{script}</head><body><main><nav><span>DAIMON MATRIX</span>{auth}</nav>{notice}<p id="passkey-status" role="status" aria-live="polite"></p><header><svg viewBox="0 0 88 48" aria-hidden="true"><ellipse cx="44" cy="24" rx="41" ry="17"/><ellipse cx="44" cy="24" rx="22" ry="22"/><circle cx="44" cy="24" r="4"/></svg><small>{esc(scope)}</small><h1>{esc(home["name"])}</h1><p>A shared starting place for ideas, experiments and things we make.</p><a href="{esc(home["vpn_url"], quote=True)}">Dedicated VPN space ↗</a></header><section class="works">{cards or "<p>Room for what comes next. Selected work will appear here as it is shared.</p>"}</section><nav class="ring" aria-label="Tribe web-ring">{rings}</nav><footer>Only work selected for your current access is shown. This page does not indicate current daimon activity.</footer></main></body></html>'''.encode()
 
 
+WORK_SANDBOX = ("allow-scripts allow-same-origin allow-forms allow-popups "
+                "allow-popups-to-escape-sandbox allow-downloads allow-modals allow-pointer-lock")
+# A work runs on its own origin: ordinary web code, libraries from the web and
+# its own storage. It never shares an origin with a Home or with another work.
+WORK_CSP = ("default-src 'self' https: data: blob:; "
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval' https: blob:; "
+            "style-src 'self' 'unsafe-inline' https:; "
+            "connect-src 'self' https: wss: blob: data:; worker-src 'self' blob:; "
+            "frame-src https:; form-action 'self'; base-uri 'self'")
+
+
+def work_origin(app, home, resource, vpn):
+    """Own browser origin of one published work, stable across its editions.
+
+    Browser permissions (microphone, camera, storage) follow the origin, so a
+    person approves a work once and no work can read another's grants.
+    """
+    import hashlib
+    base = urlsplit(app.config["content_vpn_url" if vpn else "content_public_url"].rstrip("/"))
+    label = hashlib.sha256((home + "\n" + resource).encode()).hexdigest()[:16]
+    return base.scheme + "://w-" + label + "." + base.netloc
+
+
+def work_host_origin(app, host):
+    """The work origin a request Host names, or None."""
+    first, dot, rest = host.partition(".")
+    if not dot or not re.fullmatch("w-[a-f0-9]{16}", first):
+        return None
+    for key in ("content_public_url", "content_vpn_url"):
+        base = urlsplit(app.config.get(key) or "")
+        if base.netloc and rest == base.netloc:
+            return base.scheme + "://" + host
+    return None
+
+
 def artifact_context(app, home, reference, version, subject, vpn, *, origin, parent_token, selection=None):
     """Existing isolated reader context, shared by preview and trusted apps."""
     selected = selection if selection is not None else app.selected(home, reference, version, subject, vpn)
     if not selected or selected["kind"] != "artifact":
         raise ValueError("preview_denied")
-    content_origin = app.config[
-        "content_vpn_url" if vpn else "content_public_url"
-    ].rstrip("/")
+    content_origin = work_origin(app, home, reference, vpn)
     child = app.sessions.content_read(
         home=home,
         origin=origin,
@@ -761,12 +817,38 @@ def review_source(app, home, reference, version, subject, vpn, *, origin, parent
             'adapter_handshake': 'required'}
 
 
+PERMISSIONS = ("microphone", "camera")
+
+
+def work_allow(selected):
+    """Iframe delegation for one edition: declared devices only."""
+    return "; ".join(["autoplay", "fullscreen", "clipboard-write"] + permissions(selected))
+
+
+def content_policy(selected):
+    declared = permissions(selected) if selected else []
+    return ", ".join(["publickey-credentials-create=()", "publickey-credentials-get=()", "fullscreen=(self)"]
+                     + [p + ("=(self)" if p in declared else "=()") for p in PERMISSIONS])
+
+
+def permissions(selected):
+    """Device permissions this exact edition declared when it was published."""
+    value = selected.get("permissions", [])
+    return [p for p in PERMISSIONS if isinstance(value, list) and p in value]
+
+
+def device_head(selected):
+    if "microphone" not in permissions(selected):
+        return ""
+    return '<link rel="stylesheet" href="/work-mic.css"><script src="/work-mic.js" defer></script>'
+
+
 def preview(app, home, reference, version, subject, vpn, *, origin, parent_token, display_mode="details", selection=None):
     if display_mode not in ("details", "work"):
         raise ValueError("invalid_display_mode")
     from .build_label import digest, stamp
     assets = Path(__file__).parent / 'assets'
-    build = digest([Path(__file__)] + [assets / n for n in ('work-view.js','work-live-review.js','work-annotations.js','work-annotations.css','work-narration.js','work-narration.css','home.css')])
+    build = digest([Path(__file__)] + [assets / n for n in ('work-view.js','work-live-review.js','work-annotations.js','work-annotations.css','work-narration.js','work-narration.css','work-mic.js','work-mic.css','work-mic-worklet.js','home.css')])
     selected, content_origin, prefix, source = artifact_context(
         app, home, reference, version, subject, vpn, origin=origin, parent_token=parent_token, selection=selection)
     current = next(
@@ -797,7 +879,9 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
         )
     else:
         display = (
-            '<iframe class="preview" sandbox="allow-scripts" src="'
+            '<iframe class="preview" sandbox="' + WORK_SANDBOX + '" allow="'
+            + esc(work_allow(selected), quote=True)
+            + '" src="'
             + esc(source, quote=True)
             + '" title="'
             + esc(selected["title"], quote=True)
@@ -808,9 +892,14 @@ def preview(app, home, reference, version, subject, vpn, *, origin, parent_token
             display = display.replace(' src="', ' data-src="', 1)
             media_files = [name for name in selected["files"] if re.fullmatch(r"media/[a-f0-9]{64}\.[a-z0-9]{1,8}", name)]
             download_root = "/works/" + reference + "/" + selected["version_ref"] + "/"
+            if permissions(selected) and display.startswith('<iframe '):
+                # The work asks the browser for its declared devices itself; the
+                # viewer only bridges works built on the HomeAudio channel.
+                display = display.replace('<iframe ', '<iframe data-permissions="' + " ".join(permissions(selected))
+                                          + '" data-resource="' + reference + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-live-review="' + ('current' if version == 'current' else 'pinned') + '" ', 1)
             display = display.replace('<iframe ', '<iframe data-download-root="' + esc(download_root, quote=True) + '" data-download-files="' + esc(json.dumps(media_files), quote=True) + '" ', 1)
-        return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script><script src="/work-live-review.js" defer></script><script src="/work-view.js" defer></script><script src="/work-annotations.js" defer></script>{narration_head}</head><body class="work-view">{narration_bar}{display}</body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
+        return stamp(f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(selected["title"])} · {esc(app.homes[home]["name"])}</title><link rel="stylesheet" href="/home.css"><script src="/home-style.js" defer></script><script src="/work-live-review.js" defer></script><script src="/work-view.js" defer></script><script src="/work-annotations.js" defer></script>{narration_head}{device_head(selected)}</head><body class="work-view">{narration_bar}{display}</body></html>'''.encode(), build, overlay=display_mode == 'work', content_revision=selected['version_ref'])
     versions = ['<li><a href="/view/' + reference + '">Current version</a></li>']
     for previous in reversed(current.get("versions", [])):
         if app.policy.allows(previous, home=home, subject=subject, dedicated_vpn=vpn):
@@ -907,7 +996,8 @@ def handler(app, *, owner=False):
             self.send_header("Permissions-Policy",
                              "publickey-credentials-create=(self), publickey-credentials-get=(self)")
             frames = " ".join(
-                app.config.get(k, "") for k in ("content_public_url", "content_vpn_url")
+                u + " " + urlsplit(u).scheme + "://*." + urlsplit(u).netloc
+                for u in (app.config.get(k, "") for k in ("content_public_url", "content_vpn_url")) if u
             )
             self.send_header(
                 "Content-Security-Policy",
@@ -1029,6 +1119,9 @@ def handler(app, *, owner=False):
                 }
                 if self.headers.get("Host", "") in content_origins:
                     return self.content(content_origins[self.headers["Host"]])
+                work = work_host_origin(app, self.headers.get("Host", ""))
+                if work:
+                    return self.content(work)
                 if urlsplit(self.path).path == '/style.css':
                     from .styles import appearance_css
                     home, origin, _, _, _, _ = self.context(public_style=True)
@@ -1053,6 +1146,7 @@ def handler(app, *, owner=False):
                 public_asset = path in (
                     '/home.css', '/app-build.css', '/work-live-review.js', '/work-view.js', '/work-annotations.js', '/work-annotations.css',
                     '/work-narration.js', '/work-narration.css', '/work-narration-silence.mp3',
+                    '/work-mic.js', '/work-mic.css', '/work-mic-worklet.js',
                     '/home-style.js', '/artifact-style.js', '/home-miniapp-login.js',
                     '/cluster/', '/cluster/app.js', '/cluster/app.css',
                     '/access-client.js', '/fonts/space-grotesk-latin.woff2',
@@ -1062,7 +1156,20 @@ def handler(app, *, owner=False):
                 if path.startswith('/service-access/'):
                     service_key = path.removeprefix('/service-access/')
                     forwarded_method = self.headers.get('X-Forwarded-Method', 'GET')
-                    if subject is None and app.service_deployments:
+                    # A current public App audience serves anonymous visitors.
+                    # The same capability, exact-version, pending-deployment
+                    # and Origin checks apply; no identity or session is minted.
+                    decision = (app.service_deployments.decision(app, home, subject, service_key)
+                                if app.service_deployments and not vpn else 'deny')
+                    anonymous = subject is None and decision == 'allow'
+                    if decision == 'unavailable':
+                        # A public slot that cannot be verified right now (pending
+                        # deployment, publication race, transient lookup failure)
+                        # is temporarily unavailable; signing in would not help.
+                        self.respond(503, {'status': 'temporarily_unavailable'},
+                                     headers=(('Retry-After', '2'),))
+                        return
+                    if subject is None and app.service_deployments and not anonymous:
                         destination = app.service_deployments.login_return(
                             home, service_key, self.headers.get('X-Forwarded-Uri', ''))
                         if (destination and forwarded_method == 'GET'
@@ -1074,7 +1181,7 @@ def handler(app, *, owner=False):
                     if (not app.service_deployments or vpn
                             or forwarded_method not in ('GET', 'HEAD', 'OPTIONS')
                             and self.headers.get('Origin') != origin
-                            or not app.service_deployments.access(app, home, subject, service_key)):
+                            or decision != 'allow'):
                         self.respond(403, {'status': 'denied'})
                         return
                     self.respond(204, b'')
@@ -1248,6 +1355,9 @@ def handler(app, *, owner=False):
                         "text/html; charset=utf-8",
                         image_data=(display_mode == "work"),
                     )
+                elif path.startswith('/work-mic') and public_asset:
+                    self.respond(200, (Path(__file__).parent / 'assets' / path[1:]).read_bytes(), {
+                        'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8'}[path.rsplit('.', 1)[1]])
                 elif path.startswith('/work-narration') and public_asset:
                     self.respond(200, (Path(__file__).parent / 'assets' / path[1:]).read_bytes(), {
                         'js': 'text/javascript; charset=utf-8', 'css': 'text/css; charset=utf-8',
@@ -1488,31 +1598,19 @@ def handler(app, *, owner=False):
                     if response.headers.get(name):
                         self.send_header(name, response.headers[name])
                 prefix = origin + "/r/" + ticket + "/"
-                # Opaque-origin modules, fonts and own JSON use only this
-                # artifact-scoped context. Null never authenticates a home.
+                # Each work has its own origin; pinned review frames stay opaque
+                # (null). Neither ever authenticates a home: the ticket does.
                 self.send_header(
                     "Access-Control-Allow-Origin",
                     "null" if supplied == "null" else origin,
                 )
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Permissions-Policy", "publickey-credentials-create=(), publickey-credentials-get=()")
+                self.send_header("Permissions-Policy", content_policy(selected))
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header(
                     "Content-Security-Policy",
-                    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' "
-                    + prefix
-                    + "; style-src 'unsafe-inline' "
-                    + prefix
-                    + "; font-src "
-                    + prefix
-                    + "; img-src data: blob: "
-                    + prefix
-                    + "; media-src data: blob: "
-                    + prefix
-                    + "; connect-src "
-                    + prefix
-                    + "; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors "
+                    WORK_CSP + "; frame-ancestors "
                     + app.homes[row["home"]]["public_url"]
                     + " "
                     + app.homes[row["home"]]["vpn_url"],

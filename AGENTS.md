@@ -1,5 +1,7 @@
 # Repository operating rules
 
+Read [NORTE.md](NORTE.md), this project's map, before planning, reviewing or ruling on work here.
+
 ## Single-command onboarding
 
 Respect explicit pairing and timing decisions from the authorized operations

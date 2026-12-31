@@ -7,28 +7,41 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 
 from .. import being_seed
 from ..onboarding_conversation import atomic
 from ..onboarding_release import regular
-from .service_package import (HEX, NAME, MAX_ARCHIVE, canonical, closed, exact,
-                              path, sha, unpack, verify_tree)
+from .service_package import (CEILINGS, CHUNK, DEFAULT_SERVICE_RECEIPTS, ENVELOPE_OVERHEAD, HEX,
+                              LIMIT_FIELDS, MANIFEST_BYTES, MAX_SERVICE_RECEIPTS, NAME, canonical,
+                              closed, encoded_bytes, exact, inspect, install, limits, path, sha,
+                              transfer_seconds, verify_tree)
+
+BASE_RECEIVER = ('schema home owner service placement machine_sha256 profile_file profile_sha256 '
+                 'node node_sha256 root code data unit_dir uid gid port state_schema memory_mb '
+                 'cpu_percent tasks state_bytes quota_probe')
 
 
 @closed
 def receiver(value):
-    exact(value, 'schema home owner service placement machine_sha256 profile_file profile_sha256 '
-          'node node_sha256 root code data unit_dir uid gid port state_schema memory_mb cpu_percent '
-          'tasks state_bytes quota_probe', 'invalid_service_receiver')
+    # Optional operator-selected intake limits; absent fields keep the defaults.
+    optional = ' '.join(k for k in LIMIT_FIELDS if isinstance(value, dict) and k in value)
+    exact(value, BASE_RECEIVER + (' ' + optional if optional else ''), 'invalid_service_receiver')
+    try:
+        limits(value)
+    except ValueError:
+        raise ValueError('invalid_service_receiver') from None
     if (value['schema'] != 'dm.home-service-receiver/v1'
             or value['placement'] not in {'native', 'kvm', 'container'}
             or not NAME.fullmatch(value['service']) or not NAME.fullmatch(value['state_schema'])
@@ -83,13 +96,17 @@ def unit(config, release, package):
 
 
 class Runtime:
-    def __init__(self, config):
+    def __init__(self, config, *, receipt_limit=DEFAULT_SERVICE_RECEIPTS):
+        if type(receipt_limit) is not int or not DEFAULT_SERVICE_RECEIPTS <= receipt_limit <= MAX_SERVICE_RECEIPTS:
+            raise ValueError('invalid_service_receipt_limit')
+        self.receipt_limit = receipt_limit
         self.config = receiver(config)
+        self.limits = limits(config)
         self.root = path(config['root'])
         self.code = path(config['code'])
         self.unit_name = 'dm-home-service-' + key(config) + '.service'
         self.unit_path = path(config['unit_dir']) / self.unit_name
-        self.deadline = time.monotonic() + 90
+        self.deadline = time.monotonic() + 90 + transfer_seconds(self.limits)
         self.dispatched = False
 
     def command(self, argv):
@@ -145,7 +162,9 @@ class Runtime:
         return json.loads(regular(p, uid=os.geteuid(), limit=2*1024**2)) if p.exists() else None
 
     def save(self, name, value):
-        atomic(self.root / name, canonical(value), mode=0o600)
+        # A receipt carries the full package inventory (up to MAX_FILES rows);
+        # bound it by the same 2 MiB read limit instead of the 64 KiB default.
+        atomic(self.root / name, canonical(value), mode=0o600, max_bytes=2 * 1024**2)
 
     def prune(self, candidate):
         protected = {candidate}
@@ -164,8 +183,37 @@ class Runtime:
             if not known:
                 raise ValueError('service_unknown_release_preserved')
             value = known['package']
-            verify_tree(release, value, uid=os.geteuid())
+            # Obsolete code was admitted under its own (possibly larger) limits.
+            verify_tree(release, value, uid=os.geteuid(), selected=CEILINGS)
             shutil.rmtree(release)  # Verified obsolete code only, never state or receipts.
+
+    def incoming(self):
+        """A private spool for one received archive, inside the operator root."""
+        being_seed._path(self.root)
+        info = self.root.stat()
+        if not self.root.is_dir() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError('service_operator_directory_required')
+        return self.root / ('.incoming-' + uuid.uuid4().hex + '.tar')
+
+    @contextlib.contextmanager
+    def archive(self, source):
+        """Open the received archive: a spooled file from main(), or bounded base64."""
+        if isinstance(source, Spooled):
+            with open(source.path, 'rb') as stream:
+                yield stream
+            return
+        if not isinstance(source, str) or len(source) > encoded_bytes(self.limits):
+            raise ValueError('service_package_capacity')
+        spool = self.incoming()
+        try:
+            fd = os.open(spool, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w+b') as stream:
+                for start in range(0, len(source), 4 * CHUNK):
+                    stream.write(base64.b64decode(source[start:start + 4 * CHUNK], validate=True))
+                stream.flush()
+                yield stream
+        finally:
+            spool.unlink(missing_ok=True)
 
     def health(self, record):
         """Observe actual loaded entry and exact loopback health bytes."""
@@ -259,7 +307,7 @@ class Runtime:
                 return {'state': 'absent', 'digest': envelope['digest']}
             if (current['digest'] if current else None) != envelope['previous']:
                 raise ValueError('service_predecessor_conflict')
-            if len(list(self.root.glob('operation-*.json'))) >= 128:
+            if len(list(self.root.glob('operation-*.json'))) >= self.receipt_limit:
                 raise ValueError('service_receipt_capacity')
             for pending in self.root.glob('operation-*.json'):
                 if json.loads(regular(pending, uid=os.geteuid(), limit=2*1024**2))['state'] == 'dispatched':
@@ -270,36 +318,35 @@ class Runtime:
             elif self.unit_path.exists():
                 raise ValueError('service_existing_unit_preserved')
             self.listener_precondition(current)
-            if not isinstance(envelope['package'], str) or len(envelope['package']) > MAX_ARCHIVE * 4 // 3 + 8:
-                raise ValueError('service_package_capacity')
-            raw = base64.b64decode(envelope['package'], validate=True)
-            package, files = unpack(raw, envelope['digest'])
-            if package['service'] != c['service'] or package['state_schema'] != c['state_schema']:
-                raise ValueError('service_state_or_identity_mismatch')
-            release = self.code / ('release-' + envelope['digest'])
-            if not release.exists():
-                # Bound code storage to current + predecessor + one candidate.
-                self.prune(envelope['digest'])
-                if len(list(self.code.glob('release-*'))) >= 3:
-                    raise ValueError('service_release_retention_required')
-                release.mkdir(mode=0o755)
-                try:
-                    for n, raw_file in files.items():
-                        if n == 'service.json':
-                            raw_file = canonical(package)
-                        p = release / n
-                        p.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-                        atomic(p, raw_file, mode=0o644, max_bytes=MAX_ARCHIVE)
-                        p.chmod(0o644)
-                    # Private operator umasks must not hide immutable code from the service UID.
-                    release.chmod(0o755)
-                    for directory in release.rglob('*'):
-                        if directory.is_dir():
-                            directory.chmod(0o755)
-                except BaseException:
-                    shutil.rmtree(release)
-                    raise
-            verify_tree(release, package, uid=os.geteuid())
+            with self.archive(envelope['package']) as stream:
+                package, members = inspect(stream, envelope['digest'], self.limits)
+                if package['service'] != c['service'] or package['state_schema'] != c['state_schema']:
+                    raise ValueError('service_state_or_identity_mismatch')
+                release = self.code / ('release-' + envelope['digest'])
+                if not release.exists():
+                    # Bound code storage to current + predecessor + one candidate.
+                    self.prune(envelope['digest'])
+                    if len(list(self.code.glob('release-*'))) >= 3:
+                        raise ValueError('service_release_retention_required')
+                    release.mkdir(mode=0o755)
+                    try:
+                        for n, row in members.items():
+                            p = release / n
+                            p.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+                            if n == 'service.json':
+                                atomic(p, canonical(package), mode=0o644, max_bytes=MANIFEST_BYTES)
+                            else:
+                                install(stream, row, p)
+                            p.chmod(0o644)
+                        # Private operator umasks must not hide immutable code from the service UID.
+                        release.chmod(0o755)
+                        for directory in release.rglob('*'):
+                            if directory.is_dir():
+                                directory.chmod(0o755)
+                    except BaseException:
+                        shutil.rmtree(release)
+                        raise
+            verify_tree(release, package, uid=os.geteuid(), selected=self.limits)
             if current and current['digest'] == envelope['digest'] and self.health(current):
                 # Reattest an unchanged healthy release after an operator-only
                 # transport revision. Preserve PID, state and rollback source.
@@ -333,34 +380,146 @@ def re_id(value):
     return isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', value)
 
 
+class Spooled:
+    """A received archive spooled by main(); JSON input can never produce one."""
+
+    def __init__(self, path):
+        self.path = path
+
+
+HEAD_BYTES = 4096
+MARK = b'"package":'
+
+
+def _b64(block):
+    try:
+        return base64.b64decode(block, validate=True)
+    except ValueError:
+        raise ValueError('invalid_service_envelope') from None
+
+
+def _decode(stream, data, sink, bound):
+    """Stream one base64 JSON string body into sink; return the bytes after it."""
+    carry, count = b'', 0
+    while True:
+        end = data.find(b'"')
+        segment = data[:end] if end >= 0 else data
+        count += len(segment)
+        if count > bound:
+            raise ValueError('service_package_capacity')
+        block = carry + segment
+        if end >= 0:
+            stripped = block.rstrip(b'=')
+            if len(block) % 4 or len(block) - len(stripped) > 2 or b'=' in stripped:
+                raise ValueError('invalid_service_envelope')
+            sink.write(_b64(block))
+            return data[end + 1:]
+        # Keep the last (possibly padded) quartet until the closing quote is seen.
+        n = max(0, (len(block) - 1) // 4 * 4)
+        part, carry = block[:n], block[n:]
+        if b'=' in part:
+            raise ValueError('invalid_service_envelope')
+        sink.write(_b64(part))
+        data = stream.read(CHUNK)
+        if not data:
+            raise ValueError('invalid_service_envelope')
+
+
+def read_envelope(stream, sink, selected, hint, spooled=None):
+    """Read the canonical executor envelope, streaming its package into sink.
+
+    The gateway writes canonical JSON (sorted keys, no whitespace), so the
+    package string sits between bounded small fields. Only the package is
+    streamed; every other byte is parsed as JSON and validated by run().
+    Memory stays bounded by CHUNK regardless of the selected archive size.
+    """
+    buffer = b''
+    while MARK not in buffer:
+        if len(buffer) > ENVELOPE_OVERHEAD:
+            raise ValueError('service_executor_input_capacity')
+        chunk = stream.read(HEAD_BYTES)
+        if not chunk:
+            value = json.loads(buffer)  # A small envelope without a package field.
+            if isinstance(value, dict) and isinstance(value.get('digest'), str):
+                hint['digest'] = value['digest']
+            return value
+        buffer += chunk
+    index = buffer.index(MARK) + len(MARK)
+    head, rest = buffer[:index], buffer[index:]
+    found = re.search(rb'"digest":"([a-f0-9]{64})"', head)
+    if found:
+        hint['digest'] = found.group(1).decode()
+    if len(head) > HEAD_BYTES:
+        raise ValueError('invalid_service_envelope')
+    while len(rest.lstrip()) < 4:
+        more = stream.read(HEAD_BYTES)
+        if not more:
+            break
+        rest += more
+    rest = rest.lstrip()
+    if rest.startswith(b'null'):
+        tail, package = rest[4:], None
+    elif rest.startswith(b'"') and sink is not None and spooled is not None:
+        tail, package = _decode(stream, rest[1:], sink, encoded_bytes(selected)), spooled
+    elif rest.startswith(b'"'):
+        raise ValueError('service_package_capacity')
+    else:
+        raise ValueError('invalid_service_envelope')
+    while chunk := stream.read(HEAD_BYTES):
+        tail += chunk
+        if len(tail) > ENVELOPE_OVERHEAD:
+            raise ValueError('service_executor_input_capacity')
+    value = json.loads(head + b'null' + tail)
+    if not isinstance(value, dict) or value.get('package', 0) is not None:
+        raise ValueError('invalid_service_envelope')
+    if isinstance(value.get('digest'), str):
+        hint['digest'] = value['digest']
+    value['package'] = package
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
+    parser.add_argument('--receipt-limit', type=int, default=DEFAULT_SERVICE_RECEIPTS)
     args = parser.parse_args()
     def expired(*_):
         raise TimeoutError('service_executor_deadline')
     signal.signal(signal.SIGALRM, expired)
     signal.alarm(95)  # Includes lock acquisition and receiving transport lifetime.
-    worker, envelope = None, {}
+    worker, hint, spool = None, {}, None
     try:
-        config = json.loads(regular(args.config, uid=os.geteuid(), limit=65536))
-        raw = sys.stdin.buffer.read(MAX_ARCHIVE * 2 + 65537)
-        if len(raw) > MAX_ARCHIVE * 2 + 65536:
-            raise ValueError('service_executor_input_capacity')
-        envelope = json.loads(raw)
-        worker = Runtime(config)
+        try:
+            config = json.loads(regular(args.config, uid=os.geteuid(), limit=65536))
+            worker = Runtime(config, receipt_limit=args.receipt_limit)
+        except (ValueError, OSError):
+            with contextlib.suppress(ValueError, OSError):
+                read_envelope(sys.stdin.buffer, None, limits(), hint)  # Digest for the refusal only.
+            raise
+        # The selected receiver's own limits bound intake; larger archives get a
+        # proportional transfer allowance (the transport deadline must cover it).
+        signal.alarm(95 + transfer_seconds(worker.limits))
+        spool = worker.incoming()
+        fd = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as sink:
+            envelope = read_envelope(sys.stdin.buffer, sink, worker.limits, hint, Spooled(spool))
+        if isinstance(envelope, dict) and isinstance(envelope.get('digest'), str):
+            hint['digest'] = envelope['digest']
         print(json.dumps(worker.run(envelope)))
     except (ValueError, OSError, subprocess.SubprocessError, TimeoutError) as error:
-        import re
         code = str(error)
         if not re.fullmatch(r'[a-z][a-z0-9_]{1,79}', code):
             code = 'service_executor_unconfirmed'
-        digest = envelope.get('digest') if isinstance(envelope, dict) else None
+        digest = hint.get('digest')
         result = {'state': 'uncertain' if worker and worker.dispatched else 'refused', 'error': code}
         if isinstance(digest, str) and HEX.fullmatch(digest):
             result['digest'] = digest
         print(json.dumps(result))
         raise SystemExit(1) from None
+    finally:
+        signal.alarm(0)  # Never leave a pending deadline for an embedding caller.
+        if spool is not None:
+            spool.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

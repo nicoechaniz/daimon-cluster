@@ -233,6 +233,8 @@ function createReviewCache(maxEntries = 3, maxBytes = 48 * 1024 * 1024) {
 }
 
 function installLiveReview(frame) {
+const workFrameOrigin = f => { const dom = typeof f.getAttribute === 'function'; const s = dom ? f.getAttribute('sandbox') : (f.sandbox ?? null); if (s !== null && !String(s).split(/\s+/).includes('allow-same-origin')) return 'null'; try { return new URL((dom ? f.getAttribute('src') : f.src) || f.dataset.src || '', location.href).origin; } catch { return ''; } };
+const workFrameTarget = f => { const o = workFrameOrigin(f); return o === 'null' ? '*' : o; };
   const root = frame.dataset.downloadRoot || '';
   const match = /^\/works\/([a-f0-9]{32})\/([a-f0-9]{64})\/$/.exec(root);
   if (!match) return;
@@ -269,7 +271,7 @@ function installLiveReview(frame) {
       const text=reviewGalleryJSON(data.gallery,jsonLimit);
       if(text!==null) {const {gallery,...envelope}=data;data={...envelope,galleryJSON:text};}
     }
-    frame.contentWindow.postMessage(data, '*');
+    frame.contentWindow.postMessage(data, workFrameTarget(frame));
   };
   function dispose() {
     if (disposed) return;
@@ -428,7 +430,7 @@ function installLiveReview(frame) {
       finally { clearTimeout(deadline); pending = null;if(target&&target!==requested&&!document.hidden)hydrate(target); }
     }
     listen(window, 'message',event=>{
-      if (event.source !== frame.contentWindow || event.origin !== 'null') return;
+      if (event.source !== frame.contentWindow || event.origin !== workFrameOrigin(frame)) return;
       if(support(event.data))return;
       const intent=sceneIntent(event.data);if(intent){cancel();target=intent;if(!pending)hydrate(intent);return;}
       if(acceptReply(event.data)||cancelScene(event.data))return;
@@ -473,17 +475,17 @@ function installLiveReview(frame) {
         version = next;
       }
       delay = 10000;
-      if (wanted && !document.hidden && !controller.signal.aborted) frame.contentWindow.postMessage({type:'home-artifact:review-current',version,resource}, '*');
+      if (wanted && !document.hidden && !controller.signal.aborted) frame.contentWindow.postMessage({type:'home-artifact:review-current',version,resource}, workFrameTarget(frame));
     } catch (error) {
       if (target === requested) target = null;
-      if (!controller.signal.aborted) { delay = Math.min(delay * 2, 60000); frame.contentWindow.postMessage({type:'home-artifact:review-error'}, '*'); }
+      if (!controller.signal.aborted) { delay = Math.min(delay * 2, 60000); frame.contentWindow.postMessage({type:'home-artifact:review-error'}, workFrameTarget(frame)); }
     } finally {
       clearTimeout(requestTimeout); requestTimeout = null; pending = null;
       if (wanted && !document.hidden) timer = setTimeout(poll, immediate ? 0 : delay);
     }
   }
   listen(window, 'message', event => {
-    if (event.source !== frame.contentWindow || event.origin !== 'null') return;
+    if (event.source !== frame.contentWindow || event.origin !== workFrameOrigin(frame)) return;
     const message = event.data;
     if(support(message))return;
     const intent=sceneIntent(message);if(intent){cancel();target=intent;wanted=true;immediate=true;if(!pending)poll();return;}

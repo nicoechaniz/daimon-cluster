@@ -101,6 +101,13 @@ class Kit:
                 stream.write(file.read_bytes())
                 stream.flush()
                 os.fsync(stream.fileno())
+        self.hand_over()
+
+    def hand_over(self) -> None:
+        """The papers are public and the person carries them: with sudo they would be root's."""
+        owner = self.opened.stat()
+        for item in (self.papers, *self.papers.iterdir()):
+            os.chown(item, owner.st_uid, owner.st_gid, follow_symlinks=False)
 
     def step(self, command: str, *arguments: Any, password: bytes | None = None) -> None:
         """One published daimon-rebirth command."""

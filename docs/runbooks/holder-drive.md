@@ -52,11 +52,13 @@ host with the holders, wait for the person at the end of an SSH session:
 
 ```sh
 python -m clusterctl.holder_drive --source ... --source ... \
-  offer --record DELIVERED.json -- ssh HOST sudo python3 -I DIRECTORY/holder_drive.py wait
+  offer --record DELIVERED.json --until UNIX_TIME -- ssh HOST sudo python3 -I DIRECTORY/holder_drive.py wait
 ```
 
-Keep it under a supervisor that restarts it on failure; it exits 0 once the drive was
-read back and writes `DELIVERED.json`, and does nothing if that record exists. The
+`--until` is at most two hours ahead. A supervisor may restart it on failure with the
+same arguments: the end does not move. It exits 0 when the drive was read back, the
+person cancelled or the time ran out, and `DELIVERED.json` says which. With that record
+it does nothing: opening another offer is a new decision with a new record. The
 person runs one line, `sudo DIRECTORY/holder_drive.py write`, and follows it.
 
 What to know:
@@ -64,12 +66,20 @@ What to know:
 - The seeds never leave the first host unsealed. The person's password crosses the SSH
   session, stays in memory on both sides and is never stored. The keys are not written
   to a disk of the person's computer.
-- While the offer waits, root on that computer can take the packages with a password of
-  its choice. Open it when the person is ready, and close it if they postpone.
+- This hands the holders to whoever administers that computer. Nothing here proves that
+  the owner is the one who typed the password: root there can answer in their place.
+  Opening the offer at the agreed moment shortens the time, it does not change that. Use
+  it only when that administrator is trusted with the holders.
 - The writer takes only a removable USB disk and only one. It erases after the person
-  types a word, and refuses a drive with files, an unknown format or non-zero bytes
-  without a format. A new drive with the maker's files counts as used.
-- A sealed package is only as strong as its password. It must have twelve bytes.
+  types a word, and refuses a drive with files, without a format it can list, or with
+  space outside its partitions. A new drive with the maker's files counts as used. The
+  work is tied to the kernel's sequence number of that attachment, so another drive in
+  its place, even an identical one, stops it.
+- Listing files does not show deleted ones: they are erased with the rest.
+- A sealed package is only as strong as its password: 12 letters or more, 1024 bytes at
+  most, as the signing commands read it.
+- Signing asks for the twelve digits that the new computer showed. They stand for the
+  exact request and for whether it is an enrollment or a recovery.
 
 The drive carries its own sheet (`LEEME.txt`) with the four steps to add a body, and
 the programs to do them without installing anything. The steps produce an authorized

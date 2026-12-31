@@ -2,11 +2,12 @@
 
 This side runs where the holders live. The private seeds never leave it: the
 owner's password comes over an SSH session this side opened, and only packages
-already sealed with that password go back. Packages take the genesis form, which
+already sealed with that password go back. Whoever administers the computer at the
+far end could answer in the owner's place: offer only where that is acceptable. Packages take the genesis form, which
 is not bound to a control head, so a later change of bodies does not void them.
 
-Nothing here writes to the source holders. One offer serves one owner and ends
-when their drive has been read back.
+Nothing here writes to the source holders. One offer serves one owner and has one
+end, kept in its record: read back, cancelled, or out of time. It is not reopened.
 """
 from __future__ import annotations
 
@@ -18,6 +19,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Final
@@ -26,6 +29,8 @@ ROLES: Final = ("root", "recovery")
 FILES: Final = ("descriptor.json", "holder.json")
 OFFER: Final = "cluster-holder-drive-offer/v1"
 MINIMUM_PASSWORD: Final = 12
+MAXIMUM_PASSWORD: Final = 1024  # what operator_rebirth reads from its descriptor
+MAXIMUM_OFFER: Final = 7200
 MAXIMUM_LINE: Final = 64 * 1024
 
 
@@ -63,6 +68,8 @@ def seal(role: str, seed: bytes, password: bytes) -> dict[str, bytes]:
         raise HolderDriveError("holder_role_unknown")
     if len(password) < MINIMUM_PASSWORD:
         raise HolderDriveError("holder_password_too_short")
+    if len(password) > MAXIMUM_PASSWORD:
+        raise HolderDriveError("holder_password_too_long")
     with tempfile.TemporaryDirectory(prefix="holder-drive-", dir="/dev/shm") as name:
         target = Path(name) / "holder.json"
         EncryptedKeystore.create(target, lambda: bytearray(password), control_head=PENDING_CONTROL_HEAD,
@@ -123,10 +130,13 @@ def answer(line: bytes, holders: Mapping[str, tuple[bytes, str]], state: dict[st
             state["digest"] = digest(files)
             return {"ok": True, "files": {role: {name: base64.b64encode(data).decode() for name, data in row.items()}
                                           for role, row in files.items()}}
+        if operation == "cancel":
+            state["end"] = "cancelled"
+            return {"ok": True}
         if operation == "done":
             if not state.get("digest") or request["digest"] != state["digest"]:
                 raise HolderDriveError("holder_drive_not_read_back")
-            state["done"] = True
+            state["end"] = "read-back"
             return {"ok": True}
         raise HolderDriveError("holder_drive_request_unknown")
     except HolderDriveError as error:
@@ -135,15 +145,15 @@ def answer(line: bytes, holders: Mapping[str, tuple[bytes, str]], state: dict[st
         return {"ok": False, "code": "holder_drive_request_invalid"}
 
 
-def serve(channel_in: Any, channel_out: Any, holders: Mapping[str, tuple[bytes, str]]) -> bool:
-    """Answer until the drive was read back (True) or the channel closes (False)."""
+def serve(channel_in: Any, channel_out: Any, holders: Mapping[str, tuple[bytes, str]]) -> str | None:
+    """Answer until the drive was read back or the person cancelled; None if the channel closed."""
     state: dict[str, Any] = {}
     while line := channel_in.readline(MAXIMUM_LINE):
         channel_out.write(json.dumps(answer(line, holders, state)).encode() + b"\n")
         channel_out.flush()
-        if state.get("done"):
-            return True
-    return False
+        if state.get("end"):
+            return str(state["end"])
+    return None
 
 
 def write_package(output: Path, sources: list[tuple[Path, Path]], password_file: Path) -> dict[str, str]:
@@ -174,7 +184,8 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
     package.add_argument("--output", type=Path, required=True)
     package.add_argument("--password-file", type=Path, required=True)
     offer = commands.add_parser("offer", help="wait at the end of a command for the owner and their drive")
-    offer.add_argument("--record", type=Path, required=True, help="public record written when the drive was read back")
+    offer.add_argument("--record", type=Path, required=True, help="public record of how it ended; it is not reopened")
+    offer.add_argument("--until", type=int, required=True, help="Unix time when it ends, at most two hours ahead")
     offer.add_argument("channel", nargs=argparse.REMAINDER, help="-- ssh HOST sudo holder-drive wait")
     arguments = parser.parse_args(argv)
     os.umask(0o077)
@@ -185,22 +196,34 @@ def main(argv: list[str] | None = None, *, popen: Callable[..., Any] = subproces
             return 0
         if arguments.record.exists():
             return 0
+        left = arguments.until - time.time()
+        if left > MAXIMUM_OFFER:
+            raise HolderDriveError("holder_offer_too_long")
         holders = load_sources(sources)
     except (HolderDriveError, OSError) as error:
         print(error if isinstance(error, HolderDriveError) else "holder_drive_io_failed", file=sys.stderr)
         return 2
     command = arguments.channel[1:] if arguments.channel[:1] == ["--"] else arguments.channel
-    process = popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    try:
-        done = serve(process.stdout, process.stdin, holders)
-    except BrokenPipeError:
-        done = False
-    finally:
-        process.stdin.close()
-        process.wait()
-    if not done:
+    end = None
+    if left > 0:
+        process = popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        timer = threading.Timer(left, process.kill)
+        timer.start()
+        try:
+            end = serve(process.stdout, process.stdin, holders)
+        except BrokenPipeError:
+            pass
+        finally:
+            timer.cancel()
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            process.stdout.close()
+            process.wait()
+    if end is None and time.time() < arguments.until:
         return 1
-    arguments.record.write_text(json.dumps({"schema": OFFER, "state": "read-back",
+    arguments.record.write_text(json.dumps({"schema": OFFER, "state": end or "expired",
                                             "keys": {role: holders[role][1] for role in ROLES}}) + "\n")
     return 0
 

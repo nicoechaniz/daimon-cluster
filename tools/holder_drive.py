@@ -29,7 +29,9 @@ RUN = Path("/run/holder-drive")
 SOCKET = RUN / "offer.sock"
 RULE = Path("/run/udev/rules.d/99-holder-drive.rules")
 MINIMUM_BYTES = 900_000_000
-MINIMUM_PASSWORD = 12
+MINIMUM_PASSWORD = 12  # letters
+MAXIMUM_PASSWORD = 1024  # bytes, as the signing commands read it
+UNPARTITIONED = 16 * 1024 * 1024
 LABEL = "LLAVE"
 READABLE = {"vfat", "exfat", "ntfs", "ext2", "ext3", "ext4"}
 
@@ -60,14 +62,38 @@ def everything(rows):
         yield from everything(row.get("children") or [])
 
 
-def blank(path, size):
-    """No known format: it counts as empty only if its start and end are zeros."""
-    with open(path, "rb") as stream:
-        for offset in (0, max(0, size - 1024 * 1024)):
-            stream.seek(offset)
-            if any(stream.read(4 * 1024 * 1024 if offset == 0 else 1024 * 1024)):
-                return False
-    return True
+def sequence(path):
+    """The number the kernel gives to each disk it attaches; never used twice."""
+    return int(Path("/sys/class/block", Path(path).name, "diskseq").read_text())
+
+
+def one():
+    """The only candidate, with the identity that the rest of the work is tied to."""
+    found = drives()
+    if len(found) != 1:
+        raise Stop("none" if not found else "many", [f"{name(x)}, {size(x['size'])}" for x in found])
+    drive = found[0]
+    if drive["ro"]:
+        raise Stop("read_only")
+    if drive["size"] < MINIMUM_BYTES:
+        raise Stop("small", size(MINIMUM_BYTES))
+    return drive, sequence(drive["path"])
+
+
+def same(expected):
+    """The candidate again; it must still be the only one, and the same attachment."""
+    try:
+        drive, number = one()
+    except (Stop, OSError, ValueError) as error:
+        raise Stop("changed") from error
+    if number != expected:
+        raise Stop("changed")
+    return drive
+
+
+def node(expected, part=None):
+    """A device name that only this attachment has: it does not pass to another drive."""
+    return f"/dev/disk/by-diskseq/{expected}" + (f"-part{part}" if part else "")
 
 
 def contents(directory):
@@ -94,18 +120,20 @@ def release(drive):
 
 
 def inspect(drive, work):
-    """Stop unless the drive is certainly empty. It is only read."""
+    """Stop unless every part of the drive is known to be empty. It is only read.
+
+    Without a format there is nothing to list, so such a drive or partition is
+    refused, and so is one with space that no partition covers.
+    """
     if not drive.get("children") and Path("/sys/class/block", Path(drive["path"]).name).is_dir() and any(
             (item / "partition").exists() for item in Path("/sys/class/block", Path(drive["path"]).name).iterdir()):
         raise Stop("unknown")  # The kernel sees partitions that the listing does not.
+    if drive.get("children") and sum(x["size"] for x in drive["children"]) + UNPARTITIONED < drive["size"]:
+        raise Stop("unknown")
     for row in volumes(drive):
         if row.get("children"):
             raise Stop("unknown")
         kind = row["fstype"]
-        if not kind:
-            if not blank(row["path"], row["size"]):
-                raise Stop("unknown")
-            continue
         if kind not in READABLE:
             raise Stop("unknown")
         options = "ro,nosuid,nodev,noexec" + (",noload" if kind in {"ext3", "ext4"} else "")
@@ -129,6 +157,10 @@ def size(number):
 
 def name(drive):
     return " ".join(x.strip() for x in (drive.get("vendor"), drive.get("model")) if x and x.strip()) or drive["path"]
+
+
+class Cancelled(Exception):
+    """The person said no: the offer ends too."""
 
 
 class Offer:
@@ -203,17 +235,21 @@ def hashes(directory):
 
 def write(kit, say, ask=input, secret=getpass.getpass):
     offer = Offer()
+    try:
+        prepare(offer, kit, say, ask, secret)
+    except (Cancelled, KeyboardInterrupt, EOFError) as error:
+        try:
+            offer.ask(op="cancel")
+        except (Stop, OSError):
+            pass
+        raise Cancelled from error
+
+
+def prepare(offer, kit, say, ask, secret):
     offer.ask(op="hello")
-    found = drives()
-    if len(found) != 1:
-        raise Stop("none" if not found else "many", [f"{name(x)}, {size(x['size'])}" for x in found])
-    drive = found[0]
-    path = drive["path"]
+    drive, number = one()
+    path, disk = drive["path"], node(number)
     say("found", name(drive), size(drive["size"]), path)
-    if drive["ro"]:
-        raise Stop("read_only")
-    if drive["size"] < MINIMUM_BYTES:
-        raise Stop("small", size(MINIMUM_BYTES))
     work = Path(tempfile.mkdtemp(prefix="work-", dir=RUN))
     point = work / "drive"
     point.mkdir()
@@ -226,26 +262,26 @@ def write(kit, say, ask=input, secret=getpass.getpass):
         inspect(drive, work)
         word = say.text("word")
         if ask(say.text("confirm", word)).strip() != word:
-            raise Stop("cancelled")
+            raise Cancelled
         while True:
             password = unicodedata.normalize("NFC", secret(say.text("password")))
-            if len(password.encode()) < MINIMUM_PASSWORD:
+            if len(password) < MINIMUM_PASSWORD:
                 say("short", MINIMUM_PASSWORD)
+            elif len(password.encode()) > MAXIMUM_PASSWORD:
+                say("long")
             elif password != unicodedata.normalize("NFC", secret(say.text("again"))):
                 say("different")
             else:
                 break
         sealed = offer.ask(op="seal", password=base64.b64encode(password.encode()).decode())["files"]
         # The person may have changed drives while typing: it has to be the same, still empty.
-        same = [x for x in drives() if all(x[k] == drive[k] for k in ("path", "size", "vendor", "model"))]
-        if len(same) != 1:
-            raise Stop("changed")
-        release(same[0])
-        inspect(same[0], work)
+        drive = same(number)
+        release(drive)
+        inspect(drive, work)
+        same(number)
         say("writing")
-        run("wipefs", "--all", *[x["path"] for x in reversed(list(everything([same[0]])))])
-        run("sfdisk", "--quiet", "--wipe", "always", path, input="label: dos\n,,c\n")
-        part = partition(path)
+        run("sfdisk", "--quiet", "--wipe", "always", "--wipe-partitions", "always", disk, input="label: dos\n,,c\n")
+        part = partition(number)
         run("mkfs.vfat", "-F", "32", "-n", LABEL, part)
         run("mount", "-t", "vfat", "-o", "umask=077,nosuid,nodev,noexec", part, str(point))
         try:
@@ -259,7 +295,7 @@ def write(kit, say, ask=input, secret=getpass.getpass):
         finally:
             run("umount", str(point))
         say("reading")
-        run("blockdev", "--flushbufs", path)
+        run("blockdev", "--flushbufs", disk)
         run("mount", "-t", "vfat", "-o", "ro,umask=077,nosuid,nodev,noexec", part, str(point))
         try:
             got = hashes(point)
@@ -294,13 +330,12 @@ def write(kit, say, ask=input, secret=getpass.getpass):
                 pass
 
 
-def partition(path):
+def partition(number):
     """The one partition just made: the system may take a moment to show it."""
     for _ in range(40):
         run("udevadm", "settle")
-        rows = [row for drive in drives() if drive["path"] == path for row in drive.get("children") or []]
-        if len(rows) == 1 and Path(rows[0]["path"]).is_block_device():
-            return rows[0]["path"]
+        if Path(node(number, 1)).is_block_device() and len(same(number).get("children") or []) == 1:
+            return node(number, 1)
         time.sleep(0.25)
     raise Stop("failed", "sfdisk")
 
@@ -333,7 +368,7 @@ def main():
     except Stop as stop:
         values = stop.args[1:]
         say(stop.args[0], *[", ".join(x) if isinstance(x, list) else x for x in values])
-    except (KeyboardInterrupt, EOFError):
+    except (Cancelled, KeyboardInterrupt, EOFError):
         print()
         say("cancelled")
     except (OSError, subprocess.CalledProcessError, StopIteration, ValueError) as error:

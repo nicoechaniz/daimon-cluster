@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,13 @@ def answer(given: str | None, question: str, pattern: str, reason: str) -> str:
         if given is not None:
             raise KitError(reason)
         print(reason)
+
+
+def code(request: Path, recovery: bool) -> str:
+    """Twelve digits for one exact request and operation, to compare between the two computers."""
+    kind = b"recuperacion\0" if recovery else b"alta\0"
+    text = f"{int.from_bytes(hashlib.sha256(kind + request.read_bytes()).digest()[:8]) % 10**12:012d}"
+    return "-".join(text[i:i + 4] for i in (0, 4, 8))
 
 
 def addresses() -> list[str]:
@@ -100,10 +108,9 @@ class Kit:
         row = [command, *map(str, arguments)]
         read = None
         if password is not None:
-            secret = self.fresh("clave")
-            secret.write_bytes(password)
-            read = os.open(secret, os.O_RDONLY)
-            secret.unlink()
+            read, end = os.pipe()
+            with os.fdopen(end, "wb") as stream:
+                stream.write(password)
             row += ["--password-fd", str(read)]
         saved = sys.stdout, sys.stderr
         try:
@@ -268,6 +275,8 @@ class Kit:
         for old in ("activation.json", "rollout.json"):  # signed for an earlier preparation
             (self.papers / old).unlink(missing_ok=True)
         self.publish(self.own / "preparacion/request.json")
+        print("Anotá este código: te lo va a pedir el paso 3.\n\n    ",
+              code(self.own / "preparacion/request.json", mode["recuperacion"]), "\n")
         print("Paso 2 listo. Volvé con el pendrive a la primera computadora y hacé el paso 3 (firmar).")
 
     def firmar(self, arguments: argparse.Namespace) -> None:
@@ -276,9 +285,15 @@ class Kit:
         mode = json.loads(self.paper("tramite.json").read_bytes())
         authority, request = self.paper("authority.json"), self.paper("request.json")
         name = json.loads(request.read_bytes())["body"]["origin"]["body_ref"].split(":")
-        print(f"Se va a autorizar un cuerpo nuevo de {name[-1]} en la computadora «{name[1]}».")
-        if not arguments.si and input("¿Es el que preparaste recién en el paso 2? Escribí SI para seguir: ").strip().upper() not in {"SI", "SÍ"}:
-            raise KitError("No firmé nada.")
+        if mode["recuperacion"]:
+            print(f"RECUPERACIÓN de {name[-1]}: queda un solo cuerpo, el nuevo, en la computadora «{name[1]}».\n"
+                  "TODOS los demás quedan de baja, también el de esta computadora.")
+        else:
+            print(f"ALTA de un cuerpo nuevo de {name[-1]} en la computadora «{name[1]}». Los demás siguen igual.")
+        typed = arguments.codigo or input("Para firmar, escribí el código que mostró el paso 2: ")
+        if re.sub(r"\D", "", typed) != code(request, mode["recuperacion"]).replace("-", ""):
+            raise KitError("Ese código no es el de este trámite. No firmé nada. Fijate si lo copiaste bien; si está bien, "
+                           "el pendrive trae otro pedido: empezá de nuevo desde el paso 1.")
         ours, host_password = self.host_holders(settings)
         intent, activation = self.fresh("intent.json"), self.fresh("activation.json")
         if mode["recuperacion"]:
@@ -343,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     new.add_argument("--apartar", action="store_true", help=argparse.SUPPRESS)
     new.add_argument("--puerto", type=int, default=22686)
     sign = commands.add_parser("firmar", parents=[common], help="paso 3, en la primera computadora")
-    sign.add_argument("--si", action="store_true", help=argparse.SUPPRESS)
+    sign.add_argument("--codigo", help=argparse.SUPPRESS)
     commands.add_parser("activar", parents=[common], help="paso 4, en la computadora nueva")
     arguments = parser.parse_args(argv)
     os.umask(0o077)

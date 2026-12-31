@@ -65,14 +65,15 @@ Paso 2, en B:
     Pregunta un nombre corto para B, sin espacios (por ejemplo: taller).
     Después muestra la dirección de A y las de B, y hay que escribir la de B
     que esté en la misma red: casi siempre empieza con los mismos números.
+    Al final muestra un código de doce números. Anotalo: lo pide el paso 3.
     Las llaves propias del cuerpo nuevo quedan en B y no salen de ahí.
 
 Paso 3, en A:
     sudo bash llave.sh firmar
 
-    Muestra el nombre de la computadora que va a autorizar. Tiene que ser el que
-    escribiste en el paso 2. Si es, escribí SI; si no, otra cosa y no firma nada.
-    Después pide la contraseña del pendrive.
+    Dice qué va a hacer y con qué computadora: tiene que ser un ALTA y el nombre
+    que escribiste en el paso 2. Pide el código que anotaste; si no coincide no
+    firma nada. Después pide la contraseña del pendrive.
 
 Paso 4, en B:
     sudo bash llave.sh activar
@@ -83,8 +84,9 @@ Paso 4, en B:
 Encenderlo:
     Esto lo hace el daimon desde A, u otra persona que sepa administrar
     servidores. Decile: "el cuerpo nuevo está en /root/cuerpo-nuevo de B y la
-    hoja de alta está en el pendrive, en tramite/rollout.json. La guía es
-    guias/distributed-rebirth.md, desde Phase 3".
+    hoja de alta está en el pendrive, en tramite/rollout.json: hay que copiarla
+    con permiso solo del dueño (0600). La guía es guias/distributed-rebirth.md,
+    desde Phase 3".
 
 
 SI SE PERDIERON O ROBARON LAS LLAVES RAÍZ
@@ -98,12 +100,13 @@ Son los mismos cuatro pasos, pero el primero se escribe así:
     sudo bash llave.sh pedir --recuperar
 
 Pide escribir una palabra para confirmar y la contraseña del pendrive. Después
-seguí con los pasos 2, 3 y 4. Al terminar quedan tres cosas por hacer:
+seguí con los pasos 2, 3 y 4; el 3 tiene que decir RECUPERACIÓN. Al terminar quedan tres cosas por hacer:
 
   1. Encender el cuerpo nuevo. El de A quedó de baja, así que lo hace una
      persona que sepa administrar servidores. Decile: "el cuerpo nuevo está en
      /root/cuerpo-nuevo de B y la guía es guias/distributed-rebirth.md, desde
-     Recovery-quorum rebirth".
+     Recovery-quorum rebirth". Para que conserve sus conversaciones hace falta
+     además una copia comprobada de un cuerpo anterior; la guía dice cuál.
   2. Repartir las tres llaves raíz nuevas. Están en A, en la carpeta raiz-nueva
      que mostró el paso 1. No borres esa carpeta: es lo único que las tiene.
   3. Hacer un pendrive nuevo: la RAÍZ de este ya no sirve. Lo prepara el daimon

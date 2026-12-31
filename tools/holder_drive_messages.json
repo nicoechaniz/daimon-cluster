@@ -9,7 +9,7 @@
     "small": "Ese pendrive es muy chico: hace falta uno de al menos {0}.",
     "busy": "Algo está usando el pendrive. Cerrá las ventanas que lo tengan abierto y probá de nuevo.",
     "content": "El pendrive tiene cosas adentro ({0}). No borré nada. Usá uno vacío.",
-    "unknown": "No puedo asegurar que ese pendrive esté vacío. No borré nada. Usá uno vacío.",
+    "unknown": "No puedo asegurar que ese pendrive esté vacío: tiene partes que no puedo leer o no tiene formato. No borré nada. Usá otro, o formatealo vos desde el explorador de archivos si sabés que no tiene nada.",
     "word": "FORMATEAR",
     "confirm": "Está vacío. Lo voy a formatear para guardar las llaves.\nPara seguir escribí {0} y Enter (cualquier otra cosa cancela): ",
     "password": "Elegí una contraseña, por ejemplo cuatro palabras sueltas (no se ve mientras escribís): ",
@@ -20,11 +20,12 @@
     "writing": "Escribiendo... no saques el pendrive.",
     "reading": "Comprobando que se pueda leer y que las llaves abran...",
     "damaged": "Lo que quedó en el pendrive no se lee bien. No lo uses como llave: probá con otro.",
-    "done": "Listo: las dos llaves abren con tu contraseña. Ya podés sacar el pendrive.\nSin la contraseña el pendrive no sirve, y nadie más la sabe. Adentro hay una hoja: LEEME.txt",
-    "cancelled": "Cancelado.",
+    "done": "Listo: las dos llaves abren con tu contraseña. Ya podés sacar el pendrive.\nLa contraseña no quedó guardada en ningún lado: si la olvidás, no se puede recuperar. Adentro hay una hoja: LEEME.txt",
+    "cancelled": "Cancelado: las llaves dejaron de esperar. Para hacerlo otro día, avisale a tu daimon.",
     "refused": "No pude preparar las llaves ({0}). Avisale a tu daimon.",
-    "failed": "Falló un paso ({0}). El pendrive puede haber quedado a medio escribir; se puede empezar de nuevo.",
-    "untold": "Se cortó la conexión antes de avisar que terminó: contáselo a tu daimon. El pendrive está bien."
+    "failed": "Falló un paso ({0}). El pendrive puede haber quedado a medio escribir. Formatealo desde el explorador de archivos y probá de nuevo.",
+    "untold": "Se cortó la conexión antes de avisar que terminó: contáselo a tu daimon. El pendrive está bien.",
+    "long": "Es demasiado larga. Elegí una más corta."
   },
   "en": {
     "root": "This program needs administrator rights: write the line with sudo in front.",
@@ -36,7 +37,7 @@
     "small": "That drive is too small: it takes one of at least {0}.",
     "busy": "Something is using the drive. Close the windows that have it open and try again.",
     "content": "The drive has things inside ({0}). Nothing was erased. Use an empty one.",
-    "unknown": "It is not certain that the drive is empty. Nothing was erased. Use an empty one.",
+    "unknown": "It is not certain that the drive is empty: it has parts that cannot be read or no format. Nothing was erased. Use another one, or format it yourself from the file manager if you know it holds nothing.",
     "word": "FORMAT",
     "confirm": "It is empty. It will be formatted to keep the keys.\nTo go on write {0} and Enter (anything else cancels): ",
     "password": "Choose a password, for example four unrelated words (it is not shown while you write): ",
@@ -47,10 +48,11 @@
     "writing": "Writing... do not take the drive out.",
     "reading": "Checking that it can be read and that the keys open...",
     "damaged": "What is on the drive does not read well. Do not use it as a key: try another one.",
-    "done": "Ready: both keys open with your password. The drive can be taken out.\nWithout the password the drive is of no use, and nobody else knows it. There is a sheet inside: LEEME.txt",
-    "cancelled": "Cancelled.",
+    "done": "Ready: both keys open with your password. The drive can be taken out.\nThe password was not stored anywhere: if it is forgotten, it cannot be recovered. There is a sheet inside: LEEME.txt",
+    "cancelled": "Cancelled: the keys are no longer waiting. To do it another day, tell your daimon.",
     "refused": "The keys could not be prepared ({0}). Tell your daimon.",
-    "failed": "A step failed ({0}). The drive may be half written; it is safe to start again.",
-    "untold": "The connection was cut before the end was reported: tell your daimon. The drive is good."
+    "failed": "A step failed ({0}). The drive may be half written. Format it from the file manager and try again.",
+    "untold": "The connection was cut before the end was reported: tell your daimon. The drive is good.",
+    "long": "It is too long. Choose a shorter one."
   }
 }

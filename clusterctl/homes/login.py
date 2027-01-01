@@ -321,6 +321,10 @@ def routes(handler, app, method, data=b''):
     def claim_form(code,request):
         return ('<form method="post" action="/access/claim"><input type="hidden" name="code" value="'+html.escape(code,quote=True)+
             '"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Continuar después de aprobar</button></form>')
+    def invitation_form(request):
+        return ('<form method="post" action="/access/invitation"><label for="invitation">¿Es tu primera vez? Escribí el código que te pasaron</label>'
+            '<p><input id="invitation" name="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" placeholder="ABCDE-FGHJK" required></p>'
+            '<input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Entrar con mi código</button></form>')
     if method=='GET':
         if path in ('/home.css','/access-client.js','/passkeys.js','/login.js','/fonts/space-grotesk-latin.woff2'):
             asset=Path(__file__).parent/'assets'/path.lstrip('/')
@@ -348,9 +352,16 @@ def routes(handler, app, method, data=b''):
             destination='/signin?'+urlencode({'request':continued}) if continued else '/?google-linked=1'
             handler.respond(303,b'',cookies=tuple(headers),headers=(('Location',destination),));return True
         if path=='/access':
+            from . import invitations
             grant,proof=app.sessions.request(home=sso.context,origin=sso.origin)
-            body='<h1>Entrá con tu daimon</h1><p>Para identificarte por primera vez o recuperar el acceso, enviá este código a tu propio daimon:</p><p><strong>'+grant['code']+'</strong></p><p>Si tu daimon no está disponible, pasale este código a la persona operadora que ya autorizamos para ayudarte. Mantené esta página abierta: solo este navegador puede completar el ingreso.</p>'+claim_form(grant['code'],request)
-            handler.respond(200,page('Recuperar acceso',body), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,900),));return True
+            if request:invitations.heading(app,grant['code'],request)
+            body=('<h1>Pedí que te abran</h1><p>Pasale este código a la persona que te ayuda a entrar, o a tu daimon si ya podés hablarle:</p><p><strong>'+grant['code']+
+                '</strong></p><p id="claim-status" role="status" aria-live="polite">Dejá esta página abierta: solo este navegador puede completar el ingreso.</p>'+claim_form(grant['code'],request))
+            handler.respond(200,page('Pedir ayuda para entrar',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,900),));return True
+        if path=='/access/claim':
+            # Only whether this browser's own code was approved: the page then goes on by itself.
+            handler.respond(200,{'approved':app.sessions.approved(home=sso.context,origin=sso.origin,
+                code=one('code') or '',proof=cookie('__Host-home-proof'))});return True
         if path=='/access/operator-recovery':
             from . import operator_recovery
             if not actor: raise ValueError('human_login_required')
@@ -358,12 +369,15 @@ def routes(handler, app, method, data=b''):
             if not grants:
                 body='<h1>Sin recuperaciones pendientes</h1><p>No hay una recuperación autorizada a tu nombre en este momento.</p>'
             else:
-                body='<h1>Aprobar un ingreso por otra persona</h1><p>Usá esto solo cuando la persona indicada te lo pida y te pase el código que ve ahora en su propio navegador. Al aprobar, confirmás con tu huella ahí mismo.</p><p id="passkey-status" role="status" aria-live="polite"></p>'
+                body='<h1>Aprobar un ingreso por otra persona</h1><p>Podés crear un código de invitación y pasárselo, o aprobar el que la persona ve ahora en su pantalla. Confirmás con tu huella ahí mismo.</p><p id="passkey-status" role="status" aria-live="polite"></p>'
                 for grant in grants:
                     beneficiary=app.authority.actor(grant['beneficiary'])
                     body+=('<form method="post" action="/access/operator-recovery"><p>'+html.escape(beneficiary.name if beneficiary else grant['beneficiary'])+
                         ' · '+html.escape(app.homes.get(grant['home'],{}).get('name',''))+'</p><input type="hidden" name="grant" value="'+html.escape(grant['id'],quote=True)+
                         '"><label>Código de su navegador <input name="code" autocomplete="off" inputmode="text" maxlength="10" required></label><button>Aprobar este ingreso</button></form>')
+                    if grant['standing']:
+                        body+=('<form method="post" action="/access/operator-recovery"><input type="hidden" name="invite" value="'+html.escape(grant['id'],quote=True)+
+                            '"><button>Crear un código de invitación para '+html.escape(beneficiary.name if beneficiary else '')+'</button></form>')
             handler.respond(200,page('Recuperación asistida',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8');return True
         if path=='/access/keys':
             if not actor: raise ValueError('human_login_required')
@@ -405,9 +419,9 @@ def routes(handler, app, method, data=b''):
                 body+='<form method="post" action="/access/logout"><button>Cerrar sesión en todos los espacios</button></form>'
                 body+=''.join('<p><a href="'+html.escape(h['public_url'],quote=True)+'">'+html.escape(h['name'])+'</a></p>' for h in app.homes.values())
             else:
-                body='<h1>Entrá a nuestros espacios</h1><p>Usá tu huella o la llave que ya guardaste. Tu identidad y tus permisos se conservan entre homes.</p><button id="passkey-action" data-mode="login" data-auto-login="'+str(path=='/signin').lower()+'" data-login-return="'+html.escape(continuation,quote=True)+'">Entrar con huella</button><p id="passkey-status" role="status" aria-live="polite"></p>'
+                body='<h1>Entrá a nuestros espacios</h1>'+invitation_form(request)+'<h2>¿Ya entraste antes?</h2><p>Usá tu huella o la llave que ya guardaste. Tu identidad y tus permisos se conservan entre homes.</p><button id="passkey-action" data-mode="login" data-auto-login="'+str(path=='/signin').lower()+'" data-login-return="'+html.escape(continuation,quote=True)+'">Entrar con huella</button><p id="passkey-status" role="status" aria-live="polite"></p>'
                 if sso.google:body+='<form method="post" action="/google/login"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Entrar con Google</button></form>'
-                body+='<p><a href="/access?'+html.escape(urlencode({'request':request or ''}),quote=True)+'">Primera vez o recuperar acceso con mi daimon</a></p>'
+                body+='<p><a href="/access?'+html.escape(urlencode({'request':request or ''}),quote=True)+'">No tengo código ni huella: pedir ayuda</a></p>'
             handler.respond(200,page('Entrar',notice+body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8');return True
         handler.respond(404,{});return True
     if method=='POST':
@@ -453,6 +467,28 @@ def routes(handler, app, method, data=b''):
             handler.respond(200,page('Ingreso aprobado','<h1>Ingreso aprobado</h1><p>'+html.escape(result['beneficiary'])+
                 ' ya puede tocar «Continuar después de aprobar» en su navegador. El ingreso se completa solo ahí.</p>'),'text/html; charset=utf-8')
             return True
+        if path=='/access/operator-recovery' and set(values)=={'invite'}:
+            from . import invitations
+            try: made=invitations.invite_by_grant(app,token=token,browser_proof=cookie('__Host-home-proof'),grant_id=values['invite'][0])
+            except ValueError as exc:
+                reason=OPERATOR_RECOVERY_REFUSALS.get(str(exc))
+                if reason is None:raise
+                handler.respond(403,page('Código no creado','<h1>Todavía no se creó</h1><p>'+reason+
+                    '</p><p><a href="/access/operator-recovery">Volver a intentar</a></p>'),'text/html; charset=utf-8')
+                return True
+            handler.respond(200,page('Código de invitación','<h1>'+html.escape(made['code'])+'</h1><p>Es para '+html.escape(made['person'])+' · '+html.escape(made['home_name'])+
+                '. Pasáselo: lo escribe en la página de ingreso y queda adentro. Sirve una semana y solo para esa persona. Si creás otro, este deja de servir.</p>'
+                '<p><a href="/access/operator-recovery">Volver</a></p>'),'text/html; charset=utf-8')
+            return True
+        if path=='/access/invitation' and set(values)=={'code','request'}:
+            from . import invitations
+            wanted=values['request'][0]
+            try: session,proof=invitations.accept(app,values['code'][0])
+            except ValueError as exc:
+                if str(exc)!='login_invitation_unavailable':raise
+                handler.respond(403,page('Código','<h1>Ese código no funcionó</h1><p>Fijate que esté escrito igual. Si ya pasó una semana o te pasaron otro más nuevo, pedí uno nuevo a quien te lo dio.</p>'+
+                    invitation_form(wanted)),'text/html; charset=utf-8');return True
+            return onward(signin(wanted),(set_cookie('__Host-home',session,COOKIE_MAX_AGE),set_cookie('__Host-home-proof',proof,900)))
         if path=='/access/claim' and set(values)=={'code','request'}:
             code,wanted=values['code'][0],values['request'][0]
             try:
@@ -463,7 +499,7 @@ def routes(handler, app, method, data=b''):
                     html.escape(signin(wanted),quote=True)+'">Seguir con el ingreso</a></p>'),'text/html; charset=utf-8');return True
             if session:return onward(signin(wanted),(set_cookie('__Host-home',session,COOKIE_MAX_AGE),))
             handler.respond(200,page('Esperando aprobación','<h1>Todavía falta la aprobación</h1><p>Tu código es <strong>'+html.escape(code)+
-                '</strong>. Cuando tu daimon lo haya aprobado, continuá desde acá.</p>'+claim_form(code,wanted)),'text/html; charset=utf-8')
+                '</strong>. Dejá esta página abierta.</p><p id="claim-status" role="status" aria-live="polite"></p>'+claim_form(code,wanted),'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'),'text/html; charset=utf-8')
             return True
         if path in ('/google/link','/google/login') and set(values)<= {'request'}:
             target,proof=sso.google_begin(path.rsplit('/',1)[-1],token,values.get('request',[''])[0] or None)

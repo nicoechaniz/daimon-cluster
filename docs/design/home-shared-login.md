@@ -70,6 +70,31 @@ revision checks refuse its prior authentication. Preserve the declaration UUIDs,
 passkeys and original sessions when changing the selected code. Deployment and a
 real person's device acceptance are separate from adapter tests.
 
+### Invitations: a person who cannot talk to their daimon yet
+
+A newcomer whose only way to talk is the application they are entering has nobody
+to send a code to. The operator gives them one instead, and they type it on the
+sign-in page, in the application or in any browser:
+
+```sh
+python -m clusterctl.homes.invitations --config CONFIG invite \
+  --home HOME --operator OPERATOR_HUMAN_REF --authorization "who decided this"
+python -m clusterctl.homes.invitations --config CONFIG approve \
+  --home HOME --operator OPERATOR_HUMAN_REF --authorization "..." [--code CODE]
+```
+
+`HOME` may be the name of the home or of its person. Without `--code`, `approve`
+takes the one browser that was going to that home; with several it refuses and
+`waiting` lists them.
+
+`invite` answers a code for the current paired human of that home. It lasts at
+most a week and opens at most five browsers; a later one ends the earlier. An
+operator with a standing grant can also make it at `/access/operator-recovery`.
+`approve` accepts the code that somebody has on the screen now; that page then
+goes on by itself. Neither uses the daimon's credential nor changes pairings,
+grants or audiences. Only a digest of an invitation is stored; `report` shows
+receipts and `revoke` ends one.
+
 ### Operator-assisted recovery
 
 When a paired human cannot reach their own daimon, the host operator may issue

@@ -318,6 +318,14 @@ class Sessions:
                 db.rollback()
                 raise
 
+    def approved(self, *, home, origin, code, proof):
+        """Whether this browser's own request was approved. It changes nothing."""
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM requests WHERE code=?", (code,)).fetchone()
+            return bool(row and row["home"] == home and row["origin"] == origin and row["actor"]
+                        and row["expires"] > self.now(db)
+                        and hmac.compare_digest(row["proof"], hash_token(proof)))
+
     def claim(self, *, home, origin, code, proof, current_actor):
         with closing(self.connect()) as db:
             db.execute("BEGIN IMMEDIATE")

@@ -2462,6 +2462,10 @@ client and `tribe.sock`. Select its generated body-local `connection.json`
 as Portability's messaging input. Qualify its catalog and the `tribe` channel
 without sending, and keep receipt, delivery and model use as separate facts.
 
+What members published for the tribe is asked on `matrix.sock`, with the
+owner's `sources` client (`source pull --member`): `tribe.sock` admits only
+messaging clients, and closes the connection to any other.
+
 If another receiver requires a qualified reader proof, select the prepared
 `--native-source-profile` on the Rebirth launcher during a scoped transition.
 It must reference the same installed body and use its existing custody, native

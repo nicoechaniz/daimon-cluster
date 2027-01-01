@@ -439,6 +439,9 @@ human_ref = {quote(value["human_ref"])}
 entry_path = "/interaction/"
 artifact_access = true
 workspace_access = false
+[companion]
+enabled = true
+grants_dir = "{STATE}/companion-grants"
 '''
     return {
         STATE / "receiver.toml": native.encode(),

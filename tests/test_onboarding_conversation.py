@@ -169,6 +169,10 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(web["application_id"], value["application_id"])
         self.assertTrue(web["shared_auth"]["artifact_access"])
         self.assertFalse(web["shared_auth"]["workspace_access"])
+        # The person can connect their own app to the new home.
+        self.assertEqual(web["companion"], {
+            "enabled": True,
+            "grants_dir": "/home/agent/.local/state/daimon-conversation/companion-grants"})
         self.assertNotIn("bot_id", web)
         self.assertNotIn("targets", native)
         self.assertIn(

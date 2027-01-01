@@ -135,3 +135,54 @@ def test_native_recovery_diagnostic_keeps_only_closed_values(capsys, code, expos
     detail = result['exceptions'][0]
     assert ('reader_recovery_failure' in detail) is exposed
     assert 'private' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('readings,base_reads', [(0, False), (1, True), (2, False)])
+def test_owner_clients_reach_the_reading_that_lives_in_the_group_view(monkeypatch, readings, base_reads):
+    """The group's view admits messaging only: without this nobody could ask."""
+    from dataclasses import dataclass, field
+
+    @dataclass(frozen=True)
+    class Service:
+        capabilities: tuple
+        published: object = None
+        router: object = None
+        messaging: object = None
+
+    @dataclass(frozen=True)
+    class View:
+        socket_path: str
+        service: Service
+        messaging_http: object = None
+        peer_dispatcher: object = None
+        peer_context: object = None
+        egress: object = field(default_factory=lambda: SimpleNamespace(validate_registry=lambda paths: None))
+
+    base = View('matrix.sock', Service(('source.pull',)))
+    groups = [View(f'tribe-{index}.sock', Service(('messaging.send',), published=object()))
+              for index in range(readings)] or [View('tribe.sock', Service(('messaging.send',)))]
+    served = {}
+    stop = threading.Event()
+
+    def ready(runtime, *, stop, ready_descriptor):
+        served[runtime.socket_path] = runtime
+        os.write(ready_descriptor, b'READY\n')
+        os.close(ready_descriptor)
+        stop.wait()
+
+    monkeypatch.setattr(daemon, 'serve_forever', ready)
+    reader, writer = os.pipe()
+    worker = threading.Thread(target=serve_views, args=([base, *groups], stop), kwargs={'ready_descriptor': writer})
+    worker.start()
+    try:
+        assert os.read(reader, 16) == b'READY\n'
+    finally:
+        stop.set()
+        worker.join(timeout=5)
+        os.close(reader)
+    owner = served['matrix.sock']
+    assert owner.service.published is (groups[0].service.published if base_reads else None)
+    # Only the reading is shared: neither view gains the other's clients.
+    assert owner.service.capabilities == ('source.pull',)
+    assert [served[group.socket_path] for group in groups] == groups
+    assert base.service.published is None

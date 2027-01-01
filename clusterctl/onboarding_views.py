@@ -31,6 +31,22 @@ def serve_native_view(view: Any, stop: threading.Event, *, ready_descriptor: int
     daemon.serve_forever(view, stop=stop, ready_descriptor=ready_descriptor, **options)
 
 
+def _owner_reads_published(views: list[Any]) -> list[Any]:
+    """Let the owner's own clients ask for what the members published.
+
+    The reading lives with the one mailbox, in the group's view, and that view
+    admits messaging clients only. The first view is the same runtime over the
+    same source registry, and it is the one that authenticates `source.pull`.
+    """
+    from dataclasses import replace
+    readings = [reading for view in views[1:]
+        if (reading := getattr(getattr(view, 'service', None), 'published', None)) is not None]
+    if len(readings) != 1:
+        return views
+    base, *others = views
+    return [replace(base, service=replace(base.service, published=readings[0])), *others]
+
+
 def serve_views(views: list[Any], stop: threading.Event, *, ready_descriptor: int | None = None,
                 startup_deadline_ns: int | None = None) -> None:
     from daimon_matrix import daemon
@@ -40,6 +56,7 @@ def serve_views(views: list[Any], stop: threading.Event, *, ready_descriptor: in
     listeners.extend(view.peer_listen for view in views if view.peer_dispatcher and view.peer_listen)
     if not views or len(listeners) != len(set(listeners)) or len({view.socket_path for view in views}) != len(views):
         raise OnboardingError('onboarding_runtime_listener_collision')
+    views = _owner_reads_published(views)
     for view in views:
         view.egress.validate_registry(daemon._enabled_egress_paths(view))
     pipes = [os.pipe() for _ in views]

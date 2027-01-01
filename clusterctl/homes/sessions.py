@@ -318,6 +318,14 @@ class Sessions:
                 db.rollback()
                 raise
 
+    def shown(self, *, home, origin, proof):
+        """The unclaimed code that this browser already shows, so that loading the page again keeps it."""
+        with closing(self.connect()) as db:
+            now = self.now(db)
+            row = db.execute("SELECT * FROM requests WHERE proof=? AND home=? AND origin=? AND claimed=0 AND expires>?",
+                             (hash_token(proof), home, origin, now + 60)).fetchone()
+            return {"code": row["code"], "expires_at": row["expires"], "left": row["expires"] - now} if row else None
+
     def approved(self, *, home, origin, code, proof):
         """Whether this browser's own request was approved. It changes nothing."""
         with closing(self.connect()) as db:

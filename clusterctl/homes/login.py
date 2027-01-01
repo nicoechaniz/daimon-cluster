@@ -353,11 +353,13 @@ def routes(handler, app, method, data=b''):
             handler.respond(303,b'',cookies=tuple(headers),headers=(('Location',destination),));return True
         if path=='/access':
             from . import invitations
-            grant,proof=app.sessions.request(home=sso.context,origin=sso.origin)
+            proof=cookie('__Host-home-proof')
+            grant=app.sessions.shown(home=sso.context,origin=sso.origin,proof=proof)
+            if not grant:grant,proof=app.sessions.request(home=sso.context,origin=sso.origin)
             if request:invitations.heading(app,grant['code'],request)
             body=('<h1>Pedí que te abran</h1><p>Pasale este código a la persona que te ayuda a entrar, o a tu daimon si ya podés hablarle:</p><p><strong>'+grant['code']+
                 '</strong></p><p id="claim-status" role="status" aria-live="polite">Dejá esta página abierta: solo este navegador puede completar el ingreso.</p>'+claim_form(grant['code'],request))
-            handler.respond(200,page('Pedir ayuda para entrar',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,900),));return True
+            handler.respond(200,page('Pedir ayuda para entrar',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,grant.get('left',900)),));return True
         if path=='/access/claim':
             # Only whether this browser's own code was approved: the page then goes on by itself.
             handler.respond(200,{'approved':app.sessions.approved(home=sso.context,origin=sso.origin,

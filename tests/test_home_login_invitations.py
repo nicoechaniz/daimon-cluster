@@ -147,6 +147,8 @@ def test_http_from_the_home_to_the_home_with_only_the_code(login_system):
         status, page, proof = call('GET', '/access')
         code = re.search(r'<strong>([0-9A-F]{10})</strong>', page)[1]
         assert 'claim-status' in page and call('GET', '/access/claim?code=' + code, proof)[1] == '{"approved": false}'
+        again, other = (re.search(r'<strong>([0-9A-F]{10})</strong>', call('GET', '/access', who)[1])[1] for who in (proof, ''))
+        assert again == code != other  # loading it again keeps the code; another browser has its own
         invitations.approve(app, context=app.sso.context, home='two', operator='human', authorization='x', code=code)
         assert call('GET', '/access/claim?code=' + code, proof)[1] == '{"approved": true}'
         assert call('GET', '/access/claim?code=' + code)[1] == '{"approved": false}'

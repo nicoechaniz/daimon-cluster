@@ -318,6 +318,13 @@ def routes(handler, app, method, data=b''):
             'text/html; charset=utf-8',cookies=cookies);return True
     def signin(request,**more):
         return '/signin?'+urlencode({'request':request,**more}) if request else '/'
+    def let_in(app,actor):
+        from datetime import datetime,timedelta,timezone
+        from . import invitations
+        seen=[e for home in app.homes if app.authority.paired_human(home)==actor.ref for e in invitations.entries(app,home,actor.ref)]
+        if not seen:return ''
+        last=max(seen,key=lambda e:e['signed_in']);at=datetime.fromtimestamp(last['signed_in'],timezone(timedelta(hours=-3)))
+        return '<p>'+html.escape(last['let_in_by'])+' te ayudó a entrar el '+at.strftime('%-d/%-m/%Y a las %H:%M')+' (hora argentina).</p>'
     def claim_form(code,request):
         return ('<form method="post" action="/access/claim"><input type="hidden" name="code" value="'+html.escape(code,quote=True)+
             '"><input type="hidden" name="request" value="'+html.escape(request or '',quote=True)+'"><button>Continuar después de aprobar</button></form>')
@@ -358,7 +365,7 @@ def routes(handler, app, method, data=b''):
             if not grant:grant,proof=app.sessions.request(home=sso.context,origin=sso.origin)
             if request:invitations.heading(app,grant['code'],request)
             body=('<h1>Pedí que te abran</h1><p>Pasale este código a la persona que te ayuda a entrar, o a tu daimon si ya podés hablarle:</p><p><strong>'+grant['code']+
-                '</strong></p><p id="claim-status" role="status" aria-live="polite">Dejá esta página abierta: solo este navegador puede completar el ingreso.</p>'+claim_form(grant['code'],request))
+                '</strong></p><p id="claim-status" data-left="'+str(grant.get('left',900))+'" role="status" aria-live="polite">Dejá esta página abierta: solo este navegador puede completar el ingreso.</p>'+claim_form(grant['code'],request))
             handler.respond(200,page('Pedir ayuda para entrar',body,'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'), 'text/html; charset=utf-8',cookies=(set_cookie('__Host-home-proof',proof,grant.get('left',900)),));return True
         if path=='/access/claim':
             # Only whether this browser's own code was approved: the page then goes on by itself.
@@ -408,7 +415,7 @@ def routes(handler, app, method, data=b''):
                       '<p role="status">Google quedó desvinculado. Podés seguir usando tu huella.</p>' if one('google-unlinked')=='1' else '')
             if actor:
                 offer=passkey_offer(app,actor,token)
-                body='<h1>Hola, '+html.escape(actor.name)+'</h1>'
+                body='<h1>Hola, '+html.escape(actor.name)+'</h1>'+let_in(app,actor)
                 if offer:
                     body+=('<p><strong>Todavía no guardaste tu huella.</strong> Guardala ahora y la próxima vez entrás solo, sin códigos. '
                         'Sirve la huella, la cara, el patrón o el PIN de este teléfono.</p><button id="passkey-action" data-mode="register">Guardar mi huella</button>'
@@ -479,7 +486,7 @@ def routes(handler, app, method, data=b''):
                     '</p><p><a href="/access/operator-recovery">Volver a intentar</a></p>'),'text/html; charset=utf-8')
                 return True
             handler.respond(200,page('Código de invitación','<h1>'+html.escape(made['code'])+'</h1><p>Es para '+html.escape(made['person'])+' · '+html.escape(made['home_name'])+
-                '. Pasáselo: lo escribe en la página de ingreso y queda adentro. Sirve una semana y solo para esa persona. Si creás otro, este deja de servir.</p>'
+                '. Pasáselo: lo escribe en la página de ingreso y queda adentro. Sirve una sola vez, durante una semana y solo para esa persona. Si creás otro, este deja de servir.</p>'
                 '<p><a href="/access/operator-recovery">Volver</a></p>'),'text/html; charset=utf-8')
             return True
         if path=='/access/invitation' and set(values)=={'code','request'}:
@@ -488,20 +495,21 @@ def routes(handler, app, method, data=b''):
             try: session,proof=invitations.accept(app,values['code'][0])
             except ValueError as exc:
                 if str(exc)!='login_invitation_unavailable':raise
-                handler.respond(403,page('Código','<h1>Ese código no funcionó</h1><p>Fijate que esté escrito igual. Si ya pasó una semana o te pasaron otro más nuevo, pedí uno nuevo a quien te lo dio.</p>'+
+                handler.respond(403,page('Código','<h1>Ese código no funcionó</h1><p>Fijate que esté escrito igual. Si ya lo usaste, pasó una semana o te pasaron otro más nuevo, pedí uno nuevo a quien te lo dio.</p>'+
                     invitation_form(wanted)),'text/html; charset=utf-8');return True
             return onward(signin(wanted),(set_cookie('__Host-home',session,COOKIE_MAX_AGE),set_cookie('__Host-home-proof',proof,900)))
         if path=='/access/claim' and set(values)=={'code','request'}:
+            from .invitations import entered
             code,wanted=values['code'][0],values['request'][0]
             try:
-                result,session=app.sessions.claim(home=sso.context,origin=sso.origin,code=code,proof=cookie('__Host-home-proof'),current_actor=app.policy.current)
+                result,session=app.sessions.claim(home=sso.context,origin=sso.origin,code=code,proof=cookie('__Host-home-proof'),current_actor=app.policy.current,entered=entered)
             except ValueError as exc:
                 if str(exc)!='home_pairing_unavailable':raise
                 handler.respond(403,page('Código vencido','<h1>Ese código ya no sirve</h1><p>Venció o se pidió desde otro navegador.</p><p><a href="'+
                     html.escape(signin(wanted),quote=True)+'">Seguir con el ingreso</a></p>'),'text/html; charset=utf-8');return True
             if session:return onward(signin(wanted),(set_cookie('__Host-home',session,COOKIE_MAX_AGE),))
             handler.respond(200,page('Esperando aprobación','<h1>Todavía falta la aprobación</h1><p>Tu código es <strong>'+html.escape(code)+
-                '</strong>. Dejá esta página abierta.</p><p id="claim-status" role="status" aria-live="polite"></p>'+claim_form(code,wanted),'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'),'text/html; charset=utf-8')
+                '</strong>. Dejá esta página abierta.</p><p id="claim-status" data-left="'+str((app.sessions.shown(home=sso.context,origin=sso.origin,proof=cookie('__Host-home-proof')) or {}).get('left',60))+'" role="status" aria-live="polite"></p>'+claim_form(code,wanted),'<script src="/access-client.js" defer></script><script src="/login.js" defer></script>'),'text/html; charset=utf-8')
             return True
         if path in ('/google/link','/google/login') and set(values)<= {'request'}:
             target,proof=sso.google_begin(path.rsplit('/',1)[-1],token,values.get('request',[''])[0] or None)

@@ -467,6 +467,12 @@ class Application:
             if operation == 'style-recipe':
                 return self.designs.recipe_native(owner,payload)
             return self.designs.save_native(home, owner, payload)
+        if operation == 'sign-in-help':
+            # Who was let into this home by an operator, for its own daimon.
+            if payload or not self.sso:
+                raise ValueError('invalid_sign_in_help_request')
+            from .invitations import entries
+            return {'schema': 'dm.home-sign-in-help/v1', 'entries': entries(self, home)}
         if operation == "validate-audience":
             # One authenticated request reads the current signed actor catalog
             # once. Never retain this snapshot between publication requests.

@@ -37,7 +37,7 @@ def test_approved_code_ends_in_the_home_that_was_asked_for(signing_in, expired):
     app, page = signing_in
     home = app.homes['two']['public_url']
     page.goto(home + '/access/sso/start?return=%2F%3Forigin%3Dapp')
-    page.get_by_role('link', name='Primera vez').click()
+    page.get_by_role('link', name='pedir ayuda').click()
     code = page.locator('strong').inner_text()
     advance = page.get_by_role('button', name='Continuar después de aprobar')
     advance.click()

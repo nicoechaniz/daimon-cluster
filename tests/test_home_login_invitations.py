@@ -1,7 +1,10 @@
 """The operator hands over a code; the newcomer has nobody to hand one to."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
 import re
+import sqlite3
+from threading import Barrier
 from urllib.parse import urlencode, urlsplit
 
 import pytest
@@ -43,7 +46,8 @@ def test_another_code_opens_nothing(login_system, code):
     invite(app)
     with pytest.raises(ValueError, match='login_invitation_unavailable'):
         invitations.accept(app, code)
-    assert invitations.report(app)['invitations'][0]['browsers'] == 0
+    assert invitations.report(app)['invitations'][0]['signed_in'] is None
+    assert not invitations.entries(app, 'two')
 
 
 def test_it_ends_by_time_uses_replacement_and_revocation(login_system):
@@ -52,8 +56,7 @@ def test_it_ends_by_time_uses_replacement_and_revocation(login_system):
         with pytest.raises(ValueError, match='login_invitation_unavailable'):
             invitations.accept(app, code)
     first = invite(app)
-    for _ in range(invitations.MAX_USES):
-        invitations.accept(app, first['code'])
+    invitations.accept(app, first['code'])
     refused(first['code'])
     second, other_home = invite(app), invite(app, home='one')
     third = invite(app)
@@ -64,7 +67,7 @@ def test_it_ends_by_time_uses_replacement_and_revocation(login_system):
     last = invite(app, ttl=60)
     clock[0] += 60
     refused(last['code'])
-    assert [i['state'] for i in invitations.report(app)['invitations']].count('open') == 1
+    assert sorted(i['state'] for i in invitations.report(app)['invitations']) == ['expired', 'revoked', 'revoked', 'used', 'used']
 
 
 def test_it_follows_the_pairing_and_not_the_person_it_was(login_system, monkeypatch):
@@ -72,6 +75,7 @@ def test_it_follows_the_pairing_and_not_the_person_it_was(login_system, monkeypa
     made = invite(app)
     monkeypatch.setitem(app.authority.people, 'other', Actor('other', 'human', 'v2', 'Other'))
     assert app.sso.identity(invitations.accept(app, made['code'])[0]).revision == 'v2'
+    made = invite(app)
     monkeypatch.setattr(type(app.authority), 'paired_human', lambda self, home: 'human')
     with pytest.raises(ValueError, match='login_invitation_unavailable'):
         invitations.accept(app, made['code'])
@@ -109,7 +113,10 @@ def test_host_approves_the_code_on_the_screen_once(login_system):
     assert app.sessions.approved(**where, proof=proof) and not app.sessions.approved(**where, proof='another')
     with pytest.raises(ValueError, match='login_request_unavailable'):
         approve(request['code'], 'one')  # never given to somebody else afterwards
-    assert app.sso.identity(app.sessions.claim(**where, proof=proof, current_actor=app.policy.current)[1]).ref == 'other'
+    assert not invitations.entries(app, 'two')  # let in is not yet entered
+    claim = lambda: app.sessions.claim(**where, proof=proof, current_actor=app.policy.current, entered=invitations.entered)[1]
+    assert app.sso.identity(claim()).ref == 'other' and claim()  # the same browser may repeat it
+    assert invitations.entries(app, 'two') == [{'person': 'Other', 'let_in_by': 'Human', 'signed_in': clock[0]}]
     old, _ = app.sessions.request(home=app.sso.context, origin=app.sso.origin)
     elsewhere, _ = app.sessions.request(home='two', origin=app.homes['two']['public_url'])
     clock[0] += 901
@@ -184,3 +191,71 @@ def test_naming_the_person_is_enough_when_one_browser_waits(login_system):
         approve()
     approve(second)
     assert {w['code'] for w in invitations.waiting(app, app.sso.context)} == {other, nowhere['code'], first}
+
+
+def test_a_code_is_spent_only_together_with_its_session(login_system, monkeypatch):
+    app, clock = login_system
+    made = invite(app)
+    with monkeypatch.context() as broken:
+        broken.setattr(app.sessions, '_issue', lambda *_: (_ for _ in ()).throw(RuntimeError('no session')))
+        with pytest.raises(RuntimeError, match='no session'):
+            invitations.accept(app, made['code'])
+    assert invitations.report(app)['invitations'][0]['state'] == 'open' and not invitations.entries(app, 'two')
+    invitations.accept(app, made['code'])
+    assert invitations.report(app)['invitations'][0]['signed_in'] == clock[0]
+
+
+def test_two_browsers_with_one_code_or_two_operators_with_one_browser(login_system):
+    app, _ = login_system
+    def race(act):
+        start = Barrier(4)
+        def one(_):
+            start.wait()
+            try:
+                return act() and 'in'
+            except ValueError as error:
+                return str(error)
+        with ThreadPoolExecutor(4) as pool:
+            return sorted(pool.map(one, range(4)))
+    made = invite(app)
+    assert race(lambda: invitations.accept(app, made['code'])) == ['in'] + ['login_invitation_unavailable'] * 3
+    request, _ = app.sso.begin('two', app.homes['two']['public_url'], '/')
+    shown, _ = app.sessions.request(home=app.sso.context, origin=app.sso.origin)
+    invitations.heading(app, shown['code'], request)
+    assert race(lambda: invitations.approve(app, context=app.sso.context, home='two', operator='human', authorization='x')
+                ) == ['in'] + ['nobody_waits_for_that_home'] * 3
+
+
+def test_naming_the_person_holds_the_queue_until_it_is_approved(login_system, monkeypatch):
+    app, _ = login_system
+    request, _ = app.sso.begin('two', app.homes['two']['public_url'], '/')
+    shown, _ = app.sessions.request(home=app.sso.context, origin=app.sso.origin)
+    invitations.heading(app, shown['code'], request)
+    seen = invitations._waiting
+    def while_deciding(*args):
+        result = seen(*args)
+        with closing(sqlite3.connect(app.sessions.path, timeout=0)) as other, pytest.raises(sqlite3.OperationalError, match='locked'):
+            other.execute('BEGIN IMMEDIATE')
+        return result
+    monkeypatch.setattr(invitations, '_waiting', while_deciding)
+    invitations.approve(app, context=app.sso.context, home='two', operator='human', authorization='x')
+
+
+def test_the_person_and_the_daimon_of_the_home_see_who_let_them_in(login_system, tmp_path):
+    app, _ = login_system
+    credential = tmp_path / 'owner-token'
+    credential.write_text('fixture-owner-token')
+    credential.chmod(0o600)
+    app.homes['one']['owner_token_file'] = str(credential)
+    app.sessions.register_owner(home='one', actor='owner', revision='v1', token='fixture-owner-token')
+    session, _ = invitations.accept(app, invite(app)['code'])
+    with serving(handler(app)) as base:
+        conn = HTTPConnection(urlsplit(base).netloc)
+        conn.request('GET', '/', headers={'Host': 'auth.example.test', 'Cookie': '__Host-home=' + session})
+        page = conn.getresponse().read().decode()
+        conn.close()
+    assert 'Human te ayudó a entrar el ' in page
+    help = app.owner('one', 'fixture-owner-token', 'sign-in-help', {})
+    assert help == {'schema': 'dm.home-sign-in-help/v1', 'entries': []}  # only what happened in its own home
+    invitations.accept(app, invite(app, home='one')['code'])
+    assert [e['let_in_by'] for e in app.owner('one', 'fixture-owner-token', 'sign-in-help', {})['entries']] == ['Human']

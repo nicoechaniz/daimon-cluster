@@ -24,7 +24,7 @@
     });
   const waiting=document.getElementById("claim-status"),claim=document.querySelector('form[action="/access/claim"]');
   if(waiting && claim){ // goes on by itself once approved; the button stays for whoever prefers it
-    const until=Date.now()+900000,ask="/access/claim?code="+encodeURIComponent(claim.elements.code.value);
+    const until=Date.now()+1000*(Number(waiting.dataset.left)||900),ask="/access/claim?code="+encodeURIComponent(claim.elements.code.value);
     const look=async () => {
       try {if((await (await fetch(ask,{cache:"no-store"})).json()).approved){waiting.textContent="Listo, entrando…";claim.submit();return;}} catch {}
       if(Date.now()<until) setTimeout(look,4000);

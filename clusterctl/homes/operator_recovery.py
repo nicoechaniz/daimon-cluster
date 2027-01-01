@@ -34,19 +34,18 @@ def _digest(value):
 
 
 def ensure(db):
-    db.executescript('''
-      CREATE TABLE IF NOT EXISTS operator_recovery_grants(
+    # One by one: executescript would commit the transaction it is called in.
+    db.execute('''CREATE TABLE IF NOT EXISTS operator_recovery_grants(
         id TEXT PRIMARY KEY, home TEXT NOT NULL,
         beneficiary TEXT NOT NULL, beneficiary_revision TEXT NOT NULL,
         operator TEXT NOT NULL, operator_revision TEXT NOT NULL,
         reason TEXT NOT NULL, authorization TEXT NOT NULL,
         created INTEGER NOT NULL, expires INTEGER NOT NULL,
-        used INTEGER, request TEXT, revoked INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS operator_recovery_history(
+        used INTEGER, request TEXT, revoked INTEGER NOT NULL DEFAULT 0)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS operator_recovery_history(
         id INTEGER PRIMARY KEY, grant_id TEXT NOT NULL, event TEXT NOT NULL,
         operator TEXT NOT NULL, beneficiary TEXT NOT NULL, home TEXT NOT NULL,
-        observed INTEGER NOT NULL, request TEXT);
-    ''')
+        observed INTEGER NOT NULL, request TEXT)''')
     columns = {row[1] for row in db.execute('PRAGMA table_info(operator_recovery_grants)')}
     if 'standing' not in columns:
         db.execute('ALTER TABLE operator_recovery_grants ADD COLUMN standing INTEGER NOT NULL DEFAULT 0')

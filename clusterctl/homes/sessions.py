@@ -334,7 +334,46 @@ class Sessions:
                         and row["expires"] > self.now(db)
                         and hmac.compare_digest(row["proof"], hash_token(proof)))
 
-    def claim(self, *, home, origin, code, proof, current_actor):
+    def deliver(self, db, *, row, proof, subject, entered=None):
+        """The session of an approved request, in the caller's transaction; `entered` runs once, with it."""
+        home, origin, code = row["home"], row["origin"], row["code"]
+        # One grant, retryable receipt to the same exact browser proof.
+        # No raw token is retained; the proof has 256 bits of entropy.
+        material = (
+            b"dm.home-browser-session/v1\0"
+            + home.encode()
+            + b"\0"
+            + origin.encode()
+            + b"\0"
+            + code.encode()
+            + b"\0"
+            + proof.encode()
+        )
+        token = (
+            base64.urlsafe_b64encode(hashlib.sha256(material).digest())
+            .decode()
+            .rstrip("=")
+        )
+        if row["claimed"]:
+            old = db.execute(
+                "SELECT * FROM sessions WHERE digest=?", (hash_token(token),)
+            ).fetchone()
+            if (
+                not old
+                or old["revoked"]
+                or old["expires"] <= self.now(db)
+                or (old["actor"], old["revision"])
+                != (subject.ref, subject.revision)
+            ):
+                raise ValueError("home_pairing_unavailable")
+            return token
+        token = self._issue(db, home, origin, subject, IDLE_SECONDS, token)
+        db.execute("UPDATE requests SET claimed=1 WHERE code=?", (code,))
+        if entered:
+            entered(db, self.now(db), code)
+        return token
+
+    def claim(self, *, home, origin, code, proof, current_actor, entered=None):
         with closing(self.connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -355,39 +394,7 @@ class Sessions:
                 subject = current_actor(row["actor"], row["revision"])
                 if not subject:
                     raise ValueError("home_pairing_identity_changed")
-                # One grant, retryable receipt to the same exact browser proof.
-                # No raw token is retained; the proof has 256 bits of entropy.
-                material = (
-                    b"dm.home-browser-session/v1\0"
-                    + home.encode()
-                    + b"\0"
-                    + origin.encode()
-                    + b"\0"
-                    + code.encode()
-                    + b"\0"
-                    + proof.encode()
-                )
-                token = (
-                    base64.urlsafe_b64encode(hashlib.sha256(material).digest())
-                    .decode()
-                    .rstrip("=")
-                )
-                if row["claimed"]:
-                    old = db.execute(
-                        "SELECT * FROM sessions WHERE digest=?", (hash_token(token),)
-                    ).fetchone()
-                    if (
-                        not old
-                        or old["revoked"]
-                        or old["expires"] <= self.now(db)
-                        or (old["actor"], old["revision"])
-                        != (subject.ref, subject.revision)
-                    ):
-                        raise ValueError("home_pairing_unavailable")
-                    db.commit()
-                    return {"status": "approved"}, token
-                token = self._issue(db, home, origin, subject, IDLE_SECONDS, token)
-                db.execute("UPDATE requests SET claimed=1 WHERE code=?", (code,))
+                token = self.deliver(db, row=row, proof=proof, subject=subject, entered=entered)
                 db.commit()
                 return {"status": "approved"}, token
             except BaseException:

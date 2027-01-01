@@ -88,12 +88,19 @@ takes the one browser that was going to that home; with several it refuses and
 `waiting` lists them.
 
 `invite` answers a code for the current paired human of that home. It lasts at
-most a week and opens at most five browsers; a later one ends the earlier. An
+most a week and serves once, spent together with the session it opens; a later
+one ends the earlier. Wrong codes are not counted: a limit would let a stranger's
+mistakes close the door to a family. The pairing is the one in force when the
+code is used. An
 operator with a standing grant can also make it at `/access/operator-recovery`.
 `approve` accepts the code that somebody has on the screen now; that page then
 goes on by itself. Neither uses the daimon's credential nor changes pairings,
 grants or audiences. Only a digest of an invitation is stored; `report` shows
 receipts and `revoke` ends one.
+
+The person reads on their sign-in page who let them in and when. The home's own
+daimon reads the same of its home with the owner operation `sign-in-help`. Only a
+session that was delivered counts as an entry.
 
 ### Operator-assisted recovery
 

@@ -53,6 +53,26 @@ removed/skipped/error counts and before/after free space without private paths.
 The count budget applies to cache removals; timeout can interrupt a pass. Inspect
 its exit result and next pass instead of claiming that all candidates were removed.
 
+## Installed Matrix SDKs
+
+Each SDK is installed beside the others, in a folder named by its digest, and no
+program removes them. Whoever installs one takes away, looking at it first, the
+one that nobody uses any more, and writes what is left in the list of the host:
+the current one, the way back and those somebody selects by itself, each with its
+reason.
+
+```
+python3 tools/sdk_versions.py LIST LAST
+```
+
+run once an hour by a job that the alerts of the host watch, compares the list
+with what is installed and removes nothing. It fails once for each change of what
+is wrong and never twice in a row: a notice closes by itself at the next run, and
+a change that comes right after another is told in the one after it. Only what
+stays wrong is told: a change that was undone by then has no notice, and is in the
+output of the run that saw it. A closed notice does not mean that somebody dealt
+with it; every run names all that is still wrong.
+
 ## Placement, compression and capacity
 
 Large test datasets and retained qualification copies belong on a data volume,

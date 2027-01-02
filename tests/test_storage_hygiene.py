@@ -201,7 +201,8 @@ class StorageHygieneTests(unittest.TestCase):
                 (proc / "maps").write_text("")
                 (proc / "fd").mkdir(mode=0)
                 return subprocess.run([sys.executable, "-B", "-I", "-c",
-                                       hygiene.PROCESS_SCAN.replace("'/proc'", repr(temp))],
+                                       hygiene.PROCESS_SCAN.replace("'/proc'", repr(temp))
+                                       .replace("/etc/systemd/system", temp + "/units")],
                                       capture_output=True, text=True)
 
         self.assertEqual(scan("Z").returncode, 0)
@@ -232,6 +233,8 @@ class VersionRetirementTests(unittest.TestCase):
         path = self.root / name
         (path / 'venv/bin').mkdir(parents=True)
         (path / 'venv/bin/python').symlink_to('/usr/bin/python3')
+        (path / 'installation.json').write_text('{}')
+        (path / 'lock').touch()
         imports = path / 'runtime-imports'
         imports.mkdir()
         (imports / 'module.py').write_text('x = 1\n')
@@ -239,6 +242,9 @@ class VersionRetirementTests(unittest.TestCase):
         self.addCleanup(lambda: imports.exists() and imports.chmod(0o700))
         os.utime(path, (self.now - days * 86400,) * 2)
         return path
+
+    def passes(self, number, **changes):
+        return [self.clean(**changes) for _ in range(number)]
 
     def clean(self, active=(), **changes):
         return hygiene.clean({**self.config, **changes}, apply=True, now=self.now,
@@ -250,6 +256,7 @@ class VersionRetirementTests(unittest.TestCase):
     def test_only_old_versions_nobody_names_or_runs_are_removed(self):
         (self.settings / 'mcp.json').write_text('{"sdk": "%s"}' % ('c' * 64))
         report = self.clean([self.versions[3] / 'venv/bin/python'])
+        self.clean([self.versions[3] / 'venv/bin/python'])
         self.assertEqual(self.left(), 'abcd')
         self.assertEqual((report['versions_removed'], report['skipped'], report['errors']), (1, 2, 0))
         self.assertGreater(report['bytes_removed'], 0)
@@ -258,42 +265,140 @@ class VersionRetirementTests(unittest.TestCase):
         (self.settings / 'current').symlink_to(self.versions[2])
         (self.settings / 'state.sqlite').write_bytes(
             b'\0' * (1024 * 1024 - 20) + b'd' * 64 + b'\xff')
-        self.clean()
+        self.passes(3)
         self.assertEqual(self.left(), 'abcd')
 
-    def test_a_process_that_starts_during_the_pass_keeps_its_version(self):
-        scans = iter([set(), {self.versions[4] / 'lib'}, set(), set()])
-        hygiene.clean(self.config, apply=True, now=self.now, activity_scan=lambda: next(scans))
+    def test_one_version_leaves_in_each_pass_until_the_kept_ones_remain(self):
+        seen = []
+        for _ in range(5):
+            self.clean()
+            seen.append(self.left())
+        self.assertEqual(seen, ['abcd', 'abc', 'ab', 'ab', 'ab'])
+
+    def test_a_configured_link_protects_what_it_selects_and_a_broken_one_stops(self):
+        current = self.home / 'current'
+        current.symlink_to(self.versions[4])
+        rule = {**self.config['version_roots'][0], 'named_in': [str(current)]}
+        self.passes(3, version_roots=[rule])
         self.assertEqual(self.left(), 'abe')
+        current.unlink()
+        current.symlink_to(self.home / 'gone')
+        with self.assertRaises(ValueError):
+            self.clean(version_roots=[rule])
+
+    def test_a_linked_file_inside_a_place_is_read(self):
+        outside = self.home / 'outside.toml'
+        outside.write_text('e' * 64)
+        (self.settings / 'config.toml').symlink_to(outside)
+        self.passes(3)
+        self.assertEqual(self.left(), 'abe')
+
+    def during(self, action, call):
+        scans = []
+        def scan():
+            scans.append(1)
+            if len(scans) == call:
+                action()
+            return set()
+        return hygiene.clean(self.config, apply=True, now=self.now, activity_scan=scan)
+
+    def test_a_version_selected_during_the_pass_goes_back_to_its_name(self):
+        # The third scan is the one after the version left its name.
+        self.during(lambda: (self.settings / 'new').write_text('e' * 64), 3)
+        self.assertEqual(self.left(), 'abce')
+        self.assertTrue((self.versions[4] / 'installation.json').exists())
+
+    def test_a_process_or_a_failed_scan_after_leaving_its_name_puts_it_back(self):
+        scans = iter([set(), set(), {self.versions[4] / 'lib'}])
+        hygiene.clean(self.config, apply=True, now=self.now, activity_scan=lambda: next(scans, set()))
+        self.assertEqual(self.left(), 'abce')
+        def fail():
+            raise RuntimeError('scan')
+        report = self.during(fail, 3)
+        self.assertEqual((self.left(), report['errors']), ('abce', 1))
+
+    def test_a_reinstalled_or_locked_version_is_kept(self):
+        def reinstall():
+            self.versions[4].rename(self.home / 'moved')
+            self.version('e' * 64, 0)
+        self.addCleanup(lambda: (self.home / 'moved/runtime-imports').chmod(0o700))
+        original = hygiene.version_bytes
+        def size(path, budget):
+            value = original(path, budget)
+            reinstall()
+            return value
+        with patch.object(hygiene, 'version_bytes', size):
+            self.assertEqual(self.clean()['versions_removed'], 0)
+        self.assertEqual(self.left(), 'abcde')
+        with (self.versions[3] / 'lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.passes(2)
+        self.assertEqual(self.left(), 'abde')
+
+    def test_the_process_scan_sees_a_version_named_only_by_an_environment(self):
+        path = f"{self.versions[4]}/runtime-imports"
+        with subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE,
+                              env={'EXTRA': '/other:' + path}) as child:
+            scan = hygiene.PROCESS_SCAN.replace('not proc.name.isdigit()', f"proc.name != '{child.pid}'")
+            seen = subprocess.run([sys.executable, '-I', '-c', scan.replace('/etc/systemd/system', str(self.home / 'units'))],
+                                  capture_output=True, text=True, check=True).stdout
+            child.communicate(b'\n')
+        self.assertIn(str(self.versions[4]), seen)
 
     def test_dry_run_and_recent_versions_are_kept(self):
         report = hygiene.clean(self.config, now=self.now, activity_scan=set)
         self.assertEqual((report['candidates'], self.left()), (3, 'abcde'))
         rule = {**self.config['version_roots'][0], 'min_age_days': 45}
-        self.clean(version_roots=[rule])
+        self.passes(3, version_roots=[rule])
         self.assertEqual(self.left(), 'abcd')
 
-    def test_a_file_that_cannot_be_read_keeps_every_version(self):
+    def unreadable(self):
         (self.settings / 'closed.json').write_text('{}')
-        with patch.object(Path, 'open', side_effect=PermissionError):
+        original = Path.open
+        def opened(path, *args, **kwargs):
+            if path.name == 'closed.json':
+                raise PermissionError
+            return original(path, *args, **kwargs)
+        return patch.object(Path, 'open', opened)
+
+    def test_a_file_that_cannot_be_read_keeps_every_version(self):
+        with self.unreadable():
             report = self.clean()
         self.assertEqual((report['errors'], self.left()), (1, 'abcde'))
 
     def test_a_missing_place_or_another_kind_of_root_stops_before_removal(self):
         rule = self.config['version_roots'][0]
-        for bad in ({'named_in': [str(self.home / 'gone')]}, {'named_in': []},
-                    {'root': str(self.settings)}, {'named_in': [str(self.home)]}):
+        linked = self.home / 'link/daimon-matrix/sdk'
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(self.root)
+        for bad in ([{**rule, 'named_in': [str(self.home / 'gone')]}], [{**rule, 'named_in': []}],
+                    [{**rule, 'root': str(self.settings)}], [{**rule, 'named_in': [str(self.home)]}],
+                    [{**rule, 'root': str(linked)}], [rule, rule]):
             with self.assertRaises(ValueError):
-                self.clean(version_roots=[{**rule, **bad}])
+                self.clean(version_roots=bad)
         with self.assertRaises(RuntimeError):
             self.clean(allow_privileged_process_scan=False)
         self.assertEqual(self.left(), 'abcde')
 
-    def test_a_removal_that_was_cut_is_finished_by_the_next_pass(self):
-        cut = self.root / ('.retired-' + 'f' * 64)
-        cut.mkdir()
-        self.clean()
-        self.assertEqual(self.left(), 'ab')
+    def test_a_removal_that_was_cut_is_finished_within_the_same_limits(self):
+        with patch.object(hygiene.shutil, 'rmtree', side_effect=OSError):
+            self.assertEqual(self.clean()['errors'], 1)
+        cut = self.root / ('.removing-' + 'e' * 64)
+        self.assertTrue(cut.exists())
+        with self.unreadable():
+            self.assertEqual(self.clean()['errors'], 1)
+        (self.settings / 'closed.json').unlink()
+        self.assertEqual(self.clean(max_bytes_per_run=1)['budget_exhausted'], 'byte_limit')
+        self.assertEqual(self.clean([cut / 'lib'])['versions_removed'], 1)
+        self.assertEqual(self.left(), '.abc')
+        report = self.clean()
+        self.assertEqual((self.left(), report['versions_removed']), ('abc', 1))
+        self.assertGreater(report['bytes_removed'], 0)
+
+    def test_a_whole_version_out_of_its_name_goes_back(self):
+        self.versions[1].rename(self.root / ('.removing-' + 'b' * 64))
+        self.clean([self.versions[2], self.versions[3], self.versions[4]])
+        self.assertEqual(self.left(), 'abcde')
 
 
 if __name__ == "__main__":

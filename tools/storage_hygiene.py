@@ -14,9 +14,17 @@ import time
 
 
 PROCESS_SCAN = """
-import json, os, time
+import json, os, re, time
 from pathlib import Path
 paths = set()
+# An installed SDK can be selected without being open or mapped.
+def selected(data):
+    found = re.findall(rb'/[^\\0\\s:;"\\x27]*/daimon-matrix/sdk/[0-9a-f]{64}', data)
+    paths.update(os.fsdecode(path) for path in found)
+for base, _, names in os.walk('/etc/systemd/system'):
+    for name in names:
+        try: selected((Path(base) / name).read_bytes())
+        except FileNotFoundError: pass
 def ended(proc):
     # Between its last instruction and its reaping a process has no files, but
     # its entries fail with ESRCH, or with EACCES for the root of a guest.
@@ -37,6 +45,8 @@ for proc in Path('/proc').iterdir():
             except FileNotFoundError: pass
         for arg in (proc / 'cmdline').read_bytes().split(b'\\0'):
             if arg.startswith(b'/'): paths.add(os.fsdecode(arg))
+        try: selected((proc / 'environ').read_bytes())
+        except (FileNotFoundError, ProcessLookupError): pass  # a kernel thread has none
         for line in (proc / 'maps').read_text().splitlines():
             fields = line.split(None, 5)
             if len(fields) == 6 and fields[5].startswith('/'):
@@ -159,54 +169,66 @@ def eligible_bytes(path, cutoff, budget):
 
 
 VERSION = re.compile(r'[0-9a-f]{64}')
+REMOVING = '.removing-'
+
+
+class PlacesChanged(RuntimeError):
+    """What names the versions moved while it was being read: nothing was learnt."""
 
 
 def named_versions(names, places, budget):
     """Which of NAMES, versions named by their digest, some file under PLACES mentions.
 
     Any mention counts, in whatever kind of file, links included. What cannot be
-    read stops the pass: it could be the one that names a version in use.
+    read stops the pass: it could be the one that names a version in use. What
+    vanishes between its listing and its reading was perhaps replaced, and then
+    everything is read again.
     """
-    found = set()
-    def fail(error):
-        raise error
-    def look(path):
-        inspect_entry(budget)
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            found.update(VERSION.findall(os.readlink(path)))
-            return
-        if not stat.S_ISREG(info.st_mode):
-            return
-        with path.open('rb') as source:
-            tail = b''
-            while block := source.read(1024 * 1024):
-                if time.monotonic() >= budget['deadline']:
-                    raise CleanupBudget('time_limit')
-                text = tail + block
-                # A digest inside a longer run of hex still counts as a mention.
-                found.update(n for n in names if n.encode() in text)
-                tail = text[-63:]
-    for place in places:
-        if not place.is_dir():
+    def mentions():
+        found = set()
+        def fail(error):
+            raise error
+        def look(path):
+            inspect_entry(budget)
+            if path.is_symlink():
+                found.update(VERSION.findall(os.readlink(path)))
+                found.update(VERSION.findall(str(path.resolve())))
+                if not path.is_file():
+                    return
+            elif not stat.S_ISREG(path.lstat().st_mode):
+                return
+            with path.open('rb') as source:
+                tail = b''
+                while block := source.read(1024 * 1024):
+                    if time.monotonic() >= budget['deadline']:
+                        raise CleanupBudget('time_limit')
+                    text = tail + block
+                    # A digest inside a longer run of hex still counts as a mention.
+                    found.update(n for n in names if n.encode() in text)
+                    tail = text[-63:]
+        for place in places:
+            # A configured place has to lead to something, or its evidence is gone.
+            place.resolve(strict=True)
             look(place)
-            # A configured link names what it selects, and what is there too.
-            if place.is_symlink() and place.is_file():
-                look(place.resolve())
-            continue
-        for directory, dirs, files in os.walk(place, onerror=fail):
-            for name in files + [d for d in dirs if (Path(directory) / d).is_symlink()]:
-                try:
-                    look(Path(directory) / name)
-                except FileNotFoundError:
-                    pass
-    return found & names
+            if place.is_dir():
+                for directory, dirs, files in os.walk(place, onerror=fail):
+                    for name in files + [d for d in dirs if (Path(directory) / d).is_symlink()]:
+                        look(Path(directory) / name)
+        return found & names
+    for _ in range(3):
+        try:
+            return mentions()
+        except FileNotFoundError:
+            pass
+    raise PlacesChanged
 
 
 def version_bytes(path, budget):
     """Size of an installed version; its links are its own and are never followed."""
+    def fail(error):
+        raise error
     total = 0
-    for directory, dirs, files in os.walk(path, onerror=lambda e: (_ for _ in ()).throw(e)):
+    for directory, dirs, files in os.walk(path, onerror=fail):
         for entry in [Path(directory), *(Path(directory) / name for name in files)]:
             inspect_entry(budget)
             info = entry.lstat()
@@ -219,50 +241,87 @@ def version_bytes(path, budget):
     return total
 
 
-def remove_version(path):
+def delete_version(path):
+    # Its receipt goes first: what keeps one is whole and can go back to its name.
+    (path / 'installation.json').unlink(missing_ok=True)
     # Qualified import trees are installed read-only, and a directory has to be
-    # writable to be emptied. First out of its name, so that a cut removal never
-    # leaves half a version where an installer would look for a whole one.
-    aside = path if path.name.startswith('.retired-') else path.with_name('.retired-' + path.name)
-    if aside != path:
-        path.rename(aside)
-    for directory, _, _ in os.walk(aside):
+    # writable to be emptied.
+    for directory, _, _ in os.walk(path):
         os.chmod(directory, 0o700)
-    shutil.rmtree(aside)
+    shutil.rmtree(path)
+
+
+def retire_version(path, old_enough, used):
+    """Take one version out of its name, look again, and only then delete it.
+
+    Whoever selects it meanwhile is seen by that last look, and it goes back.
+    An installer holds the same lock, and finds the name free once it is out.
+    """
+    before = path.lstat()
+    with (path / 'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        now = path.lstat()
+        if (now.st_ino, now.st_dev) != (before.st_ino, before.st_dev) or not old_enough(path):
+            return False
+        aside = path.with_name(REMOVING + path.name)
+        path.rename(aside)
+        unused = False
+        try:
+            unused = not used({path.name})
+        finally:
+            if not unused and not path.exists():
+                aside.rename(path)
+        if unused:
+            delete_version(aside)
+        return unused
 
 
 def retire_versions(rule, now, apply, scan, budget, report):
-    """Remove the versions under one root that no process uses and no file names."""
+    """Remove, one in each pass, a version that no process uses and no file names."""
     root, places, keep, days = rule
+    def recent(path):
+        return path.lstat().st_mtime >= now - days * 86400
+    def used(names):
+        running = {n for p in scan() for n in VERSION.findall(str(p))}
+        return names & (running | named_versions(names, places, budget))
     inside = [d for d in root.iterdir() if d.is_dir() and not d.is_symlink()]
+    cut = [d for d in inside if d.name.startswith(REMOVING)
+           and VERSION.fullmatch(d.name.removeprefix(REMOVING))]
+    if apply:
+        for path in list(cut):
+            own = root / path.name.removeprefix(REMOVING)
+            if (path / 'installation.json').exists() and not own.exists():
+                path.rename(own)
+                cut.remove(path)
+                inside.append(own)
     versions = sorted((d for d in inside if VERSION.fullmatch(d.name)),
                       key=lambda d: d.stat().st_mtime, reverse=True)
-    old = [d for d in versions[keep:] if d.stat().st_mtime < now - days * 86400]
-    def in_processes(names):
-        return {n for p in scan() for n in VERSION.findall(str(p)) if n in names}
-    for left in inside:
-        # What an earlier pass had already taken out of its name.
-        if apply and left.name.startswith('.retired-') and VERSION.fullmatch(left.name[9:]):
-            remove_version(left)
-    names = {d.name for d in old}
-    busy = named_versions(names, places, budget) | in_processes(names) if old else set()
+    old = [d for d in versions[keep:] if not recent(d)]
+    if not cut and not old:
+        return
+    # Also before finishing a removal that was cut: without this evidence nothing goes.
+    busy = used({d.name for d in old})
     report['skipped'] += len(busy)
-    for path in reversed(old):
-        if path.name in busy:
-            continue
+    for path in cut + [d for d in reversed(old) if d.name not in busy]:
         size = version_bytes(path, budget)
-        if size is None:
+        if size is None or path in cut and in_use(path, scan()):
             report['skipped'] += 1
             continue
         report['candidates'] += 1
-        if apply:
-            if in_processes({path.name}):
-                report['skipped'] += 1
-                continue
-            remove_version(path)
-            report['versions_removed'] += 1
-            report['bytes_removed'] += size
-            budget['remaining_bytes'] -= size
+        if not apply:
+            continue
+        if path in cut:
+            delete_version(path)
+        elif not retire_version(path, lambda p: not recent(p), used):
+            report['skipped'] += 1
+            continue
+        report['versions_removed'] += 1
+        report['bytes_removed'] += size
+        budget['remaining_bytes'] -= size
+        return
 
 
 def version_rules(config):
@@ -270,10 +329,12 @@ def version_rules(config):
     for item in config.get('version_roots', []):
         root, places = configured_path(item['root']), [configured_path(p) for p in item['named_in']]
         keep, days = int(item.get('keep_newest', 2)), float(item.get('min_age_days', 2))
-        # Without every place that can name a version, one in use would look unused.
-        if (root.name != 'sdk' or root.parent.name != 'daimon-matrix' or not root.is_dir()
-                or not places or not all(os.path.lexists(p) for p in places)
-                or any(root.resolve().is_relative_to(p.resolve()) for p in places)
+        # Without every place that can name a version, one in use would look unused;
+        # two rules for one root would each ignore what the other protects.
+        if (root.parts[-2:] != ('daimon-matrix', 'sdk') or not root.is_dir()
+                or root.resolve() != root or any(root == other[0] for other in rules)
+                or not places or not all(p.exists() for p in places)
+                or any(root.is_relative_to(p.resolve()) for p in places)
                 or keep < 1 or days < 1):
             raise ValueError('Invalid version retirement')
         rules.append((root, places, keep, days))
@@ -480,7 +541,10 @@ def clean(config, apply=False, now=None, active_paths=None, activity_scan=None):
             retire_versions(rule, time.time() if now is None else now, apply, scan, budget, report)
         except CleanupBudget as error:
             report['budget_exhausted'] = str(error)
-        except OSError:
+        except PlacesChanged:
+            report['skipped'] += 1
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            # What was already removed is still told.
             report['errors'] += 1
     report["free_bytes_after"] = shutil.disk_usage(projects).free
     report['entries_inspected']=budget['entries']

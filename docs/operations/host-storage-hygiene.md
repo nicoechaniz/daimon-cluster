@@ -62,7 +62,7 @@ one needs no cleanup of its own: the same hourly pass does it.
 ```json
 "version_roots": [{
   "root": "/srv/example/.local/share/daimon-matrix/sdk",
-  "named_in": ["/srv/example/.config", "/etc/systemd/system"],
+  "named_in": ["/srv/example/.config/systemd", "/srv/example/environments"],
   "keep_newest": 2,
   "min_age_days": 2
 }]
@@ -71,10 +71,18 @@ one needs no cleanup of its own: the same hourly pass does it.
 A version stays if it is one of the newest, if it was installed within the age,
 if any process of the host uses it, or if any file or link under `named_in`
 mentions its digest. Name there every place a body, a service or a monitor
-selects its SDK from, and no history: a transcript would keep a version forever.
-A missing place, or one that cannot be read, removes nothing. Only folders named
-by a digest under `daimon-matrix/sdk` qualify. The whole host process scan is
-required. A removed version can be installed again from its release.
+selects its SDK from, Python environments that reach one through a `.pth` file
+included, and no history: a transcript would keep a version forever. The system
+units and the environment of each process are read by the privileged scan.
+A missing place, a link that leads nowhere, or a file that cannot be read removes
+nothing. Only folders named by a digest under a real `daimon-matrix/sdk` qualify,
+each root has one rule, and the whole host process scan is required.
+
+Each pass removes one version of each root, within the same budgets. It holds the
+lock of that version, the one its installer takes, moves it out of its name, and
+looks again at the processes and the places: if something names it by then, it
+goes back. A removal that was cut is finished by a later pass, under the same
+conditions. A removed version can be installed again from its release.
 
 ## Placement, compression and capacity
 

@@ -22,6 +22,16 @@
       try {await client.login();form.submit();}
       catch {status.textContent="No se completó la confirmación. El ingreso todavía no se aprobó.";button.disabled=false;}
     });
+  const waiting=document.getElementById("claim-status"),claim=document.querySelector('form[action="/access/claim"]');
+  if(waiting && claim){ // goes on by itself once approved; the button stays for whoever prefers it
+    const until=Date.now()+1000*(Number(waiting.dataset.left)||900),ask="/access/claim?code="+encodeURIComponent(claim.elements.code.value);
+    const look=async () => {
+      try {if((await (await fetch(ask,{cache:"no-store"})).json()).approved){waiting.textContent="Listo, entrando…";claim.submit();return;}} catch {}
+      if(Date.now()<until) setTimeout(look,4000);
+      else waiting.textContent="Este código venció. Volvé a abrir la página para ver uno nuevo.";
+    };
+    setTimeout(look,4000);
+  }
   if(!action || !status) return;
   if(action.dataset.mode==="register"){
     const next=document.getElementById("login-continue");
@@ -36,7 +46,7 @@
   async function login(){
     action.disabled=true;status.textContent="Seguí la indicación de tu teléfono…";
     try {await client.login();location.assign(action.dataset.loginReturn || "/");}
-    catch {status.textContent="No se completó el ingreso. Podés reintentar o recuperar el acceso con tu propio daimon.";action.disabled=false;}
+    catch {status.textContent="No se completó el ingreso. Podés reintentar, o escribir arriba el código que te pasaron.";action.disabled=false;}
   }
   action.addEventListener("click",login);
   if(client.supported()) {if(action.dataset.autoLogin==="true") void login();}
